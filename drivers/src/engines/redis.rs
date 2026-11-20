@@ -1,12 +1,15 @@
 use crate::Error;
-use crate::engines::{Column, Connected, Named, Page, TlsMode, Total, required, tls_mode};
-use crate::params::{Browse, Connect, Tls};
+use crate::engines::{Column, Connected, Named, Outcome, Page, TlsMode, Total, required, tls_mode};
+use crate::params::{Browse, Connect, Execute, Tls};
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use redis::{
-    Client, ClientTlsConfig, ConnectionAddr, ConnectionInfo, IntoConnectionInfo, Pipeline,
+    Client, ClientTlsConfig, Cmd, ConnectionAddr, ConnectionInfo, IntoConnectionInfo, Pipeline,
     RedisConnectionInfo, RedisError, TlsCertificates, Value,
 };
+use serde_json::Value as Json;
 use std::collections::{BTreeSet, HashMap};
+use std::iter::Peekable;
+use std::str::Chars;
 use std::time::Duration;
 use tokio::sync::Mutex;
 
@@ -15,11 +18,27 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_PATTERN: &str = "*";
 pub const DEFAULT_PORT: u16 = 6379;
 const ELLIPSIS: &str = "…";
+const PAIRED_COMMANDS: [&str; 2] = ["CONFIG GET", "HGETALL"];
 const PREFER_TLS_TIMEOUT: Duration = Duration::from_secs(5);
 const PREVIEW_ITEMS: usize = 5;
 const PREVIEW_LENGTH: usize = 200;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 const SCAN_ROUNDS: usize = 100;
+const UNSUPPORTED_COMMANDS: [&str; 13] = [
+    "DISCARD",
+    "EXEC",
+    "HELLO",
+    "MONITOR",
+    "MULTI",
+    "PSUBSCRIBE",
+    "QUIT",
+    "RESET",
+    "SELECT",
+    "SSUBSCRIBE",
+    "SUBSCRIBE",
+    "UNWATCH",
+    "WATCH",
+];
 
 pub struct Session {
     pub connections: Mutex<HashMap<i64, ConnectionManager>>,
@@ -153,6 +172,40 @@ impl Session {
             rows,
             total,
         })
+    }
+
+    pub async fn execute(&self, params: Execute) -> Result<Outcome, Error> {
+        let arguments: Vec<Vec<u8>> = split(&params.statement)?;
+        let name: String = match arguments.first() {
+            Some(name) => String::from_utf8_lossy(name).to_ascii_uppercase(),
+            None => return Err("Empty command".into()),
+        };
+        if UNSUPPORTED_COMMANDS.contains(&name.as_str()) {
+            return Err(format!("{} isn't supported in the query editor", name).into());
+        }
+
+        let mut connection: ConnectionManager = self.connection(index(&params.database)?).await?;
+        let mut command: Cmd = Cmd::new();
+        for argument in &arguments {
+            command.arg(argument);
+        }
+        let reply: Value = command
+            .query_async(&mut connection)
+            .await
+            .map_err(server_error)?;
+
+        let full_name: String = match arguments.get(1) {
+            Some(second) => format!(
+                "{} {}",
+                name,
+                String::from_utf8_lossy(second).to_ascii_uppercase()
+            ),
+            None => name.clone(),
+        };
+        let paired: bool = PAIRED_COMMANDS.contains(&name.as_str())
+            || PAIRED_COMMANDS.contains(&full_name.as_str());
+
+        Ok(outcome(reply, paired, params.limit as usize))
     }
 
     async fn connection(&self, database: i64) -> Result<ConnectionManager, Error> {
@@ -438,6 +491,182 @@ fn texts(value: &Value) -> Vec<String> {
             .flat_map(|(key, value)| texts(key).into_iter().chain(texts(value)))
             .collect(),
         _ => Vec::new(),
+    }
+}
+
+fn split(line: &str) -> Result<Vec<Vec<u8>>, Error> {
+    let mut characters: Peekable<Chars> = line.chars().peekable();
+    let mut arguments: Vec<Vec<u8>> = Vec::new();
+
+    loop {
+        while characters
+            .next_if(|character| character.is_whitespace())
+            .is_some()
+        {}
+        if characters.peek().is_none() {
+            return Ok(arguments);
+        }
+
+        let mut argument: Vec<u8> = Vec::new();
+        while let Some(character) = characters.next_if(|character| !character.is_whitespace()) {
+            match character {
+                '"' => double_quoted(&mut characters, &mut argument)?,
+                '\'' => single_quoted(&mut characters, &mut argument)?,
+                character => push(&mut argument, character),
+            }
+        }
+        arguments.push(argument);
+    }
+}
+
+fn double_quoted(characters: &mut Peekable<Chars>, argument: &mut Vec<u8>) -> Result<(), Error> {
+    loop {
+        match characters.next() {
+            Some('"') => return Ok(()),
+            Some('\\') => match characters.next() {
+                Some('n') => argument.push(b'\n'),
+                Some('r') => argument.push(b'\r'),
+                Some('t') => argument.push(b'\t'),
+                Some('b') => argument.push(0x08),
+                Some('a') => argument.push(0x07),
+                Some('x') => escaped_byte(characters, argument),
+                Some(character) => push(argument, character),
+                None => return Err("Unbalanced quotes".into()),
+            },
+            Some(character) => push(argument, character),
+            None => return Err("Unbalanced quotes".into()),
+        }
+    }
+}
+
+fn single_quoted(characters: &mut Peekable<Chars>, argument: &mut Vec<u8>) -> Result<(), Error> {
+    loop {
+        match characters.next() {
+            Some('\'') => return Ok(()),
+            Some('\\') if characters.peek() == Some(&'\'') => {
+                characters.next();
+                argument.push(b'\'');
+            }
+            Some(character) => push(argument, character),
+            None => return Err("Unbalanced quotes".into()),
+        }
+    }
+}
+
+fn escaped_byte(characters: &mut Peekable<Chars>, argument: &mut Vec<u8>) {
+    let high: Option<char> = characters.next_if(char::is_ascii_hexdigit);
+    let low: Option<char> = match high {
+        Some(_) => characters.next_if(char::is_ascii_hexdigit),
+        None => None,
+    };
+
+    match (
+        high.and_then(|high| high.to_digit(16)),
+        low.and_then(|low| low.to_digit(16)),
+    ) {
+        (Some(high), Some(low)) => argument.push((high * 16 + low) as u8),
+        _ => {
+            push(argument, 'x');
+            for character in high.into_iter().chain(low) {
+                push(argument, character);
+            }
+        }
+    }
+}
+
+fn push(argument: &mut Vec<u8>, character: char) {
+    let mut buffer: [u8; 4] = [0; 4];
+    argument.extend_from_slice(character.encode_utf8(&mut buffer).as_bytes());
+}
+
+fn outcome(reply: Value, paired: bool, limit: usize) -> Outcome {
+    let (columns, mut rows): (Vec<Column>, Vec<Vec<Option<String>>>) = match reply {
+        Value::Map(pairs) => (
+            reply_columns(&["field", "value"], "text"),
+            pairs
+                .iter()
+                .map(|(field, value)| vec![cell(field), cell(value)])
+                .collect(),
+        ),
+        Value::Array(items) if paired => (
+            reply_columns(&["field", "value"], "text"),
+            items
+                .chunks(2)
+                .map(|pair| vec![cell(&pair[0]), pair.get(1).and_then(cell)])
+                .collect(),
+        ),
+        Value::Array(items) | Value::Set(items) => (
+            reply_columns(&["value"], "text"),
+            items.iter().map(|item| vec![cell(item)]).collect(),
+        ),
+        Value::Int(number) => (
+            reply_columns(&["value"], "integer"),
+            vec![vec![Some(number.to_string())]],
+        ),
+        reply => (reply_columns(&["value"], "text"), vec![vec![cell(&reply)]]),
+    };
+
+    let truncated: bool = rows.len() > limit;
+    rows.truncate(limit);
+
+    Outcome {
+        affected: None,
+        columns,
+        rows,
+        truncated,
+    }
+}
+
+fn reply_columns(names: &[&str], kind: &str) -> Vec<Column> {
+    names
+        .iter()
+        .map(|name| Column {
+            kind: kind.to_string(),
+            name: name.to_string(),
+            r#type: kind.to_string(),
+        })
+        .collect()
+}
+
+fn cell(value: &Value) -> Option<String> {
+    match value {
+        Value::Nil => None,
+        Value::Int(number) => Some(number.to_string()),
+        Value::Double(number) => Some(number.to_string()),
+        Value::Boolean(flag) => Some(flag.to_string()),
+        Value::Okay => Some("OK".to_string()),
+        Value::BigNumber(number) => Some(number.to_string()),
+        Value::BulkString(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
+        Value::SimpleString(text) | Value::VerbatimString { text, .. } => Some(text.clone()),
+        Value::Attribute { data, .. } => cell(data),
+        Value::ServerError(err) => Some(err.to_string()),
+        nested => Some(json(nested).to_string()),
+    }
+}
+
+fn json(value: &Value) -> Json {
+    match value {
+        Value::Nil => Json::Null,
+        Value::Int(number) => Json::from(*number),
+        Value::Double(number) => Json::from(*number),
+        Value::Boolean(flag) => Json::from(*flag),
+        Value::Array(items) | Value::Set(items) | Value::Push { data: items, .. } => {
+            items.iter().map(json).collect()
+        }
+        Value::Map(pairs) => pairs
+            .iter()
+            .map(|(field, value)| (cell(field).unwrap_or_default(), json(value)))
+            .collect(),
+        Value::Attribute { data, .. } => json(data),
+        scalar => cell(scalar).map_or(Json::Null, Json::from),
+    }
+}
+
+fn server_error(err: RedisError) -> Error {
+    match (err.code(), err.detail()) {
+        (Some(code), Some(detail)) => format!("{} {}", code, detail).into(),
+        (Some(code), None) => code.into(),
+        _ => clean(err.into()),
     }
 }
 
