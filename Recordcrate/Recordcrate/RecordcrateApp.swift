@@ -15,6 +15,10 @@ import Truss
             }
 
             CommandGroup(after: .newItem) {
+                Button("New Query Tab") { delegate.workspace.newQuery() }
+                    .keyboardShortcut("t")
+                    .disabled(delegate.workspace.target == nil)
+
                 Button("Edit Connection…") {
                     if let id = delegate.workspace.selection?.connection { delegate.workspace.edit(id) }
                 }

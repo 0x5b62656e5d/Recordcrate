@@ -12,9 +12,14 @@ struct TabBar: View {
         ScrollView(.horizontal) {
             HStack(spacing: 0) {
                 ForEach(workspace.tabs) { tab in
-                    TabItem(tab: tab, width: min(230, max(140, (width - count) / count)))
+                    TabItem(tab: tab, width: min(230, max(140, (width - count - 32) / count)))
                     Divider()
                 }
+                Button("New Query Tab", systemImage: "plus") { workspace.newQuery() }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                    .frame(width: 32, height: 38)
+                    .disabled(workspace.target == nil)
             }
         }
         .scrollIndicators(.never)
@@ -35,7 +40,7 @@ private struct TabItem: View {
         let isActive = workspace.active == tab.id
 
         HStack(spacing: 6) {
-            Image(systemName: tab.isKeys ? "key" : tab.kind == .view ? "eye" : "tablecells")
+            Image(systemName: icon)
                 .foregroundStyle(.secondary)
             Text(tab.name)
                 .fontWeight(isActive ? .semibold : nil)
@@ -69,9 +74,16 @@ private struct TabItem: View {
         .onHover { isHovering = $0 }
     }
 
+    private var icon: String {
+        switch tab {
+        case .browse(let tab): tab.isKeys ? "key" : tab.kind == .view ? "eye" : "tablecells"
+        case .query: "apple.terminal"
+        }
+    }
+
     private var label: String? {
-        guard let database = tab.id.database, let connection = workspace.connection(tab.id.connection) else { return nil }
-        guard workspace.current != DatabaseRef(connection: connection.id, database: database) else { return nil }
-        return tab.isKeys ? connection.name : "\(connection.name) · \(database)"
+        guard let ref = tab.ref, let connection = workspace.connection(ref.connection), workspace.current != ref else { return nil }
+        if case .browse(let tab) = tab, tab.isKeys { return connection.name }
+        return "\(connection.name) · \(ref.database)"
     }
 }

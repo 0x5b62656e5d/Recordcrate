@@ -8,16 +8,17 @@ enum Node: Hashable {
     case database(UUID, String)
     case schema(UUID, String, String)
     case object(UUID, String, String?, String)
+    case query(UUID, UUID)
 
     var connection: UUID {
         switch self {
-        case .connection(let id), .database(let id, _), .schema(let id, _, _), .object(let id, _, _, _): id
+        case .connection(let id), .database(let id, _), .schema(let id, _, _), .object(let id, _, _, _), .query(let id, _): id
         }
     }
 
     var database: String? {
         switch self {
-        case .connection: nil
+        case .connection, .query: nil
         case .database(_, let database), .schema(_, let database, _), .object(_, let database, _, _): database
         }
     }
@@ -54,9 +55,14 @@ struct Editing: Identifiable {
     var editing: Editing?
     var askingPassword: SavedConnection?
     var deleting: SavedConnection?
+    var queries = 0
 
     var selection: Node? {
         didSet {
+            if case .query = selection, let ref = tabs.first(where: { $0.id == selection })?.ref {
+                active = selection
+                current = ref
+            }
             guard let selection, let database = selection.database else { return }
             current = DatabaseRef(connection: selection.connection, database: database)
             switch selection {
@@ -72,6 +78,14 @@ struct Editing: Identifiable {
 
     var activeTab: Tab? {
         tabs.first { $0.id == active }
+    }
+
+    var activeQuery: QueryTab? {
+        if case .query(let tab)? = activeTab { tab } else { nil }
+    }
+
+    var target: DatabaseRef? {
+        activeQuery?.ref ?? current
     }
 
     private var processes: [UUID: DriverProcess] = [:]
@@ -149,6 +163,19 @@ struct Editing: Identifiable {
         closeTabs { $0.id.connection == id }
     }
 
+    func setTarget(_ ref: DatabaseRef) {
+        activeQuery?.database = ref.database
+        current = ref
+    }
+
+    func newQuery() {
+        guard let ref = target, let process = processes[ref.connection] else { return }
+        queries += 1
+        let tab = QueryTab(connection: ref.connection, database: ref.database, number: queries, process: process)
+        tabs.append(.query(tab))
+        selection = tab.id
+    }
+
     func close(_ tab: Node) {
         closeTabs { $0.id == tab }
     }
@@ -171,7 +198,7 @@ struct Editing: Identifiable {
     }
 
     func reloadCurrent() {
-        activeTab?.refetch()
+        if case .browse(let tab)? = activeTab { tab.refetch() }
         if let current { refresh(.database(current.connection, current.database)) }
     }
 
@@ -196,7 +223,7 @@ struct Editing: Identifiable {
                 schemas[node] = names
             case .database(_, let database):
                 objects[node] = try await process.objects(database: database, schema: nil)
-            case .schema, .object:
+            case .schema, .object, .query:
                 break
             }
         } catch {
@@ -296,8 +323,8 @@ struct Editing: Identifiable {
     private func openTab(_ node: Node) {
         if !tabs.contains(where: { $0.id == node }) {
             guard let process = processes[node.connection] else { return }
-            let tab = Tab(id: node, kind: kind(of: node), process: process)
-            tabs.append(tab)
+            let tab = BrowseTab(id: node, kind: kind(of: node), process: process)
+            tabs.append(.browse(tab))
             Task { await tab.load() }
         }
         active = node
@@ -305,6 +332,7 @@ struct Editing: Identifiable {
 
     private func closeTabs(where shouldClose: (Tab) -> Bool) {
         let index = tabs.firstIndex { $0.id == active } ?? 0
+        for case .query(let tab) in tabs.filter(shouldClose) { tab.endSession() }
         tabs.removeAll(where: shouldClose)
         guard !tabs.contains(where: { $0.id == active }) else { return }
 

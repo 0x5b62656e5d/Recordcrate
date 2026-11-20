@@ -8,16 +8,15 @@ struct TabArea: View {
         if let tab = workspace.activeTab {
             VStack(spacing: 0) {
                 TabBar()
-                if tab.isKeys {
-                    filterField(tab)
-                    Divider()
+                switch tab {
+                case .browse(let tab):
+                    browse(tab)
+                case .query:
+                    Color(nsColor: .textBackgroundColor)
                 }
-                content(tab)
-                Divider()
-                bottomBar(tab)
             }
             .navigationTitle(tab.name)
-            .navigationSubtitle(tab.schema ?? "")
+            .navigationSubtitle(subtitle(tab))
         } else {
             Text("Select a table")
                 .foregroundStyle(.secondary)
@@ -25,7 +24,24 @@ struct TabArea: View {
         }
     }
 
-    private func filterField(_ tab: Tab) -> some View {
+    @ViewBuilder private func browse(_ tab: BrowseTab) -> some View {
+        if tab.isKeys {
+            filterField(tab)
+            Divider()
+        }
+        content(tab)
+        Divider()
+        bottomBar(tab)
+    }
+
+    private func subtitle(_ tab: Tab) -> String {
+        switch tab {
+        case .browse(let tab): tab.schema ?? ""
+        case .query(let tab): tab.database
+        }
+    }
+
+    private func filterField(_ tab: BrowseTab) -> some View {
         @Bindable var tab = tab
 
         return HStack {
@@ -40,7 +56,7 @@ struct TabArea: View {
         .frame(height: 30)
     }
 
-    private func content(_ tab: Tab) -> some View {
+    private func content(_ tab: BrowseTab) -> some View {
         Grid(tab: tab)
             .overlay {
                 if tab.mode == .json, let page = tab.page { JSONView(page: page) }
@@ -63,13 +79,13 @@ struct TabArea: View {
             }
     }
 
-    private func bottomBar(_ tab: Tab) -> some View {
+    private func bottomBar(_ tab: BrowseTab) -> some View {
         @Bindable var tab = tab
 
         return HStack {
             Picker("View", selection: $tab.mode) {
-                Text("Data").tag(Tab.Mode.data)
-                Text("JSON").tag(Tab.Mode.json)
+                Text("Data").tag(BrowseTab.Mode.data)
+                Text("JSON").tag(BrowseTab.Mode.json)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
@@ -98,7 +114,7 @@ struct TabArea: View {
         .frame(height: 38)
     }
 
-    private func status(_ tab: Tab, _ page: Page) -> String {
+    private func status(_ tab: BrowseTab, _ page: Page) -> String {
         let time = tab.duration.map { " · \($0.formatted(.units(allowed: [.milliseconds], width: .abbreviated)))" } ?? ""
         guard !page.rows.isEmpty else { return "No rows" + time }
 

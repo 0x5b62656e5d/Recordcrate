@@ -2,7 +2,33 @@ import AppKit
 import Observation
 import RecordcrateKit
 
-@Observable final class Tab: Identifiable {
+enum Tab: Identifiable {
+    case browse(BrowseTab)
+    case query(QueryTab)
+
+    var id: Node {
+        switch self {
+        case .browse(let tab): tab.id
+        case .query(let tab): tab.id
+        }
+    }
+
+    var name: String {
+        switch self {
+        case .browse(let tab): tab.name
+        case .query(let tab): tab.name
+        }
+    }
+
+    var ref: DatabaseRef? {
+        switch self {
+        case .browse(let tab): tab.id.database.map { DatabaseRef(connection: tab.id.connection, database: $0) }
+        case .query(let tab): tab.ref
+        }
+    }
+}
+
+@Observable final class BrowseTab: Identifiable {
     enum Mode {
         case data, json
     }

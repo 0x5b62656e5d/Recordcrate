@@ -3,7 +3,7 @@ import RecordcrateKit
 import SwiftUI
 
 struct Grid: NSViewRepresentable {
-    let tab: Tab
+    let tab: BrowseTab
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -40,11 +40,11 @@ struct Grid: NSViewRepresentable {
         private static let nullFont = NSFont(descriptor: font.fontDescriptor.withSymbolicTraits(.italic), size: 12) ?? font
         private static let characterWidth = "0".size(withAttributes: [.font: font]).width
 
-        private var tab: Tab?
+        private var tab: BrowseTab?
         private var page: Page?
         private var offset = 0
 
-        func show(_ tab: Tab, in scroll: NSScrollView) {
+        func show(_ tab: BrowseTab, in scroll: NSScrollView) {
             guard let table = scroll.documentView as? NSTableView else { return }
             let switched = self.tab !== tab
             if switched {

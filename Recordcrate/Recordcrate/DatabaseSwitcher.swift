@@ -6,28 +6,33 @@ struct DatabaseSwitcher: View {
 
     var body: some View {
         Menu {
-            ForEach(workspace.connections.filter { workspace.databases[$0.id] != nil }) { connection in
+            ForEach(workspace.connections.filter { isListed($0) }) { connection in
                 Section(connection.name) {
                     ForEach(workspace.databases[connection.id] ?? [], id: \.self) { database in
                         let ref = DatabaseRef(connection: connection.id, database: database)
-                        Toggle(database, isOn: Binding { workspace.current == ref } set: { _ in workspace.current = ref })
+                        Toggle(database, isOn: Binding { workspace.target == ref } set: { _ in workspace.setTarget(ref) })
                     }
                 }
             }
         } label: {
             HStack(spacing: 6) {
                 Circle()
-                    .fill(workspace.current == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tint))
+                    .fill(workspace.target == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tint))
                     .frame(width: 7, height: 7)
                 Text(title)
             }
         }
         .menuIndicator(.visible)
-        .disabled(workspace.current == nil)
+        .disabled(workspace.target == nil)
+    }
+
+    private func isListed(_ connection: SavedConnection) -> Bool {
+        guard workspace.databases[connection.id] != nil else { return false }
+        return workspace.activeQuery.map { $0.id.connection == connection.id } ?? true
     }
 
     private var title: String {
-        guard let current = workspace.current, let connection = workspace.connection(current.connection) else { return "No Database" }
-        return "\(connection.name) · \(current.database)"
+        guard let target = workspace.target, let connection = workspace.connection(target.connection) else { return "No Database" }
+        return "\(connection.name) · \(target.database)"
     }
 }
