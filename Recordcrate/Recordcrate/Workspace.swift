@@ -315,7 +315,7 @@ struct Editing: Identifiable {
 
     func export() {
         if let tab = activeBrowse, tab.page != nil {
-            guard let (url, format) = ExportFormat.choose(name: tab.name, from: tab.isKeys || tab.isReadOnly ? [.csv, .json] : ExportFormat.allCases) else { return }
+            guard let (url, format) = ExportFormat.choose(name: tab.name, from: tab.isKeys ? [.csv, .json] : ExportFormat.allCases) else { return }
             let export = Export(name: tab.name, total: tab.page?.total.flatMap { $0.exact ? $0.count : nil })
             exporting = export
             export.task = Task {

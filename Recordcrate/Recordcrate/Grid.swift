@@ -254,7 +254,7 @@ struct Grid: NSViewRepresentable {
             formats.addItem(Action.item("CSV") { [weak self] in self?.copy(rows, as: .csv) })
             formats.addItem(Action.item("JSON") { [weak self] in self?.copy(rows, as: .json) })
             formats.addItem(Action.item("Markdown Table") { [weak self] in self?.copy(rows, as: .markdown) })
-            if let tab, !tab.isKeys, !tab.isReadOnly {
+            if let tab, !tab.isKeys {
                 formats.addItem(.separator())
                 formats.addItem(Action.item("INSERT Statements") { tab.copyStatements(.insert, rows: rows) })
                 if !tab.primaryKey.isEmpty {
