@@ -373,10 +373,25 @@ struct Editing: Identifiable {
         }
     }
 
-    private func openTab(_ node: Node) {
+    func follow(_ column: Page.Column, value: String, from id: Node) {
+        guard let reference = column.references, let database = id.database else { return }
+        let node = Node.object(id.connection, database, reference.schema, reference.table)
+        let filter = "\(Formats.identifier(reference.column)) = \(Formats.literal(value, kind: column.kind))"
+
+        if case .browse(let tab)? = tabs.first(where: { $0.id == node }) {
+            tab.reload(filter: filter)
+        } else {
+            openTab(node, filter: filter)
+        }
+        selection = node
+    }
+
+    private func openTab(_ node: Node, filter: String = "") {
         if !tabs.contains(where: { $0.id == node }) {
             guard let process = processes[node.connection] else { return }
             let tab = BrowseTab(id: node, kind: kind(of: node), process: process)
+            tab.filter = filter
+            tab.filterText = filter
             tab.undoManager = undoManager
             tabs.append(.browse(tab))
             Task { await tab.load() }

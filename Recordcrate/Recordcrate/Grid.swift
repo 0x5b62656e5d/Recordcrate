@@ -14,6 +14,7 @@ protocol GridSource: AnyObject {
 
 struct Grid: NSViewRepresentable {
     let source: any GridSource
+    var follow: ((Page.Column, String) -> Void)?
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -46,6 +47,7 @@ struct Grid: NSViewRepresentable {
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
+        context.coordinator.follow = follow
         context.coordinator.show(source, in: scroll)
     }
 
@@ -67,6 +69,7 @@ struct Grid: NSViewRepresentable {
         private var editing: (row: Int, column: Int)?
         private var focusColumn = 1
         private weak var table: NSTableView?
+        var follow: ((Page.Column, String) -> Void)?
 
         var tab: BrowseTab? {
             source as? BrowseTab
@@ -133,6 +136,8 @@ struct Grid: NSViewRepresentable {
             let cell = tableView.makeView(withIdentifier: Cell.identifier, owner: nil) as? Cell ?? Cell()
             guard let field = cell.textField else { return cell }
             let status = tab?.status(row)
+            cell.link = nil
+            cell.isRowSelected = tableView.isRowSelected(row)
             cell.tint = status == .inserted ? .systemGreen : status == .deleted ? .systemRed : nil
             field.isEditable = false
             field.drawsBackground = false
@@ -150,6 +155,10 @@ struct Grid: NSViewRepresentable {
                 field.textColor = placeholder == nil ? .labelColor : .tertiaryLabelColor
                 field.alignment = [.integer, .float, .decimal].contains(columns[index].kind) ? .right : .left
                 if status == nil, changes.edits[row]?[index] != nil { cell.tint = .controlAccentColor }
+                if let follow, columns[index].references != nil, row < rows.count, let value = rows[row][index] {
+                    let column = columns[index]
+                    cell.link = { follow(column, value) }
+                }
                 if status == .deleted {
                     let paragraph = NSMutableParagraphStyle()
                     paragraph.alignment = field.alignment
@@ -167,6 +176,9 @@ struct Grid: NSViewRepresentable {
         func tableViewSelectionDidChange(_ notification: Notification) {
             guard let table = notification.object as? NSTableView else { return }
             source?.selection = table.selectedRowIndexes
+            table.enumerateAvailableRowViews { rowView, _ in
+                for column in 0..<rowView.numberOfColumns { (rowView.view(atColumn: column) as? Cell)?.isRowSelected = rowView.isSelected }
+            }
         }
 
         @objc func click(_ table: NSTableView) {
@@ -213,6 +225,9 @@ struct Grid: NSViewRepresentable {
                 let value = self.rows[row][index]
                 menu.addItem(Action.item("Filter by This Value") { tab.addFilter(Formats.condition(column, value, equal: true)) })
                 menu.addItem(Action.item("Exclude This Value") { tab.addFilter(Formats.condition(column, value, equal: false)) })
+                if let follow, column.references != nil, let value {
+                    menu.addItem(Action.item("Open Referenced Row") { follow(column, value) })
+                }
                 menu.addItem(.separator())
             }
             if let tab, tab.isEditable {
@@ -423,6 +438,21 @@ private final class Cell: NSTableCellView {
         didSet { layer?.backgroundColor = tint?.withAlphaComponent(0.18).cgColor }
     }
 
+    var link: (() -> Void)? {
+        didSet { update() }
+    }
+
+    var isRowSelected = false {
+        didSet { update() }
+    }
+
+    private var isHovering = false {
+        didSet { update() }
+    }
+
+    private let arrow = NSButton()
+    private var trailing: NSLayoutConstraint?
+
     init() {
         super.init(frame: .zero)
         identifier = Self.identifier
@@ -435,11 +465,43 @@ private final class Cell: NSTableCellView {
         addSubview(field)
         textField = field
 
+        arrow.image = NSImage(systemSymbolName: "arrow.right.circle", accessibilityDescription: "Open Referenced Row")
+        arrow.isBordered = false
+        arrow.contentTintColor = .secondaryLabelColor
+        arrow.toolTip = "Open Referenced Row"
+        arrow.target = self
+        arrow.action = #selector(open)
+        arrow.isHidden = true
+        arrow.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(arrow)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
+
+        let trailing = field.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8)
+        self.trailing = trailing
         NSLayoutConstraint.activate([
             field.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            field.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            trailing,
             field.centerYAnchor.constraint(equalTo: centerYAnchor),
+            arrow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            arrow.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovering = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovering = false
+    }
+
+    private func update() {
+        arrow.isHidden = link == nil || !(isHovering || isRowSelected)
+        trailing?.constant = link == nil ? -8 : -26
+    }
+
+    @objc private func open() {
+        link?()
     }
 
     required init?(coder: NSCoder) {

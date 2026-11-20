@@ -84,7 +84,7 @@ struct TabArea: View {
     }
 
     private func content(_ tab: BrowseTab) -> some View {
-        Grid(source: tab)
+        Grid(source: tab) { workspace.follow($0, value: $1, from: tab.id) }
             .overlay {
                 if tab.mode == .json, tab.page != nil { JSONView(columns: tab.columns, rows: tab.rows) }
             }

@@ -52,13 +52,15 @@ struct Inspector: View {
     }
 
     private func field(_ source: any GridSource, _ tab: BrowseTab?, row: Int, column: Int) -> Field {
-        guard let tab else { return Field(column: source.columns[column], edit: .value(source.rows[row][column]), isStaged: false, stage: nil) }
+        guard let tab else { return Field(column: source.columns[column], edit: .value(source.rows[row][column]), isStaged: false, stage: nil, follow: nil) }
         let isEditable = tab.isEditable && tab.status(row) != .deleted
+        let value = row < tab.rows.count ? tab.rows[row][column] : nil
         return Field(
             column: source.columns[column],
             edit: tab.edit(row, column),
             isStaged: tab.changes.edits[row]?[column] != nil,
-            stage: isEditable ? { tab.stage($0, row: row, column: column) } : nil
+            stage: isEditable ? { tab.stage($0, row: row, column: column) } : nil,
+            follow: source.columns[column].references == nil ? nil : value.map { value in { workspace.follow(source.columns[column], value: value, from: tab.id) } }
         )
     }
 }
@@ -68,6 +70,7 @@ private struct Field: View {
     let edit: BrowseTab.Edit
     let isStaged: Bool
     let stage: ((BrowseTab.Edit) -> Void)?
+    let follow: (() -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -78,7 +81,15 @@ private struct Field: View {
             }
             .font(.caption)
             .lineLimit(1)
-            editor
+            HStack(spacing: 4) {
+                editor
+                if let follow {
+                    Button("Open Referenced Row", systemImage: "arrow.right.circle", action: follow)
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.borderless)
+                        .help("Open Referenced Row")
+                }
+            }
         }
         .contextMenu {
             if let stage {
