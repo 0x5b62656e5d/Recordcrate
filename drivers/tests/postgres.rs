@@ -1,0 +1,615 @@
+use drivers::engines::TlsMode;
+use drivers::engines::postgres::tls;
+use drivers::handler::{self, State};
+use serde_json::{Value, json};
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::str::FromStr;
+use std::sync::Arc;
+use tokio_postgres::config::{Host, SslMode};
+use tokio_postgres::{Client, Config};
+
+const SETUP_SQL: &str = r#"
+CREATE TABLE items (id int PRIMARY KEY, name text);
+INSERT INTO items SELECT g, 'item ' || g FROM generate_series(1, 25) g;
+CREATE VIEW items_view AS SELECT * FROM items;
+CREATE MATERIALIZED VIEW items_mat AS SELECT * FROM items;
+CREATE TABLE parted (id int) PARTITION BY RANGE (id);
+CREATE TABLE parted_low PARTITION OF parted FOR VALUES FROM (0) TO (100);
+CREATE TABLE "weird ""name""" ("odd ""col""" int, "select" text);
+INSERT INTO "weird ""name""" VALUES (2, 'two'), (1, 'one');
+CREATE TABLE types (
+    id int,
+    flag boolean,
+    data bytea,
+    note text,
+    label varchar(10),
+    created timestamp,
+    created_tz timestamptz,
+    day date,
+    moment time,
+    doc jsonb,
+    raw json,
+    uid uuid,
+    price numeric(10, 2),
+    big bigint,
+    ratio double precision,
+    tags int[]
+);
+INSERT INTO types VALUES
+    (1, true, '\xdeadbeef', NULL, 'hi', '2026-11-10 10:00:12', '2026-11-10 10:00:12+00',
+     '2026-11-10', '10:00:12', '{"a": 1}', '{"b":2}', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11',
+     12.50, 9007199254740993, 1.5, '{1,2}'),
+    (2, false, '\x', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+"#;
+
+struct Server {
+    config: Config,
+    database: String,
+    host: String,
+    mode: &'static str,
+    password: String,
+    port: u16,
+    user: String,
+}
+
+fn server() -> Option<Server> {
+    dotenv::dotenv().ok();
+    let url: String = match std::env::var("POSTGRES_URL") {
+        Ok(url) => url,
+        Err(_) => {
+            println!("skipping: POSTGRES_URL is not set");
+
+            return None;
+        }
+    };
+
+    let config: Config = Config::from_str(&url).expect("POSTGRES_URL is not a valid URL");
+    let host: String = match config.get_hosts().first() {
+        Some(Host::Tcp(host)) => host.clone(),
+        _ => panic!("POSTGRES_URL needs a TCP host"),
+    };
+    assert!(
+        host != "localhost" && !host.starts_with("127.") && host != "::1",
+        "refusing to test against a local server"
+    );
+    let mode: &'static str = match config.get_ssl_mode() {
+        SslMode::Disable => "disable",
+        SslMode::Prefer => "prefer",
+        _ => "require",
+    };
+
+    Some(Server {
+        database: config.get_dbname().unwrap_or("postgres").to_string(),
+        host,
+        mode,
+        password: String::from_utf8(config.get_password().unwrap_or_default().to_vec())
+            .expect("password is not UTF-8"),
+        port: config.get_ports().first().copied().unwrap_or(5432),
+        user: config
+            .get_user()
+            .expect("POSTGRES_URL needs a user")
+            .to_string(),
+        config,
+    })
+}
+
+fn connect_params(server: &Server, database: &str, mode: &str) -> Value {
+    json!({
+        "engine": "postgres",
+        "host": server.host,
+        "port": server.port,
+        "user": server.user,
+        "password": server.password,
+        "database": database,
+        "path": null,
+        "tls": { "mode": mode, "ca_file": null, "cert_file": null, "key_file": null },
+    })
+}
+
+fn random() -> String {
+    format!("{:016x}", RandomState::new().build_hasher().finish())
+}
+
+async fn admin(server: &Server, database: &str) -> Client {
+    let mut config: Config = server.config.clone();
+    config.dbname(database);
+    let connector = tls::connector(TlsMode::Prefer, &None).expect("TLS connector");
+    let (client, connection) = config.connect(connector).await.expect("admin connect");
+    tokio::spawn(connection);
+
+    client
+}
+
+async fn call(state: &State, method: &str, params: Value) -> Result<Value, String> {
+    match handler::handle(Arc::clone(state), method.to_string(), Some(params)).await {
+        Some(Ok(value)) => Ok(value),
+        Some(Err(err)) => Err(err.to_string()),
+        None => panic!("unknown method {}", method),
+    }
+}
+
+async fn connected(server: &Server) -> State {
+    let state: State = State::default();
+    call(
+        &state,
+        "connect",
+        connect_params(server, &server.database, server.mode),
+    )
+    .await
+    .expect("connect");
+
+    state
+}
+
+fn browse(database: &str, schema: &str, object: &str, extra: Value) -> Value {
+    let mut params: Value = json!({
+        "database": database,
+        "schema": schema,
+        "object": object,
+        "sort": [],
+        "filter": null,
+        "limit": 50,
+        "page": null,
+    });
+    for (key, value) in extra.as_object().expect("object") {
+        params[key] = value.clone();
+    }
+
+    params
+}
+
+fn column(page: &Value, row: usize, name: &str) -> Value {
+    let index: usize = page["columns"]
+        .as_array()
+        .expect("columns")
+        .iter()
+        .position(|column| column["name"] == name)
+        .expect("column exists");
+
+    page["rows"][row][index].clone()
+}
+
+fn kind(page: &Value, name: &str) -> String {
+    page["columns"]
+        .as_array()
+        .expect("columns")
+        .iter()
+        .find(|column| column["name"] == name)
+        .expect("column exists")["kind"]
+        .as_str()
+        .expect("kind")
+        .to_string()
+}
+
+async fn with_schema<F, Fut>(server: Server, body: F)
+where
+    F: FnOnce(Arc<Server>, String) -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let schema: String = format!("recordcrate_test_{}", random());
+    let client: Client = admin(&server, &server.database).await;
+    client
+        .batch_execute(&format!(
+            "CREATE SCHEMA {schema}; SET search_path TO {schema}; {SETUP_SQL}"
+        ))
+        .await
+        .expect("setup");
+
+    let server: Arc<Server> = Arc::new(server);
+    let outcome = tokio::spawn(body(Arc::clone(&server), schema.clone())).await;
+
+    client
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .expect("drop scratch schema");
+    if let Err(err) = outcome {
+        std::panic::resume_unwind(err.into_panic());
+    }
+}
+
+#[tokio::test]
+async fn not_connected() {
+    let state: State = State::default();
+    let err: String = call(&state, "databases", json!({})).await.unwrap_err();
+    assert_eq!(err, "Not connected");
+
+    let err: String = call(&state, "browse", browse("x", "public", "x", json!({})))
+        .await
+        .unwrap_err();
+    assert_eq!(err, "Not connected");
+}
+
+#[tokio::test]
+async fn catalog_and_browse() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_schema(server, |server, schema| async move {
+        let state: State = State::default();
+        let result: Value = call(
+            &state,
+            "connect",
+            connect_params(&server, &server.database, server.mode),
+        )
+        .await
+        .expect("connect");
+        assert!(
+            result["server"]
+                .as_str()
+                .unwrap()
+                .starts_with("PostgreSQL ")
+        );
+        assert_eq!(result["database"], server.database.as_str());
+
+        let databases: Value = call(&state, "databases", json!({})).await.unwrap();
+        assert!(
+            databases
+                .as_array()
+                .unwrap()
+                .contains(&json!({ "name": server.database }))
+        );
+        assert!(
+            !databases
+                .as_array()
+                .unwrap()
+                .contains(&json!({ "name": "template0" }))
+        );
+
+        let schemas: Value = call(&state, "schemas", json!({ "database": server.database }))
+            .await
+            .unwrap();
+        let schemas: &Vec<Value> = schemas.as_array().unwrap();
+        assert!(schemas.contains(&json!({ "name": schema })));
+        assert!(!schemas.contains(&json!({ "name": "pg_catalog" })));
+        assert!(!schemas.contains(&json!({ "name": "information_schema" })));
+
+        let objects: Value = call(
+            &state,
+            "objects",
+            json!({ "database": server.database, "schema": schema }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            objects,
+            json!([
+                { "name": "items", "kind": "table" },
+                { "name": "items_mat", "kind": "view" },
+                { "name": "items_view", "kind": "view" },
+                { "name": "parted", "kind": "table" },
+                { "name": "types", "kind": "table" },
+                { "name": "weird \"name\"", "kind": "table" },
+            ])
+        );
+
+        let db: &str = &server.database;
+        let ascending: Value =
+            json!({ "sort": [{ "column": "id", "descending": false }], "limit": 10 });
+        let first: Value = call(
+            &state,
+            "browse",
+            browse(db, &schema, "items", ascending.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first["rows"].as_array().unwrap().len(), 10);
+        assert_eq!(first["rows"][0], json!(["1", "item 1"]));
+        assert_eq!(first["next_page"], "10");
+        assert_eq!(first["total"], json!({ "count": 25, "exact": true }));
+        assert_eq!(
+            first["columns"][0],
+            json!({ "name": "id", "type": "integer", "kind": "integer" })
+        );
+
+        let mut extra: Value = ascending.clone();
+        extra["page"] = first["next_page"].clone();
+        let second: Value = call(&state, "browse", browse(db, &schema, "items", extra))
+            .await
+            .unwrap();
+        assert_eq!(second["rows"][0][0], "11");
+        assert_eq!(second["next_page"], "20");
+
+        let mut extra: Value = ascending.clone();
+        extra["page"] = second["next_page"].clone();
+        let last: Value = call(&state, "browse", browse(db, &schema, "items", extra))
+            .await
+            .unwrap();
+        assert_eq!(last["rows"].as_array().unwrap().len(), 5);
+        assert_eq!(last["rows"][4][0], "25");
+        assert_eq!(last["next_page"], Value::Null);
+
+        let descending: Value = call(
+            &state,
+            "browse",
+            browse(
+                db,
+                &schema,
+                "items",
+                json!({ "sort": [{ "column": "id", "descending": true }] }),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(descending["rows"][0][0], "25");
+        assert_eq!(descending["next_page"], Value::Null);
+
+        let err: String = call(
+            &state,
+            "browse",
+            browse(
+                db,
+                &schema,
+                "items",
+                json!({ "sort": [{ "column": "id; DROP TABLE items", "descending": false }] }),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Unknown sort column: id; DROP TABLE items");
+
+        let err: String = call(&state, "browse", browse(db, &schema, "missing", json!({})))
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("No such table"), "{}", err);
+
+        let err: String = call(
+            &state,
+            "browse",
+            browse(db, &schema, "items", json!({ "page": "x" })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Invalid page: x");
+
+        let view: Value = call(
+            &state,
+            "browse",
+            browse(db, &schema, "items_view", json!({ "limit": 5 })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(view["rows"].as_array().unwrap().len(), 5);
+        assert_eq!(view["total"], Value::Null);
+
+        let weird: Value = call(
+            &state,
+            "browse",
+            browse(
+                db,
+                &schema,
+                "weird \"name\"",
+                json!({ "sort": [{ "column": "odd \"col\"", "descending": false }] }),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(weird["rows"], json!([["1", "one"], ["2", "two"]]));
+        assert_eq!(weird["columns"][1]["name"], "select");
+
+        let types: Value = call(
+            &state,
+            "browse",
+            browse(
+                db,
+                &schema,
+                "types",
+                json!({ "sort": [{ "column": "id", "descending": false }] }),
+            ),
+        )
+        .await
+        .unwrap();
+        let expected: [(&str, &str, Value, Value); 15] = [
+            ("flag", "boolean", json!("true"), json!("false")),
+            ("data", "bytes", json!("\\xdeadbeef"), json!("\\x")),
+            ("note", "text", Value::Null, Value::Null),
+            ("label", "text", json!("hi"), Value::Null),
+            (
+                "created",
+                "timestamp",
+                json!("2026-11-10 10:00:12"),
+                Value::Null,
+            ),
+            ("created_tz", "timestamp", Value::Null, Value::Null),
+            ("day", "date", json!("2026-11-10"), Value::Null),
+            ("moment", "time", json!("10:00:12"), Value::Null),
+            ("doc", "json", json!("{\"a\": 1}"), Value::Null),
+            ("raw", "json", json!("{\"b\":2}"), Value::Null),
+            (
+                "uid",
+                "uuid",
+                json!("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
+                Value::Null,
+            ),
+            ("price", "decimal", json!("12.50"), Value::Null),
+            ("big", "integer", json!("9007199254740993"), Value::Null),
+            ("ratio", "float", json!("1.5"), Value::Null),
+            ("tags", "other", json!("{1,2}"), Value::Null),
+        ];
+        for (name, expected_kind, first, second) in expected {
+            assert_eq!(kind(&types, name), expected_kind, "kind of {}", name);
+            if name != "created_tz" {
+                assert_eq!(column(&types, 0, name), first, "row 1 {}", name);
+            }
+            assert_eq!(column(&types, 1, name), second, "row 2 {}", name);
+        }
+        assert!(
+            column(&types, 0, "created_tz")
+                .as_str()
+                .unwrap()
+                .starts_with("2026-11-10")
+        );
+        assert_eq!(types["columns"][4]["type"], "character varying(10)");
+        assert_eq!(types["columns"][12]["type"], "numeric(10,2)");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn switches_database() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    let scratch: String = format!("recordcrate_test_{}", random());
+    let client: Client = admin(&server, &server.database).await;
+    client
+        .batch_execute(&format!("CREATE DATABASE {}", scratch))
+        .await
+        .expect("create scratch database");
+
+    let server: Arc<Server> = Arc::new(server);
+    let outcome = tokio::spawn({
+        let server: Arc<Server> = Arc::clone(&server);
+        let scratch: String = scratch.clone();
+        async move {
+            let setup: Client = admin(&server, &scratch).await;
+            setup
+                .batch_execute(
+                    "CREATE TABLE notes (body text); INSERT INTO notes VALUES ('elsewhere')",
+                )
+                .await
+                .expect("setup scratch database");
+
+            let state: State = connected(&server).await;
+            let databases: Value = call(&state, "databases", json!({})).await.unwrap();
+            assert!(
+                databases
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!({ "name": scratch }))
+            );
+
+            let schemas: Value = call(&state, "schemas", json!({ "database": scratch }))
+                .await
+                .unwrap();
+            assert!(
+                schemas
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!({ "name": "public" }))
+            );
+
+            let objects: Value = call(
+                &state,
+                "objects",
+                json!({ "database": scratch, "schema": "public" }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(objects, json!([{ "name": "notes", "kind": "table" }]));
+
+            let page: Value = call(
+                &state,
+                "browse",
+                browse(&scratch, "public", "notes", json!({})),
+            )
+            .await
+            .unwrap();
+            assert_eq!(page["rows"], json!([["elsewhere"]]));
+
+            let home: Value = call(&state, "schemas", json!({ "database": server.database }))
+                .await
+                .unwrap();
+            assert!(
+                home.as_array()
+                    .unwrap()
+                    .contains(&json!({ "name": "public" }))
+            );
+        }
+    })
+    .await;
+
+    client
+        .batch_execute(&format!("DROP DATABASE {} WITH (FORCE)", scratch))
+        .await
+        .expect("drop scratch database");
+    if let Err(err) = outcome {
+        std::panic::resume_unwind(err.into_panic());
+    }
+}
+
+#[tokio::test]
+async fn tls_require() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    let state: State = State::default();
+    let result: Result<Value, String> = call(
+        &state,
+        "connect",
+        connect_params(&server, &server.database, "require"),
+    )
+    .await;
+    match result {
+        Ok(result) => assert!(
+            result["server"]
+                .as_str()
+                .unwrap()
+                .starts_with("PostgreSQL ")
+        ),
+        Err(err) if err.contains("does not support TLS") => {
+            println!("skipping: server does not support TLS ({})", err)
+        }
+        Err(err) => panic!("require failed: {}", err),
+    }
+
+    let verified: Result<Value, String> = call(
+        &state,
+        "connect",
+        connect_params(&server, &server.database, "verify-full"),
+    )
+    .await;
+    println!(
+        "verify-full: {:?}",
+        verified.map(|result| result["server"].clone())
+    );
+}
+
+#[tokio::test]
+async fn bad_params() {
+    let state: State = State::default();
+    let err: String = call(&state, "connect", json!({ "engine": "oracle" }))
+        .await
+        .unwrap_err();
+    assert_eq!(err, "Unknown engine: oracle");
+
+    let err: String = call(&state, "connect", json!({ "host": "x" }))
+        .await
+        .unwrap_err();
+    assert!(
+        err.starts_with("Invalid params: missing field `engine`"),
+        "{}",
+        err
+    );
+
+    let err: String = call(
+        &state,
+        "connect",
+        json!({ "engine": "postgres", "host": "x", "user": "x", "tls": { "mode": "maybe" } }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, "Unknown TLS mode: maybe");
+}
+
+#[tokio::test]
+async fn bad_password() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    let mut params: Value = connect_params(&server, &server.database, server.mode);
+    params["password"] = json!("definitely wrong");
+    let err: String = call(&State::default(), "connect", params)
+        .await
+        .unwrap_err();
+    println!("bad password: {}", err);
+    assert!(err.starts_with("password authentication failed"), "{}", err);
+}
