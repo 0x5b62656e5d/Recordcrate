@@ -1495,3 +1495,107 @@ async fn read_only() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn unquoted_name_hint() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    let scratch: String = format!("recordcrate_test_{}", random());
+    let client: Client = admin(&server, &server.database).await;
+    client
+        .batch_execute(&format!("CREATE DATABASE {}", scratch))
+        .await
+        .expect("create scratch database");
+
+    let server: Arc<Server> = Arc::new(server);
+    let outcome = tokio::spawn({
+        let server: Arc<Server> = Arc::clone(&server);
+        let scratch: String = scratch.clone();
+        async move {
+            let setup: Client = admin(&server, &scratch).await;
+            setup
+                .batch_execute("CREATE TABLE \"John\" (id int); INSERT INTO \"John\" VALUES (1)")
+                .await
+                .expect("setup scratch database");
+
+            let state: State = State::default();
+            call(
+                &state,
+                "connect",
+                connect_params(&server, &scratch, server.mode),
+            )
+            .await
+            .expect("connect");
+            let hint: &str = "Postgres lowercases names that aren't in double quotes.";
+
+            for session in [Some("a"), None] {
+                let err: String = execute(&state, &scratch, session, "SELECT * FROM John", 10)
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    err,
+                    format!(
+                        "relation \"john\" does not exist (at character 15) Did you mean \"John\"? {hint}"
+                    )
+                );
+            }
+            let found: Value = execute(&state, &scratch, None, "SELECT * FROM \"John\"", 10)
+                .await
+                .unwrap();
+            assert_eq!(found["rows"], json!([["1"]]));
+
+            let err: String = call(
+                &state,
+                "browse",
+                browse(
+                    &scratch,
+                    "public",
+                    "John",
+                    json!({ "filter": "id IN (SELECT id FROM John)" }),
+                ),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err,
+                format!("relation \"john\" does not exist Did you mean \"John\"? {hint}")
+            );
+
+            setup
+                .batch_execute("CREATE SCHEMA crm; CREATE TABLE crm.\"John\" (id int)")
+                .await
+                .expect("setup crm schema");
+            let err: String = execute(&state, &scratch, Some("a"), "SELECT * FROM crm.John", 10)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err,
+                format!(
+                    "relation \"crm.john\" does not exist (at character 15) Did you mean \"crm\".\"John\"? {hint}"
+                )
+            );
+
+            let err: String = execute(&state, &scratch, Some("a"), "SELECT * FROM John", 10)
+                .await
+                .unwrap_err();
+            assert_eq!(err, "relation \"john\" does not exist (at character 15)");
+
+            let err: String = execute(&state, &scratch, Some("a"), "SELECT * FROM nobody", 10)
+                .await
+                .unwrap_err();
+            assert_eq!(err, "relation \"nobody\" does not exist (at character 15)");
+        }
+    })
+    .await;
+
+    client
+        .batch_execute(&format!("DROP DATABASE {} WITH (FORCE)", scratch))
+        .await
+        .expect("drop scratch database");
+    if let Err(err) = outcome {
+        std::panic::resume_unwind(err.into_panic());
+    }
+}
