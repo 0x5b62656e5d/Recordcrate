@@ -620,3 +620,49 @@ async fn read_only() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn read_only_scripts() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_keys(server, |server, prefix| async move {
+        let state: State = State::default();
+        let mut params: Value = connect_params(&server, "disable");
+        params["read_only"] = json!(true);
+        call(&state, "connect", params).await.expect("connect");
+        let db: String = format!("db{}", server.database);
+
+        for command in [
+            format!("EVAL \"return redis.call('SET', KEYS[1], 'changed')\" 1 {prefix}string"),
+            "eval \"return 1\" 0".to_string(),
+            format!("EVALSHA e0e1f9fabfc9d4800c877a703b823ac0578ff8db 1 {prefix}string"),
+            format!("FCALL recordcrate_missing 1 {prefix}string"),
+        ] {
+            let err: String = execute(&state, &db, &command, 10).await.unwrap_err();
+            assert_eq!(err, "This connection is read-only", "{}", command);
+        }
+
+        let read: Value = execute(
+            &state,
+            &db,
+            &format!("EVAL_RO \"return redis.call('GET', KEYS[1])\" 1 {prefix}string"),
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(read["rows"], json!([["hello"]]));
+        let err: String = execute(
+            &state,
+            &db,
+            &format!("FCALL_RO recordcrate_missing 1 {prefix}string"),
+            10,
+        )
+        .await
+        .unwrap_err();
+        assert_ne!(err, "This connection is read-only");
+    })
+    .await;
+}

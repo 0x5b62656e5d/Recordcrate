@@ -28,6 +28,7 @@ const PREVIEW_ITEMS: usize = 5;
 const PREVIEW_LENGTH: usize = 200;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 const SCAN_ROUNDS: usize = 100;
+const SCRIPT_COMMANDS: [&str; 3] = ["eval", "evalsha", "fcall"];
 const UNSUPPORTED_COMMANDS: [&str; 13] = [
     "DISCARD",
     "EXEC",
@@ -236,6 +237,9 @@ impl Session {
             Some(name) => String::from_utf8_lossy(name).to_lowercase(),
             None => return Ok(false),
         };
+        if SCRIPT_COMMANDS.contains(&name.as_str()) {
+            return Ok(true);
+        }
         let command: Command = match self.command(connection, &name).await? {
             Some(command) => command,
             None => return Ok(false),
