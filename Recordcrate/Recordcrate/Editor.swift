@@ -29,6 +29,7 @@ final class Editor: NSObject, NSTextViewDelegate {
         text.delegate = self
         text.font = Self.font
         text.typingAttributes = [.font: Self.font, .foregroundColor: NSColor.textColor]
+        text.selectedTextAttributes = [.backgroundColor: NSColor.selectedTextBackgroundColor]
         text.isRichText = false
         text.importsGraphics = false
         text.allowsUndo = true
