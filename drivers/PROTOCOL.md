@@ -22,7 +22,7 @@ Errors use JSON-RPC error objects:
 ### `ping`
 
 ```json
-{ "name": "recordcrate-drivers", "version": "0.1.0", "protocol": 1 }
+{ "name": "recordcrate-drivers", "version": "0.1.0", "protocol": 2 }
 ```
 
 ### `describe`
@@ -157,3 +157,47 @@ Result:
 Key-value browse returns the columns `key`, `type`, `ttl` (seconds, null when the key never expires) and `value` (a short preview).
 
 Key-value databases are named `db0`, `db1`, and so on. Keys can't be sorted, so `sort` must be empty.
+
+### `execute`
+
+Runs one statement. The app splits scripts into statements and sends them one at a time, so a driver never has to.
+
+```json
+{
+  "database": "omnivault",
+  "session": "5E0B7C1A-…",
+  "query_id": "9F2D…",
+  "statement": "SELECT * FROM file_urls WHERE download",
+  "limit": 1000
+}
+```
+
+- `session` keeps server-side state (transactions, temp tables, `SET`) apart between query tabs. Statements with the same `session` and `database` run on the same server connection, one at a time, in the order they arrive. A null `session` uses the connection that `browse` uses.
+- `query_id` names this run for `cancel`.
+- At most `limit` rows come back; the driver stops reading after that instead of buffering the rest.
+- For key-value engines, `statement` is one command line, such as `HGETALL user:1`. Arguments are split on spaces, with single or double quotes around arguments that contain them.
+
+Result:
+
+```json
+{
+  "columns": [{ "name": "id", "type": "text", "kind": "text" }],
+  "rows": [["fu_6s9k9q0"]],
+  "affected": null,
+  "truncated": false
+}
+```
+
+- `columns` and `rows` follow the same rules as `browse`. A statement that returns no rows has empty `columns`.
+- `affected` is the number of rows changed, or null when the statement doesn't report one.
+- `truncated` is true when there were more than `limit` rows.
+
+A key-value reply becomes rows: a list is one row per item in a `value` column, a map is `field` and `value` columns, and anything else is a single row. Nested replies are rendered as JSON text.
+
+### `cancel`
+
+Params `{ "query_id": "9F2D…" }`. Stops that `execute` if it is still running; its response is then the error `"Query cancelled"`. Cancelling something that already finished does nothing. Engines that can't cancel return an error.
+
+### `end_session`
+
+Params `{ "session": "5E0B7C1A-…" }`. Closes the session's server connections, rolling back anything uncommitted. Sent when a query tab closes.
