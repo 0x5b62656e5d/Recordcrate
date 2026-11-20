@@ -482,3 +482,84 @@ async fn execute_cancel() {
         .unwrap();
     assert_eq!(ended, json!({}));
 }
+
+const METADATA_SQL: &str = r#"
+CREATE TABLE owners (id INTEGER PRIMARY KEY);
+CREATE TABLE pairs (b INTEGER, a INTEGER, note TEXT, PRIMARY KEY (a, b));
+CREATE TABLE meta (
+    id INTEGER PRIMARY KEY,
+    owner_id INTEGER NOT NULL REFERENCES owners (id),
+    implicit_id INTEGER REFERENCES owners,
+    pair_id INTEGER REFERENCES pairs,
+    label TEXT DEFAULT 'none',
+    a INTEGER,
+    b INTEGER,
+    FOREIGN KEY (a, b) REFERENCES pairs (a, b)
+);
+CREATE VIEW meta_view AS SELECT * FROM meta;
+"#;
+
+fn described(page: &Value, name: &str) -> Value {
+    page["columns"]
+        .as_array()
+        .expect("columns")
+        .iter()
+        .find(|column| column["name"] == name)
+        .expect("column exists")
+        .clone()
+}
+
+#[tokio::test]
+async fn browse_metadata() {
+    let scratch: Scratch = scratch();
+    Connection::open(&scratch.path)
+        .expect("open scratch file")
+        .execute_batch(METADATA_SQL)
+        .expect("setup metadata");
+    let state: State = connected(&scratch).await;
+
+    let meta: Value = call(&state, "browse", browse("meta", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(meta["primary_key"], json!(["id"]));
+    assert_eq!(
+        described(&meta, "owner_id"),
+        json!({
+            "name": "owner_id",
+            "type": "INTEGER",
+            "kind": "integer",
+            "nullable": false,
+            "default": null,
+            "values": null,
+            "references": { "schema": null, "table": "owners", "column": "id" },
+        })
+    );
+    assert_eq!(
+        described(&meta, "implicit_id")["references"],
+        json!({ "schema": null, "table": "owners", "column": "id" })
+    );
+    assert_eq!(described(&meta, "pair_id")["references"], Value::Null);
+
+    let label: Value = described(&meta, "label");
+    assert_eq!(label["nullable"], true);
+    assert_eq!(label["default"], "'none'");
+    assert_eq!(label["values"], Value::Null);
+
+    assert_eq!(described(&meta, "a")["references"], Value::Null);
+    assert_eq!(described(&meta, "b")["references"], Value::Null);
+
+    let pairs: Value = call(&state, "browse", browse("pairs", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(pairs["primary_key"], json!(["a", "b"]));
+
+    let view: Value = call(&state, "browse", browse("meta_view", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(view["primary_key"], json!([]));
+
+    let loose: Value = call(&state, "browse", browse("weird \"name\"", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(loose["primary_key"], json!([]));
+}

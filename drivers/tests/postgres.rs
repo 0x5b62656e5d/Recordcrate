@@ -989,3 +989,116 @@ async fn execute_cancel() {
         .unwrap();
     assert_eq!(unknown, json!({}));
 }
+
+const METADATA_SQL: &str = r#"
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+CREATE DOMAIN feeling AS mood;
+CREATE TABLE owners (id int PRIMARY KEY);
+CREATE TABLE pairs (b int, a int, note text, PRIMARY KEY (a, b));
+CREATE TABLE meta (
+    id serial PRIMARY KEY,
+    owner_id int NOT NULL REFERENCES owners (id),
+    label text DEFAULT 'none',
+    mood mood,
+    feeling feeling,
+    a int,
+    b int,
+    FOREIGN KEY (a, b) REFERENCES pairs (a, b)
+);
+CREATE VIEW meta_view AS SELECT * FROM meta;
+CREATE TABLE loose (x int, y text);
+"#;
+
+fn described(page: &Value, name: &str) -> Value {
+    page["columns"]
+        .as_array()
+        .expect("columns")
+        .iter()
+        .find(|column| column["name"] == name)
+        .expect("column exists")
+        .clone()
+}
+
+#[tokio::test]
+async fn browse_metadata() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_schema(server, |server, schema| async move {
+        let setup: Client = admin(&server, &server.database).await;
+        setup
+            .batch_execute(&format!("SET search_path TO {schema}; {METADATA_SQL}"))
+            .await
+            .expect("setup metadata");
+        let state: State = connected(&server).await;
+        let db: &str = &server.database;
+
+        let meta: Value = call(&state, "browse", browse(db, &schema, "meta", json!({})))
+            .await
+            .unwrap();
+        assert_eq!(meta["primary_key"], json!(["id"]));
+
+        let id: Value = described(&meta, "id");
+        assert_eq!(id["nullable"], false);
+        assert!(
+            id["default"].as_str().unwrap().starts_with("nextval("),
+            "{}",
+            id["default"]
+        );
+
+        assert_eq!(
+            described(&meta, "owner_id"),
+            json!({
+                "name": "owner_id",
+                "type": "integer",
+                "kind": "integer",
+                "nullable": false,
+                "default": null,
+                "values": null,
+                "references": { "schema": schema, "table": "owners", "column": "id" },
+            })
+        );
+
+        let label: Value = described(&meta, "label");
+        assert_eq!(label["nullable"], true);
+        assert_eq!(label["default"], "'none'::text");
+        assert_eq!(label["references"], Value::Null);
+
+        for name in ["mood", "feeling"] {
+            let column: Value = described(&meta, name);
+            assert_eq!(column["values"], json!(["sad", "ok", "happy"]), "{}", name);
+            assert_eq!(column["kind"], "text", "{}", name);
+        }
+        assert_eq!(described(&meta, "label")["values"], Value::Null);
+
+        assert_eq!(described(&meta, "a")["references"], Value::Null);
+        assert_eq!(described(&meta, "b")["references"], Value::Null);
+
+        let pairs: Value = call(&state, "browse", browse(db, &schema, "pairs", json!({})))
+            .await
+            .unwrap();
+        assert_eq!(pairs["primary_key"], json!(["a", "b"]));
+
+        let view: Value = call(
+            &state,
+            "browse",
+            browse(db, &schema, "meta_view", json!({})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(view["primary_key"], json!([]));
+        assert_eq!(
+            described(&view, "mood")["values"],
+            json!(["sad", "ok", "happy"])
+        );
+
+        let loose: Value = call(&state, "browse", browse(db, &schema, "loose", json!({})))
+            .await
+            .unwrap();
+        assert_eq!(loose["primary_key"], json!([]));
+        assert_eq!(described(&loose, "x")["nullable"], true);
+    })
+    .await;
+}
