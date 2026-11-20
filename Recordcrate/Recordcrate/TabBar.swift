@@ -65,7 +65,7 @@ private struct TabItem: View {
         }
         .padding(.horizontal, 10)
         .frame(width: width, height: 38)
-        .background(isActive ? Color(nsColor: .controlBackgroundColor) : .clear)
+        .background(isActive ? Color(nsColor: .controlBackgroundColor) : .clear, ignoresSafeAreaEdges: [])
         .overlay(alignment: .top) {
             if isActive { Rectangle().fill(.tint).frame(height: 2) }
         }
