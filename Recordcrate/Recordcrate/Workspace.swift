@@ -57,6 +57,7 @@ struct Editing: Identifiable {
     var deleting: SavedConnection?
     var queries = 0
     let history = QueryHistory()
+    @ObservationIgnored weak var undoManager: UndoManager?
 
     var selection: Node? {
         didSet {
@@ -83,6 +84,10 @@ struct Editing: Identifiable {
 
     var activeQuery: QueryTab? {
         if case .query(let tab)? = activeTab { tab } else { nil }
+    }
+
+    var activeBrowse: BrowseTab? {
+        if case .browse(let tab)? = activeTab { tab } else { nil }
     }
 
     var target: DatabaseRef? {
@@ -325,6 +330,7 @@ struct Editing: Identifiable {
         if !tabs.contains(where: { $0.id == node }) {
             guard let process = processes[node.connection] else { return }
             let tab = BrowseTab(id: node, kind: kind(of: node), process: process)
+            tab.undoManager = undoManager
             tabs.append(.browse(tab))
             Task { await tab.load() }
         }

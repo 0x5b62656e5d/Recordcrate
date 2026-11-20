@@ -3,6 +3,7 @@ import SwiftUI
 
 struct ContentView: View {
     @Environment(Workspace.self) private var workspace
+    @Environment(\.undoManager) private var undoManager
 
     var body: some View {
         @Bindable var workspace = workspace
@@ -16,6 +17,7 @@ struct ContentView: View {
                 }
         }
         .frame(minWidth: 720, minHeight: 420)
+        .onChange(of: undoManager, initial: true) { workspace.undoManager = undoManager }
         .sheet(item: $workspace.editing) { ConnectionSheet(editing: $0) }
         .sheet(item: $workspace.askingPassword) { PasswordPrompt(connection: $0) }
         .confirmationDialog(

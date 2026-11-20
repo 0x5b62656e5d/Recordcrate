@@ -33,7 +33,31 @@ enum Tab: Identifiable {
         case data, json
     }
 
+    enum Edit: Hashable {
+        case value(String?), `default`
+
+        var text: String? {
+            if case .value(let value) = self { value } else { nil }
+        }
+    }
+
+    enum Status {
+        case inserted, deleted
+    }
+
+    struct Changes: Equatable {
+        var edits: [Int: [Int: Edit]] = [:]
+        var inserted = 0
+        var deleted: Set<Int> = []
+
+        mutating func removeInserted(_ row: Int) {
+            edits = Dictionary(uniqueKeysWithValues: edits.compactMap { key, value in key == row ? nil : (key > row ? key - 1 : key, value) })
+            inserted -= 1
+        }
+    }
+
     static let pageSize = 100
+    private static let generated = ["nextval(", "gen_random_uuid(", "uuid_generate_"]
 
     let id: Node
     let kind: DatabaseObject.Kind?
@@ -45,8 +69,12 @@ enum Tab: Identifiable {
     var isLoading = false
     var error: String?
     var duration: Duration?
+    var changes = Changes()
+    var isSaving = false
+    var saveError: String?
 
     @ObservationIgnored var scroll: CGPoint?
+    @ObservationIgnored weak var undoManager: UndoManager?
     @ObservationIgnored private let process: DriverProcess
 
     init(id: Node, kind: DatabaseObject.Kind?, process: DriverProcess) {
@@ -79,6 +107,105 @@ enum Tab: Identifiable {
         pages.last?.offset ?? 0
     }
 
+    var isEditable: Bool {
+        kind == .table && !isSaving
+    }
+
+    var primaryKey: [String] {
+        page?.primaryKey ?? []
+    }
+
+    var changeCount: Int {
+        changes.edits.keys.count { $0 < rows.count && !changes.deleted.contains($0) } + changes.inserted + changes.deleted.count
+    }
+
+    func status(_ row: Int) -> Status? {
+        row >= rows.count ? .inserted : changes.deleted.contains(row) ? .deleted : nil
+    }
+
+    func edit(_ row: Int, _ column: Int) -> Edit {
+        changes.edits[row]?[column] ?? .value(row < rows.count ? rows[row][column] : nil)
+    }
+
+    func values(_ row: Int) -> [String?] {
+        columns.indices.map { edit(row, $0).text }
+    }
+
+    func stage(_ edit: Edit, row: Int, column: Int) {
+        let action = switch edit {
+        case .value(nil): "Set NULL"
+        case .default: "Set DEFAULT"
+        case .value: "Edit Cell"
+        }
+        stage(action) { changes in
+            changes.edits[row, default: [:]][column] = row < rows.count && edit == .value(rows[row][column]) ? nil : edit
+            if changes.edits[row]?.isEmpty == true { changes.edits[row] = nil }
+        }
+    }
+
+    func addRow() {
+        stage("Add Row") { changes in
+            changes.edits[rows.count + changes.inserted] = Dictionary(uniqueKeysWithValues: columns.indices.filter { columns[$0].default != nil }.map { ($0, .default) })
+            changes.inserted += 1
+        }
+    }
+
+    func duplicate(_ indexes: IndexSet) {
+        stage("Duplicate Row") { changes in
+            for row in indexes {
+                let values = values(row)
+                changes.edits[rows.count + changes.inserted] = Dictionary(uniqueKeysWithValues: columns.indices.compactMap { index in
+                    let column = columns[index]
+                    let isGenerated = primaryKey.contains(column.name) || Self.generated.contains { column.default?.contains($0) == true }
+                    guard isGenerated else { return (index, .value(values[index])) }
+                    return column.default == nil ? nil : (index, .default)
+                })
+                changes.inserted += 1
+            }
+        }
+    }
+
+    func delete(_ indexes: IndexSet) {
+        stage("Delete Row") { changes in
+            for row in indexes.reversed() {
+                if row < rows.count { changes.deleted.insert(row) } else { changes.removeInserted(row) }
+            }
+        }
+    }
+
+    func revert(_ indexes: IndexSet) {
+        stage("Revert Row") { changes in
+            for row in indexes.reversed() {
+                guard row < rows.count else { changes.removeInserted(row); continue }
+                changes.deleted.remove(row)
+                changes.edits[row] = nil
+            }
+        }
+    }
+
+    func discard() {
+        stage("Discard Changes") { $0 = Changes() }
+    }
+
+    func save() async -> Bool {
+        guard !isSaving else { return false }
+        isSaving = true
+        defer { isSaving = false }
+
+        do {
+            _ = try await process.apply(request(preview: false))
+            reset()
+            return true
+        } catch {
+            saveError = error.localizedDescription
+            return false
+        }
+    }
+
+    func previewStatements() async throws -> [String] {
+        try await process.apply(request(preview: true)).statements
+    }
+
     func load() async {
         isLoading = true
         error = nil
@@ -97,6 +224,7 @@ enum Tab: Identifiable {
         do {
             page = try await process.browse(request)
             duration = .now - start
+            reset()
         } catch {
             self.error = error.localizedDescription
         }
@@ -132,5 +260,51 @@ enum Tab: Identifiable {
     func refetch() {
         guard !isLoading else { return }
         Task { await load() }
+    }
+
+    private func stage(_ action: String, _ change: (inout Changes) -> Void) {
+        var next = changes
+        change(&next)
+        replace(with: next, action: action)
+    }
+
+    private func replace(with next: Changes, action: String) {
+        guard next != changes else { return }
+        let previous = changes
+        changes = next
+        saveError = nil
+        undoManager?.registerUndo(withTarget: self) { $0.replace(with: previous, action: action) }
+        undoManager?.setActionName(action)
+    }
+
+    private func reset() {
+        changes = Changes()
+        saveError = nil
+        undoManager?.removeAllActions(withTarget: self)
+    }
+
+    private func request(preview: Bool) -> ApplyRequest {
+        let updates = changes.edits.keys.filter { $0 < rows.count && !changes.deleted.contains($0) }.sorted().map { change(.update, $0) }
+        let inserts = (rows.count..<rows.count + changes.inserted).map { change(.insert, $0) }
+        let deletes = changes.deleted.sorted().map { change(.delete, $0) }
+        return ApplyRequest(database: id.database ?? "", schema: schema, object: name, preview: preview, changes: updates + inserts + deletes)
+    }
+
+    private func change(_ op: Change.Op, _ row: Int) -> Change {
+        var change = Change(op: op, match: op == .insert ? nil : match(row))
+        guard op != .delete else { return change }
+
+        for (column, edit) in (changes.edits[row] ?? [:]).sorted(by: { $0.key < $1.key }) {
+            switch edit {
+            case .value(let value): change.values[columns[column].name] = .some(value)
+            case .default: change.defaults.append(columns[column].name)
+            }
+        }
+        return change
+    }
+
+    private func match(_ row: Int) -> [String: String?] {
+        let keys = primaryKey.isEmpty ? Array(columns.indices) : primaryKey.compactMap { name in columns.firstIndex { $0.name == name } }
+        return Dictionary(uniqueKeysWithValues: keys.map { (columns[$0].name, rows[row][$0]) })
     }
 }
