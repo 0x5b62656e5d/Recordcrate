@@ -9,7 +9,7 @@ public actor DriverProcess {
     private var pending: [Int: CheckedContinuation<Data, any Error>] = [:]
     private var isRunning = true
 
-    public init(executable: URL) throws {
+    public init(executable: URL, onExit: @escaping @Sendable (DriverProcess) -> Void = { _ in }) throws {
         let output = Pipe()
         let errors = Pipe()
         process.executableURL = executable
@@ -25,7 +25,9 @@ public actor DriverProcess {
             do {
                 for try await line in replies { await self?.receive(line) }
             } catch {}
-            await self?.failPending()
+            guard let self else { return }
+            await failPending()
+            onExit(self)
         }
 
         let logger = logger
@@ -36,6 +38,10 @@ public actor DriverProcess {
     }
 
     deinit {
+        if process.isRunning { process.terminate() }
+    }
+
+    public func terminate() {
         if process.isRunning { process.terminate() }
     }
 

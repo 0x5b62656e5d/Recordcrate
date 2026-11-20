@@ -40,6 +40,16 @@ struct DriverProcessTests {
         }
     }
 
+    @Test(.timeLimit(.minutes(1))) func reportsExitAfterTerminate() async throws {
+        let (exited, continuation) = AsyncStream<Void>.makeStream()
+        let driver = try DriverProcess(executable: fakeDriver("read line")) { _ in continuation.finish() }
+
+        await driver.terminate()
+
+        for await _ in exited {}
+        withExtendedLifetime(driver) {}
+    }
+
     @Test func encodesParamsInSnakeCase() async throws {
         let driver = try DriverProcess(executable: fakeDriver("""
             read line
