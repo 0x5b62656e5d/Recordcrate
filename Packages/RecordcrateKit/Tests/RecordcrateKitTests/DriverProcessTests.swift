@@ -20,6 +20,23 @@ struct DriverProcessTests {
         #expect(try await [first, second] == ["first", "second"])
     }
 
+    @Test(.timeLimit(.minutes(1))) func answersSequentialRequestsWhileStderrIsIdle() async throws {
+        let echo = """
+            while read line; do
+                id=$(echo "$line" | sed -E 's/.*"id":([0-9]+).*/\\1/')
+                echo "{\\"jsonrpc\\":\\"2.0\\",\\"id\\":$id,\\"result\\":$id}"
+            done
+            """
+        let first = try DriverProcess(executable: fakeDriver(echo))
+        let second = try DriverProcess(executable: fakeDriver(echo))
+
+        for _ in 0..<3 {
+            let a: Int = try await first.request("ping")
+            let b: Int = try await second.request("ping")
+            #expect(a == b)
+        }
+    }
+
     @Test func throwsErrorResponses() async throws {
         let driver = try DriverProcess(executable: fakeDriver("""
             read line

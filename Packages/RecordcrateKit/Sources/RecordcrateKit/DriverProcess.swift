@@ -20,20 +20,18 @@ public actor DriverProcess {
         _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         try process.run()
 
-        let replies = output.fileHandleForReading.bytes.lines
+        let replies = Self.lines(of: output.fileHandleForReading)
         Task { [weak self] in
-            do {
-                for try await line in replies { await self?.receive(line) }
-            } catch {}
+            for await line in replies { await self?.receive(line) }
             guard let self else { return }
             await failPending()
             onExit(self)
         }
 
         let logger = logger
-        let stderr = errors.fileHandleForReading.bytes.lines
-        _ = Task {
-            for try await line in stderr { logger.log("\(line, privacy: .public)") }
+        let stderr = Self.lines(of: errors.fileHandleForReading)
+        Task {
+            for await line in stderr { logger.log("\(line, privacy: .public)") }
         }
     }
 
@@ -69,6 +67,28 @@ public actor DriverProcess {
             } catch {
                 pending[id] = nil
                 continuation.resume(throwing: error)
+            }
+        }
+    }
+
+    // FileHandle.bytes serves every handle in the process from one serial queue with blocking reads,
+    // so an idle helper's stderr would starve every stdout.
+    private static func lines(of handle: FileHandle) -> AsyncStream<String> {
+        AsyncStream { continuation in
+            nonisolated(unsafe) var buffer = Data()
+            handle.readabilityHandler = { handle in
+                let data = handle.availableData
+                guard !data.isEmpty else {
+                    handle.readabilityHandler = nil
+                    continuation.finish()
+                    return
+                }
+
+                buffer.append(data)
+                while let newline = buffer.firstIndex(of: 0x0A) {
+                    continuation.yield(String(decoding: buffer[..<newline], as: UTF8.self))
+                    buffer.removeSubrange(...newline)
+                }
             }
         }
     }
