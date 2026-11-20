@@ -105,7 +105,7 @@ struct Grid: NSViewRepresentable {
         }
 
         func tableView(_ tableView: NSTableView, shouldReorderColumn columnIndex: Int, toColumn newColumnIndex: Int) -> Bool {
-            columnIndex > 0 && newColumnIndex > 0
+            columnIndex != 0 && newColumnIndex != 0
         }
 
         func copy(from table: NSTableView) {
