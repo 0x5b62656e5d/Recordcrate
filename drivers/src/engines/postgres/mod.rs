@@ -3,8 +3,8 @@ pub mod tls;
 use crate::Error;
 use crate::engines::queries::Queries;
 use crate::engines::{
-    Column, Connected, Named, Object, Outcome, Page, Total, keyword, offset, order_by, quote,
-    required, tls_mode,
+    Column, Connected, Editing, Named, Object, Outcome, Page, Reference, Total, keyword, offset,
+    order_by, quote, required, tls_mode,
 };
 use crate::params::{Browse, Connect, Execute, Objects};
 use futures_util::StreamExt;
@@ -47,12 +47,31 @@ const RELATION_SQL: &str = "SELECT c.oid, c.relkind = 'v', c.reltuples \
     WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p', 'f', 'v', 'm')";
 
 const COLUMNS_SQL: &str = "SELECT a.attname, format_type(a.atttypid, a.atttypmod), \
-    coalesce(b.typname, t.typname), coalesce(b.typcategory, t.typcategory)::text \
+    coalesce(b.typname, t.typname), coalesce(b.typcategory, t.typcategory)::text, \
+    NOT a.attnotnull, pg_get_expr(d.adbin, d.adrelid), \
+    (SELECT array_agg(e.enumlabel::text ORDER BY e.enumsortorder) FROM pg_enum e \
+        WHERE e.enumtypid = coalesce(b.oid, t.oid)), \
+    r.nspname, r.relname, r.attname \
     FROM pg_attribute a \
     JOIN pg_type t ON t.oid = a.atttypid \
     LEFT JOIN pg_type b ON b.oid = nullif(t.typbasetype, 0) \
+    LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+    LEFT JOIN LATERAL ( \
+        SELECT n.nspname, c.relname, fa.attname FROM pg_constraint f \
+        JOIN pg_class c ON c.oid = f.confrelid \
+        JOIN pg_namespace n ON n.oid = c.relnamespace \
+        JOIN pg_attribute fa ON fa.attrelid = f.confrelid AND fa.attnum = f.confkey[1] \
+        WHERE f.conrelid = a.attrelid AND f.contype = 'f' AND f.conkey = ARRAY[a.attnum] \
+        ORDER BY f.conname LIMIT 1 \
+    ) r ON true \
     WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped \
     ORDER BY a.attnum";
+
+const PRIMARY_KEY_SQL: &str = "SELECT a.attname FROM pg_index i \
+    CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, position) \
+    JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum \
+    WHERE i.indrelid = $1 AND i.indisprimary \
+    ORDER BY k.position";
 
 const TYPES_SQL: &str = "SELECT pg_catalog.now() <> pg_catalog.statement_timestamp(), c.n, \
     pg_catalog.format_type(t.oid, c.typmod), coalesce(b.typname, t.typname), \
@@ -188,17 +207,8 @@ impl Session {
         let is_view: bool = relation.get(1);
         let estimate: f32 = relation.get(2);
 
-        let columns: Vec<Column> = client
-            .query(COLUMNS_SQL, &[&oid])
-            .await
-            .map_err(db_error)?
-            .iter()
-            .map(|row| Column {
-                kind: kind(row.get(2), row.get(3)).to_string(),
-                name: row.get(0),
-                r#type: row.get(1),
-            })
-            .collect();
+        let columns: Vec<Column> = columns(client, oid).await?;
+        let primary_key: Vec<String> = primary_key(client, oid).await?;
 
         let table: String = format!("{}.{}", quote(schema), quote(object));
         let select: String = columns
@@ -252,6 +262,7 @@ impl Session {
         Ok(Page {
             columns,
             next_page,
+            primary_key,
             rows,
             total,
         })
@@ -441,6 +452,43 @@ async fn open(config: &Config, connector: &MakeRustlsConnect) -> Result<Client, 
     Ok(client)
 }
 
+async fn columns(client: &Client, oid: u32) -> Result<Vec<Column>, Error> {
+    let rows: Vec<Row> = client.query(COLUMNS_SQL, &[&oid]).await.map_err(db_error)?;
+
+    Ok(rows
+        .iter()
+        .map(|row| {
+            let table: Option<String> = row.get(8);
+            let references: Option<Reference> = table.map(|table| Reference {
+                column: row.get(9),
+                schema: row.get(7),
+                table,
+            });
+
+            Column {
+                editing: Some(Editing {
+                    default: row.get(5),
+                    nullable: row.get(4),
+                    references,
+                    values: row.get(6),
+                }),
+                kind: kind(row.get(2), row.get(3)).to_string(),
+                name: row.get(0),
+                r#type: row.get(1),
+            }
+        })
+        .collect())
+}
+
+async fn primary_key(client: &Client, oid: u32) -> Result<Vec<String>, Error> {
+    let rows: Vec<Row> = client
+        .query(PRIMARY_KEY_SQL, &[&oid])
+        .await
+        .map_err(db_error)?;
+
+    Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
 fn kind(name: &str, category: &str) -> &'static str {
     match name {
         "bool" => "boolean",
@@ -465,6 +513,7 @@ async fn describe(client: &Client, statement: &Statement) -> Described {
         .columns()
         .iter()
         .map(|column| Column {
+            editing: None,
             kind: kind(column.type_().name(), "").to_string(),
             name: column.name().to_string(),
             r#type: column.type_().name().to_string(),
@@ -529,6 +578,7 @@ fn typed(names: &[SimpleColumn], described: &Option<Described>) -> Vec<Column> {
             .iter()
             .zip(&described.columns)
             .map(|(name, column)| Column {
+                editing: None,
                 kind: column.kind.clone(),
                 name: name.name().to_string(),
                 r#type: column.r#type.clone(),
@@ -537,6 +587,7 @@ fn typed(names: &[SimpleColumn], described: &Option<Described>) -> Vec<Column> {
         _ => names
             .iter()
             .map(|name| Column {
+                editing: None,
                 kind: "other".to_string(),
                 name: name.name().to_string(),
                 r#type: UNKNOWN_TYPE.to_string(),

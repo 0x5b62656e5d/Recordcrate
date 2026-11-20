@@ -43,9 +43,26 @@ pub struct Object {
 
 #[derive(Serialize)]
 pub struct Column {
+    #[serde(flatten)]
+    pub editing: Option<Editing>,
     pub kind: String,
     pub name: String,
     pub r#type: String,
+}
+
+#[derive(Serialize)]
+pub struct Editing {
+    pub default: Option<String>,
+    pub nullable: bool,
+    pub references: Option<Reference>,
+    pub values: Option<Vec<String>>,
+}
+
+#[derive(Serialize)]
+pub struct Reference {
+    pub column: String,
+    pub schema: Option<String>,
+    pub table: String,
 }
 
 #[derive(Serialize)]
@@ -58,6 +75,7 @@ pub struct Total {
 pub struct Page {
     pub columns: Vec<Column>,
     pub next_page: Option<String>,
+    pub primary_key: Vec<String>,
     pub rows: Vec<Vec<Option<String>>>,
     pub total: Option<Total>,
 }

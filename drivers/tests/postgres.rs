@@ -301,8 +301,17 @@ async fn catalog_and_browse() {
         assert_eq!(first["total"], json!({ "count": 25, "exact": true }));
         assert_eq!(
             first["columns"][0],
-            json!({ "name": "id", "type": "integer", "kind": "integer" })
+            json!({
+                "name": "id",
+                "type": "integer",
+                "kind": "integer",
+                "nullable": false,
+                "default": null,
+                "values": null,
+                "references": null,
+            })
         );
+        assert_eq!(first["primary_key"], json!(["id"]));
 
         let mut extra: Value = ascending.clone();
         extra["page"] = first["next_page"].clone();

@@ -169,6 +169,7 @@ impl Session {
         Ok(Page {
             columns: columns(),
             next_page: scan.next_page,
+            primary_key: Vec::new(),
             rows,
             total,
         })
@@ -621,6 +622,7 @@ fn reply_columns(names: &[&str], kind: &str) -> Vec<Column> {
     names
         .iter()
         .map(|name| Column {
+            editing: None,
             kind: kind.to_string(),
             name: name.to_string(),
             r#type: kind.to_string(),
@@ -679,6 +681,7 @@ fn columns() -> Vec<Column> {
     ]
     .into_iter()
     .map(|(name, kind)| Column {
+        editing: None,
         kind: kind.to_string(),
         name: name.to_string(),
         r#type: kind.to_string(),

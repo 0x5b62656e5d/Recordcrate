@@ -1,12 +1,13 @@
 use crate::Error;
 use crate::engines::queries::Queries;
 use crate::engines::{
-    Column, Connected, Named, Object, Outcome, Page, Total, hex, keyword, offset, order_by, quote,
-    required,
+    Column, Connected, Editing, Named, Object, Outcome, Page, Reference, Total, hex, keyword,
+    offset, order_by, quote, required,
 };
 use crate::params::{Browse, Connect, Execute};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, InterruptHandle, OpenFlags, Row, Rows, Statement, params};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 const COUNTED_COMMANDS: [&str; 5] = ["DELETE", "INSERT", "REPLACE", "UPDATE", "WITH"];
@@ -19,12 +20,26 @@ const OBJECTS_SQL: &str = r"SELECT name, type FROM sqlite_schema
 const EXISTS_SQL: &str =
     "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type IN ('table', 'view') AND name = ?1)";
 
-const COLUMNS_SQL: &str = "SELECT name, type FROM pragma_table_xinfo(?1) WHERE hidden <> 1";
+const COLUMNS_SQL: &str = "SELECT name, type, \"notnull\", dflt_value, pk \
+    FROM pragma_table_xinfo(?1) WHERE hidden <> 1";
+
+const REFERENCES_SQL: &str = r#"SELECT f."from", f."table", coalesce(f."to", (
+        SELECT p.name FROM pragma_table_info(f."table") p WHERE p.pk = 1
+        AND NOT EXISTS (SELECT 1 FROM pragma_table_info(f."table") q WHERE q.pk > 1)
+    ))
+    FROM pragma_foreign_key_list(?1) f
+    WHERE NOT EXISTS (SELECT 1 FROM pragma_foreign_key_list(?1) g WHERE g.id = f.id AND g.seq > 0)
+    ORDER BY f.id"#;
 
 pub struct Session {
     pub connection: Arc<Mutex<Connection>>,
     pub interrupt: Arc<InterruptHandle>,
     pub queries: Arc<Queries<Arc<InterruptHandle>>>,
+}
+
+struct Table {
+    columns: Vec<Column>,
+    primary_key: Vec<String>,
 }
 
 impl Session {
@@ -128,25 +143,65 @@ fn objects(connection: &Connection) -> Result<Vec<Object>, Error> {
     Ok(objects)
 }
 
-fn browse(connection: &Connection, params: Browse) -> Result<Page, Error> {
-    let object: &str = required(&params.object, "object")?;
+fn table(connection: &Connection, object: &str) -> Result<Table, Error> {
     let exists: bool = connection.query_row(EXISTS_SQL, [object], |row| row.get(0))?;
     if !exists {
         return Err(format!("No such table: {}", object).into());
     }
 
-    let mut statement = connection.prepare(COLUMNS_SQL)?;
-    let columns: Vec<Column> = statement
-        .query_map([object], |row| {
-            let declared: String = row.get(1)?;
+    let mut references: HashMap<String, Reference> = HashMap::new();
+    let mut statement = connection.prepare(REFERENCES_SQL)?;
+    let mut rows: Rows = statement.query([object])?;
+    while let Some(row) = rows.next()? {
+        let column: Option<String> = row.get(2)?;
+        if let Some(column) = column {
+            references.entry(row.get(0)?).or_insert(Reference {
+                column,
+                schema: None,
+                table: row.get(1)?,
+            });
+        }
+    }
 
-            Ok(Column {
-                kind: kind(&declared).to_string(),
-                name: row.get(0)?,
-                r#type: declared,
-            })
-        })?
-        .collect::<Result<Vec<Column>, rusqlite::Error>>()?;
+    let mut keys: Vec<(i64, String)> = Vec::new();
+    let mut columns: Vec<Column> = Vec::new();
+    let mut statement = connection.prepare(COLUMNS_SQL)?;
+    let mut rows: Rows = statement.query([object])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(0)?;
+        let declared: String = row.get(1)?;
+        let not_null: bool = row.get(2)?;
+        let position: i64 = row.get(4)?;
+        if position > 0 {
+            keys.push((position, name.clone()));
+        }
+
+        columns.push(Column {
+            editing: Some(Editing {
+                default: row.get(3)?,
+                nullable: !not_null,
+                references: references.remove(&name),
+                values: None,
+            }),
+            kind: kind(&declared).to_string(),
+            name,
+            r#type: declared,
+        });
+    }
+    keys.sort();
+
+    Ok(Table {
+        columns,
+        primary_key: keys.into_iter().map(|(_, name)| name).collect(),
+    })
+}
+
+fn browse(connection: &Connection, params: Browse) -> Result<Page, Error> {
+    let object: &str = required(&params.object, "object")?;
+    let Table {
+        columns,
+        primary_key,
+    } = table(connection, object)?;
 
     let select: String = columns
         .iter()
@@ -182,6 +237,7 @@ fn browse(connection: &Connection, params: Browse) -> Result<Page, Error> {
     Ok(Page {
         columns,
         next_page,
+        primary_key,
         rows,
         total: Some(Total { count, exact: true }),
     })
@@ -195,6 +251,7 @@ fn execute(connection: &Connection, params: &Execute) -> Result<Outcome, Error> 
             let declared: &str = column.decl_type().unwrap_or_default();
 
             Column {
+                editing: None,
                 kind: kind(declared).to_string(),
                 name: column.name().to_string(),
                 r#type: declared.to_string(),

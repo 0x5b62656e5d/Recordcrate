@@ -201,8 +201,17 @@ async fn paging_and_sorting() {
     assert_eq!(first["total"], json!({ "count": 25, "exact": true }));
     assert_eq!(
         first["columns"][0],
-        json!({ "name": "id", "type": "INTEGER", "kind": "integer" })
+        json!({
+            "name": "id",
+            "type": "INTEGER",
+            "kind": "integer",
+            "nullable": true,
+            "default": null,
+            "values": null,
+            "references": null,
+        })
     );
+    assert_eq!(first["primary_key"], json!(["id"]));
 
     let mut extra: Value = ascending.clone();
     extra["page"] = first["next_page"].clone();
