@@ -242,12 +242,12 @@ struct Grid: NSViewRepresentable {
             tab?.isGridFocused = isFocused
         }
 
-        private func edit(_ table: NSTableView, row: Int, column: Int) {
-            guard let tab, tab.isEditable, tab.status(row) != .deleted, let index = Int(table.tableColumns[column].identifier.rawValue), columns[index].kind != .bytes else { return }
+        @discardableResult private func edit(_ table: NSTableView, row: Int, column: Int) -> Bool {
+            guard let tab, tab.isEditable, tab.status(row) != .deleted, let index = Int(table.tableColumns[column].identifier.rawValue), columns[index].kind != .bytes else { return false }
             table.selectRowIndexes([row], byExtendingSelection: false)
             table.scrollRowToVisible(row)
             table.scrollColumnToVisible(column)
-            guard let field = (table.view(atColumn: column, row: row, makeIfNecessary: true) as? NSTableCellView)?.textField else { return }
+            guard let field = (table.view(atColumn: column, row: row, makeIfNecessary: true) as? NSTableCellView)?.textField else { return false }
 
             editing = (row, index)
             focusColumn = column
@@ -258,7 +258,7 @@ struct Grid: NSViewRepresentable {
             field.textColor = .labelColor
             field.stringValue = tab.edit(row, index).text ?? ""
             field.delegate = self
-            table.window?.makeFirstResponder(field)
+            return table.window?.makeFirstResponder(field) == true
         }
 
         @discardableResult private func finish(_ field: NSTextField, commit: Bool) -> (row: Int, column: Int)? {
@@ -279,13 +279,14 @@ struct Grid: NSViewRepresentable {
         }
 
         private func move(_ field: NSTextField, by step: Int) {
-            guard let table, let (row, index) = finish(field, commit: true) else { return }
-            let column = table.column(withIdentifier: NSUserInterfaceItemIdentifier(String(index))) + step
-            switch column {
-            case ..<1: if row > 0 { edit(table, row: row - 1, column: table.numberOfColumns - 1) }
-            case table.numberOfColumns...: if row + 1 < table.numberOfRows { edit(table, row: row + 1, column: 1) }
-            default: edit(table, row: row, column: column)
-            }
+            guard let table, let editing = finish(field, commit: true) else { return }
+            var row = editing.row
+            var column = table.column(withIdentifier: NSUserInterfaceItemIdentifier(String(editing.column)))
+            repeat {
+                column += step
+                if column < 1 { (row, column) = (row - 1, table.numberOfColumns - 1) }
+                if column >= table.numberOfColumns { (row, column) = (row + 1, 1) }
+            } while (0..<table.numberOfRows).contains(row) && !edit(table, row: row, column: column)
         }
 
         private static func field(_ value: String?) -> String {
