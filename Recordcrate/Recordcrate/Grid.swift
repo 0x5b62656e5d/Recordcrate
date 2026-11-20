@@ -243,9 +243,9 @@ struct Grid: NSViewRepresentable {
                 if menu.items.last?.isSeparatorItem == false { menu.addItem(.separator()) }
                 menu.addItem(Action.item("Duplicate Row", key: "d", modifiers: .command) { tab.duplicate(rows) })
                 menu.addItem(Action.item("Delete Row", key: "\u{8}") { tab.delete(rows) })
-                let revert = Action.item("Revert Row") { tab.revert(rows) }
-                revert.isEnabled = rows.contains { tab.status($0) != nil || tab.changes.edits[$0] != nil }
-                menu.addItem(revert)
+                if rows.contains(where: { tab.status($0) != nil || tab.changes.edits[$0] != nil }) {
+                    menu.addItem(Action.item("Revert Row") { tab.revert(rows) })
+                }
                 menu.addItem(.separator())
             }
             menu.addItem(Action.item("Copy") { [weak self] in self?.copy(rows) })
