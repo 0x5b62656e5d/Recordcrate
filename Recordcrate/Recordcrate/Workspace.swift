@@ -199,7 +199,7 @@ struct Editing: Identifiable {
     func newQuery(_ text: String = "", on ref: DatabaseRef? = nil) {
         guard let ref = ref ?? target, let process = processes[ref.connection], let connection = connection(ref.connection) else { return }
         queries += 1
-        let tab = QueryTab(connection: ref.connection, database: ref.database, number: queries, dialect: Dialect(engine: connection.engine), text: text, process: process, history: history)
+        let tab = QueryTab(connection: connection, database: ref.database, number: queries, text: text, process: process, history: history)
         tabs.append(.query(tab))
         selection = tab.id
     }
@@ -315,7 +315,7 @@ struct Editing: Identifiable {
 
     func export() {
         if let tab = activeBrowse, tab.page != nil {
-            guard let (url, format) = ExportFormat.choose(name: tab.name, from: tab.isKeys ? [.csv, .json] : ExportFormat.allCases) else { return }
+            guard let (url, format) = ExportFormat.choose(name: tab.name, from: tab.isKeys || tab.isReadOnly ? [.csv, .json] : ExportFormat.allCases) else { return }
             let export = Export(name: tab.name, total: tab.page?.total.flatMap { $0.exact ? $0.count : nil })
             exporting = export
             export.task = Task {
@@ -389,7 +389,7 @@ struct Editing: Identifiable {
     private func openTab(_ node: Node, filter: String = "") {
         if !tabs.contains(where: { $0.id == node }) {
             guard let process = processes[node.connection] else { return }
-            let tab = BrowseTab(id: node, kind: kind(of: node), process: process)
+            let tab = BrowseTab(id: node, kind: kind(of: node), safeMode: connection(node.connection)?.safeMode ?? .off, process: process)
             tab.filter = filter
             tab.filterText = filter
             tab.undoManager = undoManager

@@ -201,7 +201,7 @@ struct TabArea: View {
                     .keyboardShortcut(.cancelAction)
                 Button("Save") {
                     tab.preview = nil
-                    tab.commit()
+                    tab.commit(confirmed: true)
                 }
                 .keyboardShortcut(.defaultAction)
             }

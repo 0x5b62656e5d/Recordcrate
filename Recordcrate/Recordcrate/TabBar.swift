@@ -46,6 +46,12 @@ private struct TabItem: View {
                 .fontWeight(isActive ? .semibold : nil)
                 .foregroundStyle(isActive ? .primary : .secondary)
                 .lineLimit(1)
+            if let ref = tab.ref, workspace.connection(ref.connection)?.safeMode == .readOnly {
+                Image(systemName: "lock.fill")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .help("Read-only")
+            }
             if let label {
                 Text(label)
                     .font(.caption)

@@ -12,6 +12,8 @@ import RecordcrateKit
     let id: Node
     let number: Int
     let session: String
+    let connectionName: String
+    let safeMode: SavedConnection.SafeMode
     var database: String
     var results: [ResultSet] = []
     var messages: [Message] = []
@@ -26,15 +28,17 @@ import RecordcrateKit
     @ObservationIgnored private var running: String?
     @ObservationIgnored private var stopped = false
 
-    init(connection: UUID, database: String, number: Int, dialect: Dialect, text: String, process: DriverProcess, history: QueryHistory) {
+    init(connection: SavedConnection, database: String, number: Int, text: String, process: DriverProcess, history: QueryHistory) {
         let session = UUID()
-        id = .query(connection, session)
+        id = .query(connection.id, session)
         self.session = session.uuidString
+        connectionName = connection.name
+        safeMode = connection.safeMode
         self.number = number
         self.database = database
         self.process = process
         self.history = history
-        editor = Editor(dialect: dialect, string: text)
+        editor = Editor(dialect: Dialect(engine: connection.engine), string: text)
     }
 
     var name: String {
@@ -81,6 +85,12 @@ import RecordcrateKit
     private func run(_ ranges: [NSRange]) {
         guard !isRunning, !ranges.isEmpty else { return }
         let text = editor.text.string as NSString
+        if safeMode == .confirmWrites {
+            let writes = ranges.map { text.substring(with: $0) }.filter { editor.lexer.isWrite($0) }
+            let sql = editor.lexer.dialect == .redis ? writes.joined(separator: "\n") : writes.map { $0 + ";" }.joined(separator: "\n\n")
+            let message = "Run \(plural(writes.count, "statement")) that \(writes.count == 1 ? "changes" : "change") data on \(connectionName)?"
+            guard writes.isEmpty || confirmWrites(message, sql: sql, action: "Run") else { return }
+        }
         results = []
         messages = []
         pane = .result(0)
@@ -183,6 +193,24 @@ struct Message: Identifiable {
     let text: String
     var statement: String?
     var isError = false
+}
+
+func confirmWrites(_ message: String, sql: String, action: String) -> Bool {
+    let scroll = NSTextView.scrollableTextView()
+    scroll.frame = NSRect(x: 0, y: 0, width: 520, height: 180)
+    scroll.borderType = .bezelBorder
+    if let text = scroll.documentView as? NSTextView {
+        text.string = sql
+        text.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        text.isEditable = false
+    }
+
+    let alert = NSAlert()
+    alert.messageText = message
+    alert.accessoryView = scroll
+    alert.addButton(withTitle: action)
+    alert.addButton(withTitle: "Cancel")
+    return alert.runModal() == .alertFirstButtonReturn
 }
 
 func plural(_ count: Int, _ word: String) -> String {

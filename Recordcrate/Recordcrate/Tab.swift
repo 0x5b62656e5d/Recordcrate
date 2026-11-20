@@ -62,6 +62,7 @@ enum Tab: Identifiable {
 
     let id: Node
     let kind: DatabaseObject.Kind?
+    let safeMode: SavedConnection.SafeMode
     var page: Page?
     var pages: [(token: String?, offset: Int)] = [(nil, 0)]
     var sort: Sort?
@@ -82,9 +83,10 @@ enum Tab: Identifiable {
     @ObservationIgnored weak var undoManager: UndoManager?
     @ObservationIgnored private let process: DriverProcess
 
-    init(id: Node, kind: DatabaseObject.Kind?, process: DriverProcess) {
+    init(id: Node, kind: DatabaseObject.Kind?, safeMode: SavedConnection.SafeMode, process: DriverProcess) {
         self.id = id
         self.kind = kind
+        self.safeMode = safeMode
         self.process = process
     }
 
@@ -113,7 +115,11 @@ enum Tab: Identifiable {
     }
 
     var isEditable: Bool {
-        kind == .table && !isSaving
+        kind == .table && !isSaving && !isReadOnly
+    }
+
+    var isReadOnly: Bool {
+        safeMode == .readOnly
     }
 
     var primaryKey: [String] {
@@ -192,12 +198,16 @@ enum Tab: Identifiable {
         stage("Discard Changes") { $0 = Changes() }
     }
 
-    func save() async -> Bool {
+    func save(confirmed: Bool = false) async -> Bool {
         guard !isSaving else { return false }
         isSaving = true
         defer { isSaving = false }
 
         do {
+            if safeMode == .confirmWrites, !confirmed {
+                let statements = try await process.apply(request(preview: true)).statements
+                guard confirmWrites("Save \(plural(changeCount, "change")) to \(name)?", sql: statements.map { $0 + ";" }.joined(separator: "\n\n"), action: "Save") else { return false }
+            }
             _ = try await process.apply(request(preview: false))
             reset()
             return true
@@ -207,8 +217,8 @@ enum Tab: Identifiable {
         }
     }
 
-    func commit() {
-        Task { if await save() { await load() } }
+    func commit(confirmed: Bool = false) {
+        Task { if await save(confirmed: confirmed) { await load() } }
     }
 
     func showPreview() {

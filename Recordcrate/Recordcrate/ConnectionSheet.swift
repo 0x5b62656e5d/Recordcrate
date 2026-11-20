@@ -148,6 +148,11 @@ struct ConnectionSheet: View {
                     .focused($isEditingURL)
             }
         }
+
+        Picker("Safe mode", selection: $draft.safeMode) {
+            ForEach(SavedConnection.SafeMode.allCases, id: \.self) { Text($0.title) }
+        }
+        .fixedSize()
     }
 
     @ViewBuilder private var ssl: some View {
@@ -220,6 +225,16 @@ struct ConnectionSheet: View {
             dismiss()
         } catch {
             status = .failed(error.localizedDescription)
+        }
+    }
+}
+
+private extension SavedConnection.SafeMode {
+    var title: String {
+        switch self {
+        case .off: "Off"
+        case .confirmWrites: "Confirm writes"
+        case .readOnly: "Read-only"
         }
     }
 }

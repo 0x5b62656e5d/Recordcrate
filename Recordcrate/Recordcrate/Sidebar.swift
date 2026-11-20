@@ -39,6 +39,11 @@ struct Sidebar: View {
                 Label {
                     HStack {
                         Text(connection.name).bold()
+                        if connection.safeMode == .readOnly {
+                            Image(systemName: "lock.fill")
+                                .foregroundStyle(.secondary)
+                                .help("Read-only")
+                        }
                         Spacer()
                         Text(workspace.servers[connection.id] ?? workspace.engine(connection.engine)?.name ?? connection.engine)
                             .foregroundStyle(.secondary)
