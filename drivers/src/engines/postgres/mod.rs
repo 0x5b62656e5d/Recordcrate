@@ -4,7 +4,7 @@ use crate::Error;
 use crate::engines::queries::Queries;
 use crate::engines::{
     Column, Connected, Editing, Named, Object, Outcome, Page, Reference, Total, keyword, offset,
-    order_by, quote, required, tls_mode,
+    order_by, quote, required, tls_mode, where_clause,
 };
 use crate::params::{Browse, Connect, Execute, Objects};
 use futures_util::StreamExt;
@@ -216,10 +216,12 @@ impl Session {
             .map(|column| format!("{}::text", quote(&column.name)))
             .collect::<Vec<String>>()
             .join(", ");
+        let filter: String = where_clause(&params.filter);
         let sql: String = format!(
-            "SELECT {} FROM {}{} LIMIT $1 OFFSET $2",
+            "SELECT {} FROM {}{}{} LIMIT $1 OFFSET $2",
             select,
             table,
+            filter,
             order_by(&params.sort, &columns, &table)?
         );
         let offset: i64 = offset(&params.page)?;
@@ -240,11 +242,12 @@ impl Session {
             .map(|row| (0..row.len()).map(|index| row.get(index)).collect())
             .collect();
 
-        let total: Option<Total> = match (is_view, estimate < EXACT_COUNT_THRESHOLD) {
-            (true, _) => None,
-            (false, true) => {
+        let small: bool = estimate < EXACT_COUNT_THRESHOLD;
+        let total: Option<Total> = match (is_view, small, filter.is_empty()) {
+            (true, _, _) | (false, false, false) => None,
+            (false, true, _) => {
                 let count: Row = client
-                    .query_one(&format!("SELECT count(*) FROM {}", table), &[])
+                    .query_one(&format!("SELECT count(*) FROM {}{}", table, filter), &[])
                     .await
                     .map_err(db_error)?;
 
@@ -253,7 +256,7 @@ impl Session {
                     exact: true,
                 })
             }
-            (false, false) => Some(Total {
+            (false, false, true) => Some(Total {
                 count: estimate as i64,
                 exact: false,
             }),

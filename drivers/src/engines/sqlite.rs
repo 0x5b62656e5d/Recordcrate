@@ -2,7 +2,7 @@ use crate::Error;
 use crate::engines::queries::Queries;
 use crate::engines::{
     Column, Connected, Editing, Named, Object, Outcome, Page, Reference, Total, hex, keyword,
-    offset, order_by, quote, required,
+    offset, order_by, quote, required, where_clause,
 };
 use crate::params::{Browse, Connect, Execute};
 use rusqlite::types::ValueRef;
@@ -208,16 +208,18 @@ fn browse(connection: &Connection, params: Browse) -> Result<Page, Error> {
         .map(|column| quote(&column.name))
         .collect::<Vec<String>>()
         .join(", ");
+    let filter: String = where_clause(&params.filter);
     let sql: String = format!(
-        "SELECT {} FROM {}{} LIMIT ?1 OFFSET ?2",
+        "SELECT {} FROM {}{}{} LIMIT ?1 OFFSET ?2",
         select,
         quote(object),
+        filter,
         order_by(&params.sort, &columns, &quote(object))?
     );
     let offset: i64 = offset(&params.page)?;
     let limit: i64 = i64::from(params.limit);
 
-    let mut statement = connection.prepare(&sql)?;
+    let mut statement = connection.prepare(&sql).map_err(message)?;
     let mut rows: Vec<Vec<Option<String>>> = statement
         .query_map(params![limit + 1, offset], |row| cells(row, &columns))?
         .collect::<Result<Vec<Vec<Option<String>>>, rusqlite::Error>>()?;
@@ -228,11 +230,13 @@ fn browse(connection: &Connection, params: Browse) -> Result<Page, Error> {
     };
     rows.truncate(params.limit as usize);
 
-    let count: i64 = connection.query_row(
-        &format!("SELECT count(*) FROM {}", quote(object)),
-        [],
-        |row| row.get(0),
-    )?;
+    let count: i64 = connection
+        .query_row(
+            &format!("SELECT count(*) FROM {}{}", quote(object), filter),
+            [],
+            |row| row.get(0),
+        )
+        .map_err(message)?;
 
     Ok(Page {
         columns,
@@ -307,6 +311,13 @@ fn render(value: ValueRef, is_boolean: bool) -> Option<String> {
         ValueRef::Real(number) => Some(number.to_string()),
         ValueRef::Text(text) => Some(String::from_utf8_lossy(text).into_owned()),
         ValueRef::Blob(bytes) => Some(hex(bytes)),
+    }
+}
+
+fn message(err: rusqlite::Error) -> Error {
+    match err {
+        rusqlite::Error::SqlInputError { msg, .. } => msg.into(),
+        err => err.into(),
     }
 }
 

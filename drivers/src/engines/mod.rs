@@ -207,6 +207,13 @@ pub fn quote(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
 }
 
+pub fn where_clause(filter: &Option<String>) -> String {
+    match filter.as_deref().map(str::trim) {
+        Some(filter) if !filter.is_empty() => format!(" WHERE ({}\n)", filter),
+        _ => String::new(),
+    }
+}
+
 pub fn order_by(
     sort: &Option<Vec<Sort>>,
     columns: &[Column],
