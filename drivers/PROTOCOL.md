@@ -1,0 +1,157 @@
+# Driver protocol
+
+Recordcrate talks to every database through a driver process. The built-in drivers live in `recordcrate-drivers`; a plugin is any other executable that speaks the same protocol.
+
+## Transport
+
+- The app starts one driver process per open connection and talks to it over stdin and stdout.
+- Every message is one line of JSON-RPC 2.0. Nothing else may be written to stdout; logs go to stderr.
+- Requests can overlap. A driver may answer them in any order, matched by `id`.
+- When stdin closes, the driver finishes what it can and exits.
+
+Errors use JSON-RPC error objects:
+
+| Code | Meaning |
+|---|---|
+| -32700 | The line was not a valid request |
+| -32601 | Unknown method |
+| -32000 | Anything else; `message` is shown to the user as is |
+
+## Methods
+
+### `ping`
+
+```json
+{ "name": "recordcrate-drivers", "version": "0.1.0", "protocol": 1 }
+```
+
+### `describe`
+
+What the driver can connect to.
+
+```json
+{
+  "engines": [
+    {
+      "id": "postgres",
+      "name": "PostgreSQL",
+      "connection": "network",
+      "default_port": 5432,
+      "tls": true,
+      "schemas": true
+    }
+  ]
+}
+```
+
+- `connection` is `"network"` (host, port, user, password, database) or `"file"` (path).
+- `tls` says whether the SSL tab applies.
+- `schemas` says whether a database contains schemas. Without them, objects sit directly under the database.
+
+### `connect`
+
+Opens the connection. Must succeed before any method below; until then they fail with `"Not connected"`. Calling it again replaces the connection.
+
+```json
+{
+  "engine": "postgres",
+  "host": "localhost",
+  "port": 5432,
+  "user": "postgres",
+  "password": "secret",
+  "database": "omnivault",
+  "path": null,
+  "tls": { "mode": "require", "ca_file": null, "cert_file": null, "key_file": null }
+}
+```
+
+Fields an engine doesn't use are ignored. `tls` may be omitted, which means `disable`.
+
+TLS modes:
+
+| Mode | Behaviour |
+|---|---|
+| `disable` | No TLS |
+| `prefer` | TLS if the server offers it, otherwise plain |
+| `require` | TLS, certificate not checked |
+| `verify-ca` | TLS, certificate must chain to `ca_file` or the system roots |
+| `verify-full` | As `verify-ca`, and the certificate must match `host` |
+
+Result:
+
+```json
+{ "server": "PostgreSQL 18.6", "database": "omnivault" }
+```
+
+`database` is the database the connection landed on, which becomes the current one in the app.
+
+### `databases`
+
+```json
+[{ "name": "omnivault" }, { "name": "shop" }]
+```
+
+Switching database never needs a new process. Every method below names its database, and the driver keeps whatever server connections that requires.
+
+### `schemas`
+
+Params `{ "database": "omnivault" }`. Only called when the engine has `"schemas": true`.
+
+```json
+[{ "name": "auth" }, { "name": "public" }]
+```
+
+System schemas are left out.
+
+### `objects`
+
+Params `{ "database": "omnivault", "schema": "public" }`; `schema` is null for engines without schemas.
+
+```json
+[{ "name": "account", "kind": "table" }, { "name": "active_sessions", "kind": "view" }]
+```
+
+`kind` is `"table"` or `"view"`. Key-value engines return an empty list and are browsed at the database level.
+
+### `browse`
+
+One page of rows from a table, a view, or a key-value database.
+
+```json
+{
+  "database": "omnivault",
+  "schema": "public",
+  "object": "file_urls",
+  "sort": [{ "column": "created_at", "descending": true }],
+  "filter": null,
+  "limit": 50,
+  "page": null
+}
+```
+
+- `object` is null for key-value engines, which browse the whole database.
+- `filter` is a key pattern for key-value engines (`sessions:*`) and ignored by others for now.
+- `page` is null for the first page, then the `next_page` of the previous result. It is opaque to the app.
+- `sort` columns must be columns of the object; anything else is an error.
+
+Result:
+
+```json
+{
+  "columns": [
+    { "name": "id", "type": "text", "kind": "text" },
+    { "name": "created_at", "type": "timestamp without time zone", "kind": "timestamp" }
+  ],
+  "rows": [["fu_6s9k9q0", "2026-11-10 10:00:12"]],
+  "next_page": "50",
+  "total": { "count": 1204, "exact": true }
+}
+```
+
+- `type` is the engine's own type name, shown as is.
+- `kind` is one of `text`, `integer`, `float`, `decimal`, `boolean`, `date`, `time`, `timestamp`, `json`, `bytes`, `uuid`, `other`. The app picks alignment and editors from it.
+- A cell is a string or null. Values are rendered the way the engine prints them, with two fixed rules: booleans are `"true"` / `"false"`, and bytes are lowercase hex prefixed with `\x`.
+- `next_page` is null on the last page.
+- `total` is null when counting would be expensive; `exact: false` marks an estimate.
+
+Key-value browse returns the columns `key`, `type`, `ttl` (seconds, null when the key never expires) and `value` (a short preview).
