@@ -1102,3 +1102,69 @@ async fn browse_metadata() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn browse_filters() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_schema(server, |server, schema| async move {
+        let state: State = connected(&server).await;
+        let db: &str = &server.database;
+        let filtered = |filter: &str| {
+            browse(
+                db,
+                &schema,
+                "items",
+                json!({ "filter": filter, "sort": [{ "column": "id", "descending": false }] }),
+            )
+        };
+
+        let page: Value = call(&state, "browse", filtered("id > 20 AND name LIKE 'item%'"))
+            .await
+            .unwrap();
+        assert_eq!(page["rows"].as_array().unwrap().len(), 5);
+        assert_eq!(page["rows"][0][0], "21");
+        assert_eq!(page["total"], json!({ "count": 5, "exact": true }));
+
+        let commented: Value = call(&state, "browse", filtered("id <= 3 -- the first few"))
+            .await
+            .unwrap();
+        assert_eq!(commented["total"], json!({ "count": 3, "exact": true }));
+
+        let blank: Value = call(&state, "browse", filtered("  ")).await.unwrap();
+        assert_eq!(blank["total"], json!({ "count": 25, "exact": true }));
+
+        let err: String = call(&state, "browse", filtered("nope > 1"))
+            .await
+            .unwrap_err();
+        assert_eq!(err, "column \"nope\" does not exist");
+
+        for filter in [
+            "1=1; DROP TABLE items",
+            "1=1) LIMIT 1; DROP TABLE items; SELECT (1",
+        ] {
+            let err: String = call(&state, "browse", filtered(filter)).await.unwrap_err();
+            println!("{} -> {}", filter, err);
+        }
+        let err: String = call(
+            &state,
+            "browse",
+            filtered("1=1) LIMIT 1; DROP TABLE items; SELECT (1"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "cannot insert multiple commands into a prepared statement"
+        );
+
+        let survived: Value = call(&state, "browse", browse(db, &schema, "items", json!({})))
+            .await
+            .unwrap();
+        assert_eq!(survived["total"], json!({ "count": 25, "exact": true }));
+    })
+    .await;
+}

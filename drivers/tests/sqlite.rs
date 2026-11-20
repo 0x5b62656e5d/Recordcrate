@@ -563,3 +563,56 @@ async fn browse_metadata() {
         .unwrap();
     assert_eq!(loose["primary_key"], json!([]));
 }
+
+#[tokio::test]
+async fn browse_filters() {
+    let scratch: Scratch = scratch();
+    let state: State = connected(&scratch).await;
+    let filtered = |filter: &str| {
+        browse(
+            "items",
+            json!({ "filter": filter, "sort": [{ "column": "id", "descending": false }] }),
+        )
+    };
+
+    let page: Value = call(&state, "browse", filtered("id > 20 AND name LIKE 'item%'"))
+        .await
+        .unwrap();
+    assert_eq!(page["rows"].as_array().unwrap().len(), 5);
+    assert_eq!(page["rows"][0][0], "21");
+    assert_eq!(page["total"], json!({ "count": 5, "exact": true }));
+
+    let commented: Value = call(&state, "browse", filtered("id <= 3 -- the first few"))
+        .await
+        .unwrap();
+    assert_eq!(commented["total"], json!({ "count": 3, "exact": true }));
+
+    let err: String = call(&state, "browse", filtered("nope > 1"))
+        .await
+        .unwrap_err();
+    assert_eq!(err, "no such column: nope");
+
+    for filter in [
+        "1=1; DROP TABLE items",
+        "1=1) LIMIT 1; DROP TABLE items; SELECT (1",
+    ] {
+        let err: String = call(&state, "browse", filtered(filter)).await.unwrap_err();
+        println!("{} -> {}", filter, err);
+    }
+    let err: String = call(
+        &state,
+        "browse",
+        browse(
+            "items",
+            json!({ "filter": "1=1) LIMIT 1; DROP TABLE items; SELECT (1" }),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, "Multiple statements provided");
+
+    let survived: Value = call(&state, "browse", browse("items", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(survived["total"], json!({ "count": 25, "exact": true }));
+}
