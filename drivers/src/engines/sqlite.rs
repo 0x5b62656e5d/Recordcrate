@@ -1,12 +1,16 @@
 use crate::Error;
+use crate::engines::changes::{self, Dialect, Write};
 use crate::engines::queries::Queries;
 use crate::engines::{
-    Column, Connected, Editing, Named, Object, Outcome, Page, Reference, Total, hex, keyword,
-    offset, order_by, quote, required, where_clause,
+    Applied, Column, Connected, Editing, Named, Object, Outcome, Page, Reference, Total, hex,
+    keyword, offset, order_by, quote, required, string_literal, unhex, where_clause,
 };
-use crate::params::{Browse, Connect, Execute};
-use rusqlite::types::ValueRef;
-use rusqlite::{Connection, InterruptHandle, OpenFlags, Row, Rows, Statement, params};
+use crate::params::{Apply, Browse, Connect, Execute};
+use rusqlite::types::{Value, ValueRef};
+use rusqlite::{
+    Connection, InterruptHandle, OpenFlags, Row, Rows, Statement, Transaction, params,
+    params_from_iter,
+};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -36,6 +40,14 @@ pub struct Session {
     pub interrupt: Arc<InterruptHandle>,
     pub queries: Arc<Queries<Arc<InterruptHandle>>>,
 }
+
+const DIALECT: Dialect = Dialect {
+    default,
+    literal,
+    omits_defaults: true,
+    placeholder,
+    target,
+};
 
 struct Table {
     columns: Vec<Column>,
@@ -76,6 +88,10 @@ impl Session {
 
     pub async fn browse(&self, params: Browse) -> Result<Page, Error> {
         self.run(move |connection| browse(connection, params)).await
+    }
+
+    pub async fn apply(&self, params: Apply) -> Result<Applied, Error> {
+        self.run(move |connection| apply(connection, params)).await
     }
 
     pub async fn execute(&self, params: Execute) -> Result<Outcome, Error> {
@@ -245,6 +261,88 @@ fn browse(connection: &Connection, params: Browse) -> Result<Page, Error> {
         rows,
         total: Some(Total { count, exact: true }),
     })
+}
+
+fn apply(connection: &Connection, params: Apply) -> Result<Applied, Error> {
+    let object: &str = required(&params.object, "object")?;
+    let Table {
+        columns,
+        primary_key,
+    } = table(connection, object)?;
+    let writes: Vec<Write> = changes::plan(
+        &quote(object),
+        &columns,
+        &primary_key,
+        &params.changes,
+        &DIALECT,
+    )?;
+    let statements: Vec<String> = writes.iter().map(|write| write.preview.clone()).collect();
+    if params.preview {
+        return Ok(Applied {
+            affected: None,
+            statements,
+        });
+    }
+
+    let transaction: Transaction = connection.unchecked_transaction()?;
+    let mut affected: u64 = 0;
+    for (index, write) in writes.iter().enumerate() {
+        let number: usize = index + 1;
+        let values: Vec<Value> = write
+            .parameters
+            .iter()
+            .map(|parameter| bound(&parameter.value, &columns[parameter.column]))
+            .collect();
+        let count: usize = transaction
+            .execute(&write.sql, params_from_iter(values))
+            .map_err(|err| format!("Change {}: {}", number, message(err)))?;
+        if write.checked && count != 1 {
+            return Err(format!("Change {} matched {} rows", number, count).into());
+        }
+        affected += count as u64;
+    }
+    transaction.commit()?;
+    log::info!("Applied {} changes to {}", writes.len(), object);
+
+    Ok(Applied {
+        affected: Some(affected),
+        statements,
+    })
+}
+
+fn bound(value: &str, column: &Column) -> Value {
+    match (column.kind == "boolean", value) {
+        (true, "true") => Value::Integer(1),
+        (true, "false") => Value::Integer(0),
+        _ => match unhex(value) {
+            Some(bytes) => Value::Blob(bytes),
+            None => Value::Text(value.to_string()),
+        },
+    }
+}
+
+fn placeholder(position: usize, _column: &Column, _typed: bool) -> String {
+    format!("?{}", position)
+}
+
+fn literal(value: &str, column: &Column, _typed: bool) -> String {
+    match bound(value, column) {
+        Value::Integer(number) => number.to_string(),
+        Value::Blob(bytes) => format!("X'{}'", &hex(&bytes)[2..]),
+        _ => string_literal(value),
+    }
+}
+
+fn target(column: &Column, _typed: bool) -> String {
+    quote(&column.name)
+}
+
+fn default(column: &Column) -> String {
+    column
+        .editing
+        .as_ref()
+        .and_then(|editing| editing.default.clone())
+        .unwrap_or_else(|| "NULL".to_string())
 }
 
 fn execute(connection: &Connection, params: &Execute) -> Result<Outcome, Error> {

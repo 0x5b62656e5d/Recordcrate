@@ -1,12 +1,13 @@
 pub mod tls;
 
 use crate::Error;
+use crate::engines::changes::{self, Dialect, Write};
 use crate::engines::queries::Queries;
 use crate::engines::{
-    Column, Connected, Editing, Named, Object, Outcome, Page, Reference, Total, keyword, offset,
-    order_by, quote, required, tls_mode, where_clause,
+    Applied, Column, Connected, Editing, Named, Object, Outcome, Page, Reference, Total, keyword,
+    offset, order_by, quote, required, string_literal, tls_mode, where_clause,
 };
-use crate::params::{Browse, Connect, Execute, Objects};
+use crate::params::{Apply, Browse, Connect, Execute, Objects};
 use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::error::Error as _;
@@ -15,6 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, MutexGuard};
 use tokio_postgres::error::{DbError, ErrorPosition, SqlState};
+use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{
     CancelToken, Client, Config, Row, SimpleColumn, SimpleQueryMessage, SimpleQueryRow,
     SimpleQueryStream, Statement,
@@ -51,7 +53,7 @@ const COLUMNS_SQL: &str = "SELECT a.attname, format_type(a.atttypid, a.atttypmod
     NOT a.attnotnull, pg_get_expr(d.adbin, d.adrelid), \
     (SELECT array_agg(e.enumlabel::text ORDER BY e.enumsortorder) FROM pg_enum e \
         WHERE e.enumtypid = coalesce(b.oid, t.oid)), \
-    r.nspname, r.relname, r.attname \
+    r.nspname, r.relname, r.attname, format_type(a.atttypid, NULL) \
     FROM pg_attribute a \
     JOIN pg_type t ON t.oid = a.atttypid \
     LEFT JOIN pg_type b ON b.oid = nullif(t.typbasetype, 0) \
@@ -79,6 +81,14 @@ const TYPES_SQL: &str = "SELECT pg_catalog.now() <> pg_catalog.statement_timesta
     FROM (VALUES $values) AS c(n, oid, typmod) \
     JOIN pg_catalog.pg_type t ON t.oid = c.oid \
     LEFT JOIN pg_catalog.pg_type b ON b.oid = nullif(t.typbasetype, 0)";
+
+const DIALECT: Dialect = Dialect {
+    default,
+    literal,
+    omits_defaults: false,
+    placeholder,
+    target,
+};
 
 type Key = (String, Option<String>);
 
@@ -154,6 +164,7 @@ impl Session {
 
     pub async fn databases(&self) -> Result<Vec<Named>, Error> {
         let link: Arc<Link> = self.link(&self.database, None).await?;
+        let _turn: MutexGuard<'_, ()> = link.turn.lock().await;
         let rows: Vec<Row> = link
             .client
             .query(DATABASES_SQL, &[])
@@ -165,6 +176,7 @@ impl Session {
 
     pub async fn schemas(&self, database: &str) -> Result<Vec<Named>, Error> {
         let link: Arc<Link> = self.link(database, None).await?;
+        let _turn: MutexGuard<'_, ()> = link.turn.lock().await;
         let rows: Vec<Row> = link
             .client
             .query(SCHEMAS_SQL, &[])
@@ -177,6 +189,7 @@ impl Session {
     pub async fn objects(&self, params: Objects) -> Result<Vec<Object>, Error> {
         let schema: &str = required(&params.schema, "schema")?;
         let link: Arc<Link> = self.link(&params.database, None).await?;
+        let _turn: MutexGuard<'_, ()> = link.turn.lock().await;
         let rows: Vec<Row> = link
             .client
             .query(OBJECTS_SQL, &[&schema])
@@ -196,18 +209,15 @@ impl Session {
         let schema: &str = required(&params.schema, "schema")?;
         let object: &str = required(&params.object, "object")?;
         let link: Arc<Link> = self.link(&params.database, None).await?;
+        let _turn: MutexGuard<'_, ()> = link.turn.lock().await;
         let client: &Client = &link.client;
 
-        let relation: Row = client
-            .query_opt(RELATION_SQL, &[&schema, &object])
-            .await
-            .map_err(db_error)?
-            .ok_or_else(|| format!("No such table: {}.{}", schema, object))?;
+        let relation: Row = relation(client, schema, object).await?;
         let oid: u32 = relation.get(0);
         let is_view: bool = relation.get(1);
         let estimate: f32 = relation.get(2);
 
-        let columns: Vec<Column> = columns(client, oid).await?;
+        let columns: Vec<Column> = columns(client, oid, false).await?;
         let primary_key: Vec<String> = primary_key(client, oid).await?;
 
         let table: String = format!("{}.{}", quote(schema), quote(object));
@@ -268,6 +278,47 @@ impl Session {
             primary_key,
             rows,
             total,
+        })
+    }
+
+    pub async fn apply(&self, params: Apply) -> Result<Applied, Error> {
+        let schema: &str = required(&params.schema, "schema")?;
+        let object: &str = required(&params.object, "object")?;
+        let link: Arc<Link> = self.link(&params.database, None).await?;
+        let _turn: MutexGuard<'_, ()> = link.turn.lock().await;
+        let client: &Client = &link.client;
+
+        let oid: u32 = relation(client, schema, object).await?.get(0);
+        let columns: Vec<Column> = columns(client, oid, true).await?;
+        let primary_key: Vec<String> = primary_key(client, oid).await?;
+        let table: String = format!("{}.{}", quote(schema), quote(object));
+        let writes: Vec<Write> =
+            changes::plan(&table, &columns, &primary_key, &params.changes, &DIALECT)?;
+        let statements: Vec<String> = writes.iter().map(|write| write.preview.clone()).collect();
+        if params.preview {
+            return Ok(Applied {
+                affected: None,
+                statements,
+            });
+        }
+
+        client.batch_execute("BEGIN").await.map_err(db_error)?;
+        let affected: u64 = match write(client, &writes).await {
+            Ok(affected) => affected,
+            Err(err) => {
+                if let Err(rollback) = client.batch_execute("ROLLBACK").await {
+                    log::warn!("Could not roll back changes: {}", rollback);
+                }
+
+                return Err(err);
+            }
+        };
+        client.batch_execute("COMMIT").await.map_err(db_error)?;
+        log::info!("Applied {} changes to {}", writes.len(), table);
+
+        Ok(Applied {
+            affected: Some(affected),
+            statements,
         })
     }
 
@@ -455,7 +506,15 @@ async fn open(config: &Config, connector: &MakeRustlsConnect) -> Result<Client, 
     Ok(client)
 }
 
-async fn columns(client: &Client, oid: u32) -> Result<Vec<Column>, Error> {
+async fn relation(client: &Client, schema: &str, object: &str) -> Result<Row, Error> {
+    client
+        .query_opt(RELATION_SQL, &[&schema, &object])
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| format!("No such table: {}.{}", schema, object).into())
+}
+
+async fn columns(client: &Client, oid: u32, bare_types: bool) -> Result<Vec<Column>, Error> {
     let rows: Vec<Row> = client.query(COLUMNS_SQL, &[&oid]).await.map_err(db_error)?;
 
     Ok(rows
@@ -477,7 +536,7 @@ async fn columns(client: &Client, oid: u32) -> Result<Vec<Column>, Error> {
                 }),
                 kind: kind(row.get(2), row.get(3)).to_string(),
                 name: row.get(0),
-                r#type: row.get(1),
+                r#type: row.get(if bare_types { 10 } else { 1 }),
             }
         })
         .collect())
@@ -490,6 +549,59 @@ async fn primary_key(client: &Client, oid: u32) -> Result<Vec<String>, Error> {
         .map_err(db_error)?;
 
     Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
+async fn write(client: &Client, writes: &[Write]) -> Result<u64, Error> {
+    let mut affected: u64 = 0;
+    for (index, write) in writes.iter().enumerate() {
+        let number: usize = index + 1;
+        let types: Vec<Type> = vec![Type::TEXT; write.parameters.len()];
+        let values: Vec<&(dyn ToSql + Sync)> = write
+            .parameters
+            .iter()
+            .map(|parameter| &parameter.value as &(dyn ToSql + Sync))
+            .collect();
+        let count: Result<u64, tokio_postgres::Error> =
+            match client.prepare_typed(&write.sql, &types).await {
+                Ok(statement) => client.execute(&statement, &values).await,
+                Err(err) => Err(err),
+            };
+        let count: u64 = count.map_err(|err| format!("Change {}: {}", number, db_error(err)))?;
+        if write.checked && count != 1 {
+            return Err(format!("Change {} matched {} rows", number, count).into());
+        }
+        affected += count;
+    }
+
+    Ok(affected)
+}
+
+fn placeholder(position: usize, column: &Column, typed: bool) -> String {
+    if typed {
+        format!("${}::{}", position, column.r#type)
+    } else {
+        format!("${}", position)
+    }
+}
+
+fn literal(value: &str, column: &Column, typed: bool) -> String {
+    if typed {
+        format!("{}::{}", string_literal(value), column.r#type)
+    } else {
+        string_literal(value)
+    }
+}
+
+fn target(column: &Column, typed: bool) -> String {
+    if typed {
+        quote(&column.name)
+    } else {
+        format!("{}::text", quote(&column.name))
+    }
+}
+
+fn default(_column: &Column) -> String {
+    "DEFAULT".to_string()
 }
 
 fn kind(name: &str, category: &str) -> &'static str {

@@ -1,10 +1,13 @@
+pub mod changes;
 pub mod postgres;
 pub mod queries;
 pub mod redis;
 pub mod sqlite;
 
 use crate::Error;
-use crate::params::{Browse, Cancel, Connect, EndSession, Execute, Objects, Schemas, Sort, Tls};
+use crate::params::{
+    Apply, Browse, Cancel, Connect, EndSession, Execute, Objects, Schemas, Sort, Tls,
+};
 use serde::Serialize;
 
 pub const MAX_LIMIT: u32 = 10_000;
@@ -81,6 +84,12 @@ pub struct Page {
 }
 
 #[derive(Serialize)]
+pub struct Applied {
+    pub affected: Option<u64>,
+    pub statements: Vec<String>,
+}
+
+#[derive(Serialize)]
 pub struct Outcome {
     pub affected: Option<u64>,
     pub columns: Vec<Column>,
@@ -148,6 +157,14 @@ impl Session {
         }
     }
 
+    pub async fn apply(&self, params: Apply) -> Result<Applied, Error> {
+        match self {
+            Session::Postgres(session) => session.apply(params).await,
+            Session::Redis(_) => Err("Redis key editing isn't supported yet".into()),
+            Session::Sqlite(session) => session.apply(params).await,
+        }
+    }
+
     pub async fn execute(&self, params: Execute) -> Result<Outcome, Error> {
         if params.limit == 0 || params.limit > MAX_LIMIT {
             return Err(format!("limit must be between 1 and {}", MAX_LIMIT).into());
@@ -205,6 +222,10 @@ pub fn required<'a>(value: &'a Option<String>, name: &str) -> Result<&'a str, Er
 
 pub fn quote(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
+}
+
+pub fn string_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
 }
 
 pub fn where_clause(filter: &Option<String>) -> String {
@@ -276,4 +297,16 @@ pub fn hex(bytes: &[u8]) -> String {
     let digits: String = bytes.iter().map(|byte| format!("{:02x}", byte)).collect();
 
     format!("\\x{}", digits)
+}
+
+pub fn unhex(text: &str) -> Option<Vec<u8>> {
+    let digits: &str = text.strip_prefix("\\x")?;
+    if !digits.len().is_multiple_of(2) || !digits.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+        return None;
+    }
+
+    (0..digits.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&digits[index..index + 2], 16).ok())
+        .collect()
 }

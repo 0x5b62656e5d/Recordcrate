@@ -2,6 +2,7 @@ use crate::Error;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use std::collections::HashMap;
 
 #[derive(Deserialize)]
 pub struct Connect {
@@ -49,6 +50,26 @@ pub struct Browse {
 pub struct Sort {
     pub column: String,
     pub descending: bool,
+}
+
+#[derive(Deserialize)]
+pub struct Apply {
+    pub changes: Vec<Change>,
+    pub database: String,
+    pub object: Option<String>,
+    #[serde(default)]
+    pub preview: bool,
+    pub schema: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct Change {
+    #[serde(default)]
+    pub defaults: Vec<String>,
+    pub r#match: Option<HashMap<String, Option<String>>>,
+    pub op: String,
+    #[serde(default)]
+    pub values: HashMap<String, Option<String>>,
 }
 
 #[derive(Deserialize)]
