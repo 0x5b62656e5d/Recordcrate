@@ -97,6 +97,18 @@ struct TabArea: View {
                 }
                 .labelStyle(.titleAndIcon)
             }
+            if tab.kind == .table {
+                Button("Row", systemImage: "plus") { tab.addRow() }
+                    .labelStyle(.titleAndIcon)
+                    .disabled(!tab.isEditable || tab.page == nil)
+                    .help("Add a row")
+                if tab.page != nil, tab.primaryKey.isEmpty {
+                    Text("No primary key: rows are matched on every column")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
             Spacer()
             if let page = tab.page, tab.error == nil {
                 Text(status(tab, page))

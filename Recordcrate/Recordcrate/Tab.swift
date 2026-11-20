@@ -70,6 +70,8 @@ enum Tab: Identifiable {
     var error: String?
     var duration: Duration?
     var changes = Changes()
+    var selection = IndexSet()
+    var isGridFocused = false
     var isSaving = false
     var saveError: String?
 

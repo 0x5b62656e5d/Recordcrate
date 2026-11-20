@@ -160,6 +160,7 @@ final class ResultSet: GridSource, Identifiable {
     let offset = 0
     let sort: Sort? = nil
     var scroll: CGPoint?
+    var selection = IndexSet()
 
     init(_ result: QueryResult, number: Int, duration: Duration) {
         self.number = number

@@ -30,6 +30,19 @@ import Truss
                 .keyboardShortcut("w")
             }
 
+            CommandGroup(after: .pasteboard) {
+                let browse = delegate.workspace.activeBrowse
+                let rows = browse?.isEditable == true ? browse?.selection ?? [] : []
+
+                Divider()
+                Button("Duplicate Row") { browse?.duplicate(rows) }
+                    .keyboardShortcut("d")
+                    .disabled(rows.isEmpty)
+                Button("Delete Row") { browse?.delete(rows) }
+                    .keyboardShortcut(.delete, modifiers: [])
+                    .disabled(rows.isEmpty || browse?.isGridFocused != true)
+            }
+
             CommandGroup(before: .toolbar) {
                 Button("Reload") { delegate.workspace.reloadCurrent() }
                     .keyboardShortcut("r")

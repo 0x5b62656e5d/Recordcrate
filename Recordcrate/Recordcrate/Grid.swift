@@ -8,6 +8,7 @@ protocol GridSource: AnyObject {
     var offset: Int { get }
     var sort: Sort? { get }
     var scroll: CGPoint? { get set }
+    var selection: IndexSet { get set }
     func toggleSort(_ column: String)
 }
 
@@ -30,6 +31,11 @@ struct Grid: NSViewRepresentable {
         table.columnAutoresizingStyle = .noColumnAutoresizing
         table.dataSource = context.coordinator
         table.delegate = context.coordinator
+        table.target = context.coordinator
+        table.action = #selector(Coordinator.click(_:))
+        table.doubleAction = #selector(Coordinator.doubleClick(_:))
+        table.menu = NSMenu()
+        table.menu?.delegate = context.coordinator
 
         let scroll = NSScrollView()
         scroll.documentView = table
@@ -43,7 +49,7 @@ struct Grid: NSViewRepresentable {
         context.coordinator.show(source, in: scroll)
     }
 
-    final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+    final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate, NSMenuDelegate {
         private static let number = NSUserInterfaceItemIdentifier("#")
         private static let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
         private static let nullFont = NSFont(descriptor: font.fontDescriptor.withSymbolicTraits(.italic), size: 12) ?? font
@@ -53,9 +59,18 @@ struct Grid: NSViewRepresentable {
         private var columns: [Page.Column] = []
         private var rows: [[String?]] = []
         private var offset = 0
+        private var changes = BrowseTab.Changes()
+        private var editing: (row: Int, column: Int)?
+        private var focusColumn = 1
+        private weak var table: NSTableView?
+
+        var tab: BrowseTab? {
+            source as? BrowseTab
+        }
 
         func show(_ source: any GridSource, in scroll: NSScrollView) {
             guard let table = scroll.documentView as? NSTableView else { return }
+            self.table = table
             let switched = self.source !== source
             if switched {
                 self.source?.scroll = scroll.contentView.bounds.origin
@@ -64,15 +79,28 @@ struct Grid: NSViewRepresentable {
 
             let columnsChanged = switched || source.columns != columns
             let rowsChanged = switched || source.rows != rows
+            let staged = tab?.changes ?? BrowseTab.Changes()
+            let added = staged.inserted > changes.inserted
+            let restaged = staged != changes
             columns = source.columns
             rows = source.rows
+            changes = staged
             if columnsChanged { rebuild(table) }
 
             let indicator = source.sort.flatMap { NSImage(named: $0.descending ? "NSDescendingSortIndicator" : "NSAscendingSortIndicator") }
             for column in table.tableColumns {
                 table.setIndicatorImage(name(of: column) == source.sort?.column ? indicator : nil, in: column)
             }
-            guard rowsChanged else { return }
+            guard rowsChanged else {
+                guard restaged else { return }
+                editing = nil
+                table.reloadData()
+                if added {
+                    table.selectRowIndexes([table.numberOfRows - 1], byExtendingSelection: false)
+                    table.scrollRowToVisible(table.numberOfRows - 1)
+                }
+                return
+            }
 
             offset = source.offset
             table.reloadData()
@@ -87,13 +115,17 @@ struct Grid: NSViewRepresentable {
         }
 
         func numberOfRows(in tableView: NSTableView) -> Int {
-            rows.count
+            rows.count + changes.inserted
         }
 
         func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
             guard let tableColumn else { return nil }
             let cell = tableView.makeView(withIdentifier: Cell.identifier, owner: nil) as? Cell ?? Cell()
             guard let field = cell.textField else { return cell }
+            let status = tab?.status(row)
+            cell.tint = status == .inserted ? .systemGreen : status == .deleted ? .systemRed : nil
+            field.isEditable = false
+            field.drawsBackground = false
 
             if tableColumn.identifier == Self.number {
                 field.stringValue = String(offset + row + 1)
@@ -101,13 +133,89 @@ struct Grid: NSViewRepresentable {
                 field.textColor = .secondaryLabelColor
                 field.alignment = .right
             } else if let index = Int(tableColumn.identifier.rawValue) {
-                let value = rows[row][index]
-                field.stringValue = value?.components(separatedBy: .newlines).joined(separator: " ") ?? "NULL"
-                field.font = value == nil ? Self.nullFont : Self.font
-                field.textColor = value == nil ? .tertiaryLabelColor : .labelColor
+                let edit = tab?.edit(row, index) ?? .value(rows[row][index])
+                let placeholder = edit == .default ? "DEFAULT" : edit.text == nil ? "NULL" : nil
+                field.stringValue = placeholder ?? edit.text?.components(separatedBy: .newlines).joined(separator: " ") ?? ""
+                field.font = placeholder == nil ? Self.font : Self.nullFont
+                field.textColor = placeholder == nil ? .labelColor : .tertiaryLabelColor
                 field.alignment = [.integer, .float, .decimal].contains(columns[index].kind) ? .right : .left
+                if status == nil, changes.edits[row]?[index] != nil { cell.tint = .controlAccentColor }
+                if status == .deleted {
+                    let paragraph = NSMutableParagraphStyle()
+                    paragraph.alignment = field.alignment
+                    field.attributedStringValue = NSAttributedString(string: field.stringValue, attributes: [
+                        .font: field.font ?? Self.font,
+                        .foregroundColor: NSColor.secondaryLabelColor,
+                        .strikethroughStyle: NSUnderlineStyle.single.rawValue,
+                        .paragraphStyle: paragraph,
+                    ])
+                }
             }
             return cell
+        }
+
+        func tableViewSelectionDidChange(_ notification: Notification) {
+            guard let table = notification.object as? NSTableView else { return }
+            source?.selection = table.selectedRowIndexes
+        }
+
+        @objc func click(_ table: NSTableView) {
+            if table.clickedColumn > 0 { focusColumn = table.clickedColumn }
+        }
+
+        @objc func doubleClick(_ table: NSTableView) {
+            guard table.clickedRow >= 0, table.clickedColumn > 0 else { return }
+            edit(table, row: table.clickedRow, column: table.clickedColumn)
+        }
+
+        func editSelected(_ table: NSTableView) {
+            guard table.selectedRow >= 0, focusColumn < table.numberOfColumns else { return }
+            edit(table, row: table.selectedRow, column: focusColumn)
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+            guard let field = control as? NSTextField else { return false }
+            switch selector {
+            case #selector(NSResponder.insertNewline(_:)): finish(field, commit: true)
+            case #selector(NSResponder.cancelOperation(_:)): finish(field, commit: false)
+            case #selector(NSResponder.insertTab(_:)): move(field, by: 1)
+            case #selector(NSResponder.insertBacktab(_:)): move(field, by: -1)
+            default: return false
+            }
+            return true
+        }
+
+        func controlTextDidEndEditing(_ notification: Notification) {
+            if let field = notification.object as? NSTextField { finish(field, commit: true) }
+        }
+
+        func menuNeedsUpdate(_ menu: NSMenu) {
+            menu.removeAllItems()
+            guard let table else { return }
+            let row = table.clickedRow >= 0 ? table.clickedRow : table.selectedRow
+            let column = table.clickedColumn > 0 ? table.clickedColumn : focusColumn
+            guard row >= 0 else { return }
+            let rows = table.selectedRowIndexes.contains(row) ? table.selectedRowIndexes : [row]
+
+            if let tab, tab.isEditable {
+                let live = rows.filter { tab.status($0) != .deleted }
+                if column > 0, column < table.numberOfColumns, let index = Int(table.tableColumns[column].identifier.rawValue), !live.isEmpty {
+                    if columns[index].nullable == true {
+                        menu.addItem(Action.item("Set NULL") { live.forEach { tab.stage(.value(nil), row: $0, column: index) } })
+                    }
+                    if columns[index].default != nil {
+                        menu.addItem(Action.item("Set DEFAULT") { live.forEach { tab.stage(.default, row: $0, column: index) } })
+                    }
+                }
+                if menu.numberOfItems > 0 { menu.addItem(.separator()) }
+                menu.addItem(Action.item("Duplicate Row", key: "d", modifiers: .command) { tab.duplicate(rows) })
+                menu.addItem(Action.item("Delete Row", key: "\u{8}") { tab.delete(rows) })
+                let revert = Action.item("Revert Row") { tab.revert(rows) }
+                revert.isEnabled = rows.contains { tab.status($0) != nil || tab.changes.edits[$0] != nil }
+                menu.addItem(revert)
+                menu.addItem(.separator())
+            }
+            menu.addItem(Action.item("Copy") { [weak self] in self?.copy(rows) })
         }
 
         func tableView(_ tableView: NSTableView, didClick tableColumn: NSTableColumn) {
@@ -119,14 +227,65 @@ struct Grid: NSViewRepresentable {
             columnIndex != 0 && newColumnIndex != 0
         }
 
-        func copy(from table: NSTableView) {
-            guard !table.selectedRowIndexes.isEmpty else { return }
+        func copy(_ rows: IndexSet) {
+            guard let table, !rows.isEmpty else { return }
             let columns = table.tableColumns.compactMap { Int($0.identifier.rawValue) }
-            let text = table.selectedRowIndexes.map { row in
-                columns.map { Self.field(rows[row][$0]) }.joined(separator: "\t")
+            let text = rows.map { row in
+                let values = tab?.values(row) ?? self.rows[row]
+                return columns.map { Self.field(values[$0]) }.joined(separator: "\t")
             }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text.joined(separator: "\n"), forType: .string)
+        }
+
+        func focus(_ isFocused: Bool) {
+            tab?.isGridFocused = isFocused
+        }
+
+        private func edit(_ table: NSTableView, row: Int, column: Int) {
+            guard let tab, tab.isEditable, tab.status(row) != .deleted, let index = Int(table.tableColumns[column].identifier.rawValue), columns[index].kind != .bytes else { return }
+            table.selectRowIndexes([row], byExtendingSelection: false)
+            table.scrollRowToVisible(row)
+            table.scrollColumnToVisible(column)
+            guard let field = (table.view(atColumn: column, row: row, makeIfNecessary: true) as? NSTableCellView)?.textField else { return }
+
+            editing = (row, index)
+            focusColumn = column
+            field.isEditable = true
+            field.drawsBackground = true
+            field.backgroundColor = .textBackgroundColor
+            field.font = Self.font
+            field.textColor = .labelColor
+            field.stringValue = tab.edit(row, index).text ?? ""
+            field.delegate = self
+            table.window?.makeFirstResponder(field)
+        }
+
+        @discardableResult private func finish(_ field: NSTextField, commit: Bool) -> (row: Int, column: Int)? {
+            guard let editing, let table, let tab else { return nil }
+            self.editing = nil
+            let text = field.stringValue
+            field.delegate = nil
+            if !commit { field.abortEditing() }
+            if field.currentEditor() != nil || !commit { table.window?.makeFirstResponder(table) }
+            field.isEditable = false
+
+            if commit, text != tab.edit(editing.row, editing.column).text ?? "" {
+                tab.stage(.value(text), row: editing.row, column: editing.column)
+            }
+            changes = tab.changes
+            table.reloadData(forRowIndexes: [editing.row], columnIndexes: IndexSet(integersIn: 0..<table.numberOfColumns))
+            return editing
+        }
+
+        private func move(_ field: NSTextField, by step: Int) {
+            guard let table, let (row, index) = finish(field, commit: true) else { return }
+            let column = table.column(withIdentifier: NSUserInterfaceItemIdentifier(String(index))) + step
+            switch column {
+            case ..<1: if row > 0 { edit(table, row: row - 1, column: table.numberOfColumns - 1) }
+            case table.numberOfColumns...: if row + 1 < table.numberOfRows { edit(table, row: row + 1, column: 1) }
+            default: edit(table, row: row, column: column)
+            }
         }
 
         private static func field(_ value: String?) -> String {
@@ -168,17 +327,62 @@ struct Grid: NSViewRepresentable {
 }
 
 private final class GridTable: NSTableView {
+    private var coordinator: Grid.Coordinator? {
+        delegate as? Grid.Coordinator
+    }
+
     @objc func copy(_ sender: Any?) {
-        (delegate as? Grid.Coordinator)?.copy(from: self)
+        coordinator?.copy(selectedRowIndexes)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard [36, 76].contains(event.keyCode), coordinator?.tab?.isEditable == true else { return super.keyDown(with: event) }
+        coordinator?.editSelected(self)
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        coordinator?.focus(true)
+        return super.becomeFirstResponder()
+    }
+
+    override func resignFirstResponder() -> Bool {
+        coordinator?.focus(false)
+        return super.resignFirstResponder()
+    }
+}
+
+private final class Action: NSObject {
+    private let handler: () -> Void
+
+    private init(_ handler: @escaping () -> Void) {
+        self.handler = handler
+    }
+
+    static func item(_ title: String, key: String = "", modifiers: NSEvent.ModifierFlags = [], handler: @escaping () -> Void) -> NSMenuItem {
+        let action = Action(handler)
+        let item = NSMenuItem(title: title, action: #selector(run), keyEquivalent: key)
+        item.keyEquivalentModifierMask = modifiers
+        item.target = action
+        item.representedObject = action
+        return item
+    }
+
+    @objc private func run() {
+        handler()
     }
 }
 
 private final class Cell: NSTableCellView {
     static let identifier = NSUserInterfaceItemIdentifier("cell")
 
+    var tint: NSColor? {
+        didSet { layer?.backgroundColor = tint?.withAlphaComponent(0.18).cgColor }
+    }
+
     init() {
         super.init(frame: .zero)
         identifier = Self.identifier
+        wantsLayer = true
 
         let field = NSTextField(labelWithString: "")
         field.lineBreakMode = .byTruncatingTail
