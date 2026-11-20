@@ -6,7 +6,7 @@ import Truss
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            ContentView(driverStatus: delegate.driverStatus)
         }
         .commands {
             CommandGroup(after: .appInfo) {
