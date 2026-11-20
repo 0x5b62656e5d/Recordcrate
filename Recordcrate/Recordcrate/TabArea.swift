@@ -82,7 +82,7 @@ struct TabArea: View {
                 .labelStyle(.titleAndIcon)
             }
             Spacer()
-            if let page = tab.page {
+            if let page = tab.page, tab.error == nil {
                 Text(status(tab, page))
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
