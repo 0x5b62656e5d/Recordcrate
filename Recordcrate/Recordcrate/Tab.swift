@@ -220,6 +220,30 @@ enum Tab: Identifiable {
         }
     }
 
+    func copyStatements(_ op: Change.Op, rows indexes: IndexSet) {
+        let changes = indexes.filter { op == .insert || $0 < rows.count }.map { row in
+            var change = Change(op: op, match: op == .update ? match(row) : nil)
+            for (index, column) in columns.enumerated() where op == .insert || !primaryKey.contains(column.name) {
+                switch edit(row, index) {
+                case .value(let value): change.values[column.name] = .some(value)
+                case .default: change.defaults.append(column.name)
+                }
+            }
+            return change
+        }
+        Task {
+            do {
+                copyToPasteboard(try await statements(changes).map { $0 + ";" }.joined(separator: "\n"))
+            } catch {
+                saveError = error.localizedDescription
+            }
+        }
+    }
+
+    func statements(_ changes: [Change]) async throws -> [String] {
+        try await process.apply(ApplyRequest(database: id.database ?? "", schema: schema, object: name, preview: true, changes: changes)).statements
+    }
+
     func leave(then action: @escaping () -> Void) {
         guard changeCount > 0 else { return action() }
         let alert = NSAlert()

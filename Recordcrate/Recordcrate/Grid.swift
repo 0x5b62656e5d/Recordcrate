@@ -50,6 +50,10 @@ struct Grid: NSViewRepresentable {
     }
 
     final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate, NSMenuDelegate {
+        enum Format {
+            case tsv, csv, json, markdown, `in`(Int)
+        }
+
         private static let number = NSUserInterfaceItemIdentifier("#")
         private static let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
         private static let nullFont = NSFont(descriptor: font.fontDescriptor.withSymbolicTraits(.italic), size: 12) ?? font
@@ -202,10 +206,11 @@ struct Grid: NSViewRepresentable {
             let column = table.clickedColumn > 0 ? table.clickedColumn : focusColumn
             guard row >= 0 else { return }
             let rows = table.selectedRowIndexes.contains(row) ? table.selectedRowIndexes : [row]
+            let index = column > 0 && column < table.numberOfColumns ? Int(table.tableColumns[column].identifier.rawValue) : nil
 
             if let tab, tab.isEditable {
                 let live = rows.filter { tab.status($0) != .deleted }
-                if column > 0, column < table.numberOfColumns, let index = Int(table.tableColumns[column].identifier.rawValue), !live.isEmpty {
+                if let index, !live.isEmpty {
                     if columns[index].nullable == true {
                         menu.addItem(Action.item("Set NULL") { live.forEach { tab.stage(.value(nil), row: $0, column: index) } })
                     }
@@ -222,6 +227,25 @@ struct Grid: NSViewRepresentable {
                 menu.addItem(.separator())
             }
             menu.addItem(Action.item("Copy") { [weak self] in self?.copy(rows) })
+
+            let formats = NSMenu()
+            formats.addItem(Action.item("CSV") { [weak self] in self?.copy(rows, as: .csv) })
+            formats.addItem(Action.item("JSON") { [weak self] in self?.copy(rows, as: .json) })
+            formats.addItem(Action.item("Markdown Table") { [weak self] in self?.copy(rows, as: .markdown) })
+            if let tab, !tab.isKeys {
+                formats.addItem(.separator())
+                formats.addItem(Action.item("INSERT Statements") { tab.copyStatements(.insert, rows: rows) })
+                if !tab.primaryKey.isEmpty {
+                    formats.addItem(Action.item("UPDATE Statements") { tab.copyStatements(.update, rows: rows) })
+                }
+            }
+            if let index {
+                formats.addItem(.separator())
+                formats.addItem(Action.item("IN List") { [weak self] in self?.copy(rows, as: .in(index)) })
+            }
+            let copyAs = NSMenuItem(title: "Copy As", action: nil, keyEquivalent: "")
+            copyAs.submenu = formats
+            menu.addItem(copyAs)
         }
 
         func tableView(_ tableView: NSTableView, didClick tableColumn: NSTableColumn) {
@@ -233,15 +257,21 @@ struct Grid: NSViewRepresentable {
             columnIndex != 0 && newColumnIndex != 0
         }
 
-        func copy(_ rows: IndexSet) {
+        func copy(_ rows: IndexSet, as format: Format = .tsv) {
             guard let table, !rows.isEmpty else { return }
-            let columns = table.tableColumns.compactMap { Int($0.identifier.rawValue) }
-            let text = rows.map { row in
-                let values = tab?.values(row) ?? self.rows[row]
-                return columns.map { Self.field(values[$0]) }.joined(separator: "\t")
+            let order = table.tableColumns.compactMap { Int($0.identifier.rawValue) }
+            let values = rows.map { tab?.values($0) ?? self.rows[$0] }
+            let shown = values.map { row in order.map { row[$0] } }
+            let names: [String?] = order.map { columns[$0].name }
+
+            let text = switch format {
+            case .tsv: shown.map { $0.map { Self.field($0) }.joined(separator: "\t") }.joined(separator: "\n")
+            case .csv: ([names] + shown).map { Formats.csv($0) }.joined(separator: "\r\n")
+            case .json: JSONView.json(columns: order.map { columns[$0] }, rows: shown)
+            case .markdown: Formats.markdown(columns: names.compactMap { $0 }, rows: shown)
+            case .in(let index): values.compactMap { $0[index] }.map { Formats.literal($0, kind: columns[index].kind) }.joined(separator: ", ")
             }
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text.joined(separator: "\n"), forType: .string)
+            copyToPasteboard(text)
         }
 
         func focus(_ isFocused: Bool) {
