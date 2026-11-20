@@ -1,0 +1,194 @@
+import RecordcrateKit
+import SwiftUI
+
+struct Sidebar: View {
+    @Environment(Workspace.self) private var workspace
+
+    var body: some View {
+        @Bindable var workspace = workspace
+
+        List(selection: $workspace.selection) {
+            Section {
+                ForEach(workspace.connections.filter { isVisible($0) }) { connection in
+                    connectionNode(connection)
+                }
+            } header: {
+                HStack {
+                    Text("Connections")
+                    Spacer()
+                    Button("New Connection", systemImage: "plus") { workspace.newConnection() }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.borderless)
+                }
+            }
+        }
+        .searchable(text: $workspace.filter, placement: .sidebar, prompt: "Filter")
+        .navigationSplitViewColumnWidth(min: 240, ideal: 320)
+    }
+
+    private func connectionNode(_ connection: SavedConnection) -> some View {
+        let node = Node.connection(connection.id)
+        let all = matches(connection.name)
+
+        return DisclosureGroup(isExpanded: expansion(node)) {
+            ForEach((workspace.databases[connection.id] ?? []).filter { all || isVisible(.database(connection.id, $0)) }, id: \.self) { database in
+                databaseNode(connection, database, all: all)
+            }
+        } label: {
+            row(node, retry: { workspace.open(connection.id) }) {
+                Label {
+                    HStack {
+                        Text(connection.name).bold()
+                        Spacer()
+                        Text(workspace.servers[connection.id] ?? workspace.engine(connection.engine)?.name ?? connection.engine)
+                            .foregroundStyle(.secondary)
+                    }
+                } icon: {
+                    EngineIcon(engine: connection.engine)
+                        .frame(width: 14, height: 14)
+                }
+            }
+        }
+        .tag(node)
+    }
+
+    @ViewBuilder private func databaseNode(_ connection: SavedConnection, _ database: String, all: Bool) -> some View {
+        let node = Node.database(connection.id, database)
+        let all = all || matches(database)
+        let label = row(node, retry: { Task { await workspace.load(node) } }) {
+            Label {
+                HStack(spacing: 6) {
+                    Text(database).fontWeight(isCurrent(node) ? .bold : nil)
+                    if isCurrent(node) {
+                        Circle().fill(Color.accentColor).frame(width: 6, height: 6)
+                    }
+                }
+            } icon: {
+                Image(systemName: "cylinder")
+            }
+        }
+
+        if connection.engine == "redis" {
+            label.tag(node)
+        } else {
+            DisclosureGroup(isExpanded: expansion(node)) {
+                if let schemas = workspace.schemas[node], schemas.count != 1 {
+                    ForEach(schemas.filter { all || isVisible(.schema(connection.id, database, $0)) }, id: \.self) { schema in
+                        schemaNode(.schema(connection.id, database, schema), schema, all: all || matches(schema))
+                    }
+                } else if let schema = workspace.schemas[node]?.first {
+                    objectNodes(.schema(connection.id, database, schema), all: all)
+                } else {
+                    objectNodes(node, all: all)
+                }
+            } label: {
+                label
+            }
+            .tag(node)
+        }
+    }
+
+    private func schemaNode(_ node: Node, _ schema: String, all: Bool) -> some View {
+        DisclosureGroup(isExpanded: expansion(node)) {
+            objectNodes(node, all: all)
+        } label: {
+            Label {
+                HStack {
+                    Text(schema)
+                    Spacer()
+                    Text("\(workspace.objects[node]?.count ?? 0)").foregroundStyle(.secondary)
+                }
+            } icon: {
+                Image(systemName: "folder")
+            }
+            .listItemTint(.monochrome)
+        }
+        .tag(node)
+    }
+
+    private func objectNodes(_ parent: Node, all: Bool) -> some View {
+        ForEach((workspace.objects[parent] ?? []).filter { all || matches($0.name) }, id: \.self) { object in
+            Label(object.name, systemImage: object.kind == .table ? "tablecells" : "eye")
+                .listItemTint(.monochrome)
+                .tag(objectNode(parent, object.name))
+        }
+    }
+
+    private func row(_ node: Node, retry: @escaping () -> Void, @ViewBuilder content: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                content()
+                if workspace.loading.contains(node) {
+                    ProgressView().controlSize(.mini)
+                }
+            }
+            if let error = workspace.errors[node] {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(error)
+                        .foregroundStyle(.red)
+                        .lineLimit(3)
+                    Button("Retry", action: retry)
+                        .buttonStyle(.link)
+                }
+                .font(.caption)
+            }
+        }
+        .listItemTint(.monochrome)
+        .contextMenu {
+            connectionMenu(node)
+        }
+    }
+
+    @ViewBuilder private func connectionMenu(_ node: Node) -> some View {
+        let id = node.connection
+        Button("Edit Connection…") { workspace.edit(id) }
+            .keyboardShortcut("i")
+        Button("Duplicate") { workspace.duplicate(id) }
+        Button("Copy Connection URL") { workspace.copyURL(id) }
+        Divider()
+        Button("Refresh") { workspace.refresh(node) }
+        Button("Disconnect") { workspace.disconnect(id) }
+            .disabled(!workspace.isOpen(id))
+        Divider()
+        Button(role: .destructive) {
+            workspace.deleting = workspace.connection(id)
+        } label: {
+            Text("Delete Connection…").foregroundStyle(.red)
+        }
+    }
+
+    private func expansion(_ node: Node) -> Binding<Bool> {
+        Binding { workspace.expanded.contains(node) } set: { workspace.setExpanded(node, $0) }
+    }
+
+    private func isCurrent(_ node: Node) -> Bool {
+        workspace.current.map { Node.database($0.connection, $0.database) } == node
+    }
+
+    private func objectNode(_ parent: Node, _ name: String) -> Node {
+        switch parent {
+        case .schema(let id, let database, let schema): .object(id, database, schema, name)
+        default: .object(parent.connection, parent.database ?? "", nil, name)
+        }
+    }
+
+    private func matches(_ name: String) -> Bool {
+        workspace.filter.isEmpty || name.localizedCaseInsensitiveContains(workspace.filter)
+    }
+
+    private func isVisible(_ connection: SavedConnection) -> Bool {
+        matches(connection.name) || (workspace.databases[connection.id] ?? []).contains { isVisible(.database(connection.id, $0)) }
+    }
+
+    private func isVisible(_ node: Node) -> Bool {
+        switch node {
+        case .database(let id, let database):
+            matches(database) || (workspace.objects[node] ?? []).contains { matches($0.name) }
+                || (workspace.schemas[node] ?? []).contains { isVisible(.schema(id, database, $0)) }
+        case .schema(_, _, let schema):
+            matches(schema) || (workspace.objects[node] ?? []).contains { matches($0.name) }
+        default:
+            true
+        }
+    }
+}

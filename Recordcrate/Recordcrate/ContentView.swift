@@ -1,19 +1,27 @@
+import RecordcrateKit
 import SwiftUI
 
 struct ContentView: View {
-    let driverStatus: DriverStatus
+    @Environment(Workspace.self) private var workspace
 
     var body: some View {
-        VStack(spacing: 8) {
-            Text("Recordcrate")
-                .font(.largeTitle)
-            Text(driverStatus.text)
-                .foregroundStyle(.secondary)
-        }
-        .frame(minWidth: 480, minHeight: 320)
-    }
-}
+        @Bindable var workspace = workspace
 
-#Preview {
-    ContentView(driverStatus: DriverStatus())
+        NavigationSplitView {
+            Sidebar()
+        } detail: {
+            ObjectPlaceholder()
+        }
+        .frame(minWidth: 720, minHeight: 420)
+        .sheet(item: $workspace.askingPassword) { PasswordPrompt(connection: $0) }
+        .confirmationDialog(
+            "Delete “\(workspace.deleting?.name ?? "")”?",
+            isPresented: Binding { workspace.deleting != nil } set: { if !$0 { workspace.deleting = nil } },
+            presenting: workspace.deleting
+        ) { connection in
+            Button("Delete", role: .destructive) { workspace.delete(connection.id) }
+        } message: { _ in
+            Text("Its saved password is removed from the Keychain too.")
+        }
+    }
 }

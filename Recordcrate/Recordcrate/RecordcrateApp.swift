@@ -6,7 +6,8 @@ import Truss
 
     var body: some Scene {
         WindowGroup {
-            ContentView(driverStatus: delegate.driverStatus)
+            ContentView()
+                .environment(delegate.workspace)
         }
         .commands {
             CommandGroup(after: .appInfo) {
