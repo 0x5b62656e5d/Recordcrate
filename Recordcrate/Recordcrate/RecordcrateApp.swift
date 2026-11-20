@@ -19,6 +19,19 @@ import Truss
                     if let id = delegate.workspace.selection?.connection { delegate.workspace.edit(id) }
                 }
                 .keyboardShortcut("i")
+
+                Button("Close Tab") {
+                    if let tab = delegate.workspace.active { delegate.workspace.close(tab) } else { NSApp.keyWindow?.performClose(nil) }
+                }
+                .keyboardShortcut("w")
+            }
+
+            CommandGroup(before: .windowArrangement) {
+                Button("Show Previous Tab") { delegate.workspace.selectTab(offset: -1) }
+                    .keyboardShortcut("[", modifiers: [.command, .shift])
+                Button("Show Next Tab") { delegate.workspace.selectTab(offset: 1) }
+                    .keyboardShortcut("]", modifiers: [.command, .shift])
+                Divider()
             }
 
             CommandGroup(replacing: .appSettings) {

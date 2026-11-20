@@ -12,6 +12,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         .about(updater: updater),
     ])
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        NSWindow.allowsAutomaticWindowTabbing = false
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         updater.start()
         Task { await workspace.start() }

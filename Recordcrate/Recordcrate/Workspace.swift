@@ -48,7 +48,8 @@ struct Editing: Identifiable {
     var errors: [Node: String] = [:]
     var expanded: Set<Node> = []
     var current: DatabaseRef?
-    var selectedObject: Node?
+    var tabs: [Tab] = []
+    var active: Node?
     var filter = ""
     var editing: Editing?
     var askingPassword: SavedConnection?
@@ -58,8 +59,19 @@ struct Editing: Identifiable {
         didSet {
             guard let selection, let database = selection.database else { return }
             current = DatabaseRef(connection: selection.connection, database: database)
-            if case .object = selection { selectedObject = selection }
+            switch selection {
+            case .object:
+                openTab(selection)
+            case .database(let id, _) where connection(id)?.engine == "redis":
+                openTab(selection)
+            default:
+                break
+            }
         }
+    }
+
+    var activeTab: Tab? {
+        tabs.first { $0.id == active }
     }
 
     private var processes: [UUID: DriverProcess] = [:]
@@ -134,7 +146,16 @@ struct Editing: Identifiable {
         errors = errors.filter { $0.key.connection != id }
         expanded = expanded.filter { $0.connection != id }
         if current?.connection == id { current = nil }
-        if selectedObject?.connection == id { selectedObject = nil }
+        closeTabs { $0.id.connection == id }
+    }
+
+    func close(_ tab: Node) {
+        closeTabs { $0.id == tab }
+    }
+
+    func selectTab(offset: Int) {
+        guard let index = tabs.firstIndex(where: { $0.id == active }) else { return }
+        selection = tabs[(index + offset + tabs.count) % tabs.count].id
     }
 
     func refresh(_ node: Node) {
@@ -265,6 +286,30 @@ struct Editing: Identifiable {
             disconnect(id)
             errors[node] = error.localizedDescription
         }
+    }
+
+    private func openTab(_ node: Node) {
+        if !tabs.contains(where: { $0.id == node }) {
+            guard let process = processes[node.connection] else { return }
+            let tab = Tab(id: node, kind: kind(of: node), process: process)
+            tabs.append(tab)
+            Task { await tab.load() }
+        }
+        active = node
+    }
+
+    private func closeTabs(where shouldClose: (Tab) -> Bool) {
+        let index = tabs.firstIndex { $0.id == active } ?? 0
+        tabs.removeAll(where: shouldClose)
+        guard !tabs.contains(where: { $0.id == active }) else { return }
+
+        active = nil
+        selection = tabs.isEmpty ? nil : tabs[min(index, tabs.count - 1)].id
+    }
+
+    private func kind(of node: Node) -> DatabaseObject.Kind? {
+        guard case .object(let id, let database, let schema, let name) = node else { return nil }
+        return objects[schema.map { .schema(id, database, $0) } ?? .database(id, database)]?.first { $0.name == name }?.kind
     }
 
     private func exited(_ process: DriverProcess, connection id: UUID) {

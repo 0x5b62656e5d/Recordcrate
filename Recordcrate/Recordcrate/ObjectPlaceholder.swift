@@ -6,7 +6,7 @@ struct ObjectPlaceholder: View {
 
     var body: some View {
         Group {
-            if case .object(let id, let database, let schema, let name)? = workspace.selectedObject, let connection = workspace.connection(id) {
+            if case .object(let id, let database, let schema, let name)? = workspace.active, let connection = workspace.connection(id) {
                 Text([connection.name, database, [schema, name].compactMap(\.self).joined(separator: ".")].joined(separator: " › "))
             } else {
                 Text("Select a table")
