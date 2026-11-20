@@ -36,6 +36,20 @@ import Truss
                 Divider()
             }
 
+            CommandMenu("Query") {
+                let query = delegate.workspace.activeQuery
+
+                Button("Run Statement") { query?.runCurrent() }
+                    .keyboardShortcut(.return)
+                    .disabled(query == nil || query?.isRunning == true)
+                Button("Run All") { query?.runAll() }
+                    .keyboardShortcut(.return, modifiers: [.command, .shift])
+                    .disabled(query == nil || query?.isRunning == true)
+                Button("Stop") { query?.stop() }
+                    .keyboardShortcut(".")
+                    .disabled(query?.isRunning != true)
+            }
+
             CommandGroup(before: .windowArrangement) {
                 Button("Show Previous Tab") { delegate.workspace.selectTab(offset: -1) }
                     .keyboardShortcut("[", modifiers: [.command, .shift])
