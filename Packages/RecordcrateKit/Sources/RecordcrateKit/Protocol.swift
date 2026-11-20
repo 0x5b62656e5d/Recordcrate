@@ -1,0 +1,153 @@
+import Foundation
+
+public nonisolated struct Engine: Codable, Hashable, Identifiable, Sendable {
+    public enum Connection: String, Codable, Sendable {
+        case network, file
+    }
+
+    public let id: String
+    public let name: String
+    public let connection: Connection
+    public let defaultPort: Int?
+    public let tls: Bool
+    public let schemas: Bool
+}
+
+public nonisolated enum TLSMode: String, Codable, CaseIterable, Sendable {
+    case disable, prefer, require
+    case verifyCA = "verify-ca"
+    case verifyFull = "verify-full"
+}
+
+public nonisolated struct TLS: Codable, Hashable, Sendable {
+    public var mode: TLSMode
+    public var caFile: String?
+    public var certFile: String?
+    public var keyFile: String?
+
+    public init(mode: TLSMode = .disable, caFile: String? = nil, certFile: String? = nil, keyFile: String? = nil) {
+        self.mode = mode
+        self.caFile = caFile
+        self.certFile = certFile
+        self.keyFile = keyFile
+    }
+}
+
+public nonisolated struct ConnectParams: Encodable, Sendable {
+    public var engine: String
+    public var host: String?
+    public var port: Int?
+    public var user: String?
+    public var password: String?
+    public var database: String?
+    public var path: String?
+    public var tls: TLS?
+}
+
+public nonisolated struct Connected: Decodable, Sendable {
+    public let server: String
+    public let database: String
+}
+
+public nonisolated struct DatabaseObject: Decodable, Hashable, Sendable {
+    public enum Kind: String, Decodable, Sendable {
+        case table, view
+    }
+
+    public let name: String
+    public let kind: Kind
+}
+
+public nonisolated struct Sort: Codable, Hashable, Sendable {
+    public var column: String
+    public var descending: Bool
+
+    public init(column: String, descending: Bool) {
+        self.column = column
+        self.descending = descending
+    }
+}
+
+public nonisolated struct BrowseRequest: Encodable, Sendable {
+    public var database: String
+    public var schema: String?
+    public var object: String?
+    public var sort: [Sort]
+    public var filter: String?
+    public var limit: Int
+    public var page: String?
+
+    public init(database: String, schema: String? = nil, object: String? = nil, sort: [Sort] = [], filter: String? = nil, limit: Int, page: String? = nil) {
+        self.database = database
+        self.schema = schema
+        self.object = object
+        self.sort = sort
+        self.filter = filter
+        self.limit = limit
+        self.page = page
+    }
+}
+
+public nonisolated struct Page: Decodable, Sendable {
+    public struct Column: Decodable, Hashable, Sendable {
+        public enum Kind: String, Decodable, Sendable {
+            case text, integer, float, decimal, boolean, date, time, timestamp, json, bytes, uuid, other
+        }
+
+        public let name: String
+        public let type: String
+        public let kind: Kind
+    }
+
+    public struct Total: Decodable, Hashable, Sendable {
+        public let count: Int
+        public let exact: Bool
+    }
+
+    public let columns: [Column]
+    public let rows: [[String?]]
+    public let nextPage: String?
+    public let total: Total?
+}
+
+public extension DriverProcess {
+    nonisolated func describe() async throws -> [Engine] {
+        let description: Description = try await request("describe")
+        return description.engines
+    }
+
+    nonisolated func connect(_ params: ConnectParams) async throws -> Connected {
+        try await request("connect", params: params)
+    }
+
+    nonisolated func databases() async throws -> [String] {
+        let databases: [Named] = try await request("databases")
+        return databases.map(\.name)
+    }
+
+    nonisolated func schemas(database: String) async throws -> [String] {
+        let schemas: [Named] = try await request("schemas", params: Location(database: database, schema: nil))
+        return schemas.map(\.name)
+    }
+
+    nonisolated func objects(database: String, schema: String?) async throws -> [DatabaseObject] {
+        try await request("objects", params: Location(database: database, schema: schema))
+    }
+
+    nonisolated func browse(_ params: BrowseRequest) async throws -> Page {
+        try await request("browse", params: params)
+    }
+}
+
+private nonisolated struct Description: Decodable {
+    let engines: [Engine]
+}
+
+private nonisolated struct Named: Decodable {
+    let name: String
+}
+
+private nonisolated struct Location: Encodable {
+    let database: String
+    let schema: String?
+}

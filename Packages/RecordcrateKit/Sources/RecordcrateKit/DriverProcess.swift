@@ -41,7 +41,9 @@ public actor DriverProcess {
 
     public nonisolated func request<Result: Decodable>(_ method: String, params: (any Encodable & Sendable)? = nil) async throws -> Result {
         let reply = try await send(method, params: params)
-        return try JSONDecoder().decode(Reply<Result>.self, from: reply).result
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(Reply<Result>.self, from: reply).result
     }
 
     private func send(_ method: String, params: (any Encodable & Sendable)?) async throws -> Data {
@@ -49,7 +51,9 @@ public actor DriverProcess {
 
         nextID += 1
         let id = nextID
-        var line = try JSONEncoder().encode(Request(id: id, method: method, params: params))
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        var line = try encoder.encode(Request(id: id, method: method, params: params))
         line.append(0x0A)
 
         return try await withCheckedThrowingContinuation { continuation in

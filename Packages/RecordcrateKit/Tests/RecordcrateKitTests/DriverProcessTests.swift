@@ -40,6 +40,35 @@ struct DriverProcessTests {
         }
     }
 
+    @Test func encodesParamsInSnakeCase() async throws {
+        let driver = try DriverProcess(executable: fakeDriver("""
+            read line
+            id=$(echo "$line" | sed -E 's/.*"id":([0-9]+).*/\\1/')
+            case "$line" in *'"ca_file":"ca.pem"'*) matched=true ;; *) matched=false ;; esac
+            echo "{\\"jsonrpc\\":\\"2.0\\",\\"id\\":$id,\\"result\\":$matched}"
+            """))
+
+        let matched: Bool = try await driver.request("connect", params: ConnectParams(engine: "postgres", tls: TLS(mode: .require, caFile: "ca.pem")))
+
+        #expect(matched)
+    }
+
+    @Test func decodesBrowsePageWithNulls() async throws {
+        let driver = try DriverProcess(executable: fakeDriver("""
+            read line
+            id=$(echo "$line" | sed -E 's/.*"id":([0-9]+).*/\\1/')
+            echo '{"jsonrpc":"2.0","id":'$id',"result":{"columns":[{"name":"id","type":"int4","kind":"integer"},{"name":"note","type":"text","kind":"text"}],"rows":[["1",null],["2","hi"]],"next_page":null,"total":null}}'
+            """))
+
+        let page = try await driver.browse(BrowseRequest(database: "main", object: "notes", limit: 50))
+
+        #expect(page.columns.map(\.kind) == [.integer, .text])
+        #expect(page.columns.first?.type == "int4")
+        #expect(page.rows == [["1", nil], ["2", "hi"]])
+        #expect(page.nextPage == nil)
+        #expect(page.total == nil)
+    }
+
     private func fakeDriver(_ script: String) throws -> URL {
         let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
