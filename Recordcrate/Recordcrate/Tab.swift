@@ -74,6 +74,7 @@ enum Tab: Identifiable {
     var isGridFocused = false
     var isSaving = false
     var saveError: String?
+    var preview: String?
 
     @ObservationIgnored var scroll: CGPoint?
     @ObservationIgnored weak var undoManager: UndoManager?
@@ -204,8 +205,38 @@ enum Tab: Identifiable {
         }
     }
 
-    func previewStatements() async throws -> [String] {
-        try await process.apply(request(preview: true)).statements
+    func commit() {
+        Task { if await save() { await load() } }
+    }
+
+    func showPreview() {
+        let request = request(preview: true)
+        Task {
+            do {
+                preview = try await process.apply(request).statements.map { $0 + ";" }.joined(separator: "\n\n")
+            } catch {
+                saveError = error.localizedDescription
+            }
+        }
+    }
+
+    func leave(then action: @escaping () -> Void) {
+        guard changeCount > 0 else { return action() }
+        let alert = NSAlert()
+        alert.messageText = "Save \(plural(changeCount, "change")) to \(name)?"
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Discard")
+        alert.addButton(withTitle: "Cancel")
+
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            Task { if await save() { action() } }
+        case .alertSecondButtonReturn:
+            reset()
+            action()
+        default:
+            break
+        }
     }
 
     func load() async {
@@ -234,34 +265,42 @@ enum Tab: Identifiable {
 
     func next() {
         guard let page, let token = page.nextPage, !isLoading else { return }
-        pages.append((token, offset + page.rows.count))
-        Task { await load() }
+        leave { [self] in
+            pages.append((token, offset + page.rows.count))
+            Task { await load() }
+        }
     }
 
     func back() {
         guard pages.count > 1, !isLoading else { return }
-        pages.removeLast()
-        Task { await load() }
+        leave { [self] in
+            pages.removeLast()
+            Task { await load() }
+        }
     }
 
     func toggleSort(_ column: String) {
         guard !isKeys, !isLoading else { return }
-        sort = switch sort {
-        case let sort? where sort.column == column: sort.descending ? nil : Sort(column: column, descending: true)
-        default: Sort(column: column, descending: false)
+        leave { [self] in
+            sort = switch sort {
+            case let sort? where sort.column == column: sort.descending ? nil : Sort(column: column, descending: true)
+            default: Sort(column: column, descending: false)
+            }
+            reload()
         }
-        reload()
     }
 
     func reload() {
         guard !isLoading else { return }
-        pages = [(nil, 0)]
-        Task { await load() }
+        leave { [self] in
+            pages = [(nil, 0)]
+            Task { await load() }
+        }
     }
 
     func refetch() {
         guard !isLoading else { return }
-        Task { await load() }
+        leave { [self] in Task { await load() } }
     }
 
     private func stage(_ action: String, _ change: (inout Changes) -> Void) {

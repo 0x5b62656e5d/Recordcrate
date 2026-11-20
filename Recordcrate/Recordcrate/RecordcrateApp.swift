@@ -30,6 +30,20 @@ import Truss
                 .keyboardShortcut("w")
             }
 
+            CommandGroup(replacing: .saveItem) {
+                let browse = delegate.workspace.activeBrowse
+                let isPending = browse.map { $0.changeCount > 0 && !$0.isSaving } ?? false
+
+                Button("Save Changes") { browse?.commit() }
+                    .keyboardShortcut("s")
+                    .disabled(!isPending)
+                Button("Preview SQL") { browse?.showPreview() }
+                    .keyboardShortcut("p", modifiers: [.command, .shift])
+                    .disabled(!isPending)
+                Button("Discard Changes") { browse?.discard() }
+                    .disabled(!isPending)
+            }
+
             CommandGroup(after: .pasteboard) {
                 let browse = delegate.workspace.activeBrowse
                 let rows = browse?.isEditable == true ? browse?.selection ?? [] : []

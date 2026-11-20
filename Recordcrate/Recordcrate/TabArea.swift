@@ -30,6 +30,9 @@ struct TabArea: View {
             Divider()
         }
         content(tab)
+            .sheet(isPresented: Binding { tab.preview != nil } set: { if !$0 { tab.preview = nil } }) {
+                preview(tab)
+            }
         Divider()
         bottomBar(tab)
     }
@@ -110,6 +113,27 @@ struct TabArea: View {
                 }
             }
             Spacer()
+            if let error = tab.saveError {
+                Text(error)
+                    .foregroundStyle(.red)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(error)
+            }
+            if tab.changeCount > 0 {
+                Text(plural(tab.changeCount, "change"))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                Group {
+                    Button("Discard") { tab.discard() }
+                    Button("Preview SQL") { tab.showPreview() }
+                    Button("Save") { tab.commit() }
+                        .buttonStyle(.borderedProminent)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(tab.isSaving)
+            }
             if let page = tab.page, tab.error == nil {
                 Text(status(tab, page))
                     .foregroundStyle(.secondary)
@@ -124,6 +148,39 @@ struct TabArea: View {
         .buttonStyle(.borderless)
         .padding(.horizontal, 10)
         .frame(height: 38)
+    }
+
+    private func preview(_ tab: BrowseTab) -> some View {
+        let sql = tab.preview ?? ""
+
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("Preview SQL")
+                .font(.headline)
+            ScrollView {
+                Text(sql)
+                    .font(.system(size: 12, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+            }
+            .background(Color(nsColor: .textBackgroundColor), in: .rect(cornerRadius: 6))
+            HStack {
+                Button("Copy", systemImage: "doc.on.doc") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(sql, forType: .string)
+                }
+                Spacer()
+                Button("Cancel", role: .cancel) { tab.preview = nil }
+                    .keyboardShortcut(.cancelAction)
+                Button("Save") {
+                    tab.preview = nil
+                    tab.commit()
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding()
+        .frame(width: 640, height: 420)
     }
 
     private func status(_ tab: BrowseTab, _ page: Page) -> String {

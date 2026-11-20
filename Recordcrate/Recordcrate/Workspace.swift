@@ -155,7 +155,14 @@ struct Editing: Identifiable {
         Task { await connect(connection, password: password ?? Keychain.password(for: id)) }
     }
 
-    func disconnect(_ id: UUID) {
+    func disconnect(_ id: UUID, then action: @escaping () -> Void = {}) {
+        leave(tabs.filter { $0.id.connection == id }) { [self] in
+            drop(id)
+            action()
+        }
+    }
+
+    private func drop(_ id: UUID) {
         let process = processes.removeValue(forKey: id)
         Task { await process?.terminate() }
 
@@ -183,7 +190,7 @@ struct Editing: Identifiable {
     }
 
     func close(_ tab: Node) {
-        closeTabs { $0.id == tab }
+        leave(tabs.filter { $0.id == tab }) { [self] in closeTabs { $0.id == tab } }
     }
 
     func selectTab(offset: Int) {
@@ -268,8 +275,7 @@ struct Editing: Identifiable {
         persist()
 
         if processes[connection.id] != nil {
-            disconnect(connection.id)
-            open(connection.id)
+            disconnect(connection.id) { [self] in open(connection.id) }
         }
     }
 
@@ -284,11 +290,12 @@ struct Editing: Identifiable {
     }
 
     func delete(_ id: UUID) {
-        disconnect(id)
-        if selection?.connection == id { selection = nil }
-        connections.removeAll { $0.id == id }
-        Keychain.deletePassword(for: id)
-        persist()
+        disconnect(id) { [self] in
+            if selection?.connection == id { selection = nil }
+            connections.removeAll { $0.id == id }
+            Keychain.deletePassword(for: id)
+            persist()
+        }
     }
 
     func copyURL(_ id: UUID) {
@@ -321,7 +328,7 @@ struct Editing: Identifiable {
             databases[id] = try await process.databases()
         } catch {
             guard processes[id] === process else { return }
-            disconnect(id)
+            drop(id)
             errors[node] = error.localizedDescription
         }
     }
@@ -335,6 +342,12 @@ struct Editing: Identifiable {
             Task { await tab.load() }
         }
         active = node
+    }
+
+    private func leave(_ tabs: [Tab], then action: @escaping () -> Void) {
+        guard let tab = tabs.first else { return action() }
+        let rest = Array(tabs.dropFirst())
+        if case .browse(let tab) = tab { tab.leave { self.leave(rest, then: action) } } else { leave(rest, then: action) }
     }
 
     private func closeTabs(where shouldClose: (Tab) -> Bool) {
@@ -354,7 +367,7 @@ struct Editing: Identifiable {
 
     private func exited(_ process: DriverProcess, connection id: UUID) {
         guard processes[id] === process else { return }
-        disconnect(id)
+        drop(id)
         errors[.connection(id)] = DriverError.exited.localizedDescription
     }
 
