@@ -120,6 +120,7 @@ struct Grid: NSViewRepresentable {
 
         private func rebuild(_ table: NSTableView) {
             table.tableColumns.forEach(table.removeTableColumn)
+            table.reloadData()
 
             let number = NSTableColumn(identifier: Self.number)
             number.title = ""
