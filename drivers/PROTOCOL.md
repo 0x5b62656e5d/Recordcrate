@@ -208,6 +208,8 @@ Key-value browse returns the columns `key`, `type`, `ttl` (seconds, null when th
 
 Key-value databases are named `db0`, `db1`, and so on. Keys can't be sorted, so `sort` must be empty.
 
+A key-value page can hold more than `limit` keys, or none while `next_page` is still set. Keys come back from the server in batches, and splitting a batch would skip keys whenever the keyspace changes between pages. A key can also appear on two pages.
+
 ### `execute`
 
 Runs one statement. The app splits scripts into statements and sends them one at a time, so a driver never has to.

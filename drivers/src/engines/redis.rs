@@ -382,7 +382,7 @@ async fn scan(
     limit: usize,
     page: &Option<String>,
 ) -> Result<Scan, Error> {
-    let (mut cursor, mut skip) = position(page)?;
+    let mut cursor: u64 = position(page)?;
     let mut keys: Vec<Vec<u8>> = Vec::new();
 
     for _ in 0..SCAN_ROUNDS {
@@ -394,17 +394,7 @@ async fn scan(
             .arg(limit)
             .query_async(connection)
             .await?;
-        let fresh: Vec<Vec<u8>> = batch.into_iter().skip(skip).collect();
-        let room: usize = limit - keys.len();
-        if fresh.len() > room {
-            keys.extend(fresh.into_iter().take(room));
-            let next_page: Option<String> = Some(format!("{}:{}", cursor, skip + room));
-
-            return Ok(Scan { keys, next_page });
-        }
-
-        keys.extend(fresh);
-        skip = 0;
+        keys.extend(batch);
         cursor = next;
         if cursor == 0 {
             return Ok(Scan {
@@ -412,7 +402,7 @@ async fn scan(
                 next_page: None,
             });
         }
-        if keys.len() == limit {
+        if keys.len() >= limit {
             break;
         }
     }
@@ -774,17 +764,14 @@ fn columns() -> Vec<Column> {
     .collect()
 }
 
-fn position(page: &Option<String>) -> Result<(u64, usize), Error> {
+fn position(page: &Option<String>) -> Result<u64, Error> {
     let page: &str = match page {
         Some(page) => page,
-        None => return Ok((0, 0)),
+        None => return Ok(0),
     };
 
-    let (cursor, skip) = page.split_once(':').unwrap_or((page, "0"));
-    match (cursor.parse::<u64>(), skip.parse::<usize>()) {
-        (Ok(cursor), Ok(skip)) => Ok((cursor, skip)),
-        _ => Err(format!("Invalid page: {}", page).into()),
-    }
+    page.parse::<u64>()
+        .map_err(|_| format!("Invalid page: {}", page).into())
 }
 
 fn index(name: &str) -> Result<i64, Error> {
