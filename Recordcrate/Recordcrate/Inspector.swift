@@ -90,9 +90,23 @@ private struct Field: View {
 
     @ViewBuilder private var editor: some View {
         if let stage, column.kind != .bytes {
-            TextBox(edit: edit, isStaged: isStaged) { stage(.value($0)) }
+            switch column.kind {
+            case .boolean:
+                popup(["true", "false"], stage)
+            case _ where column.values != nil:
+                popup(column.values ?? [], stage)
+            case .date, .time, .timestamp:
+                HStack(spacing: 4) {
+                    TextBox(edit: edit, isStaged: isStaged) { stage(.value($0)) }
+                    DateButton(kind: column.kind, text: edit.text) { stage(.value($0)) }
+                }
+            case .json:
+                TextBox(edit: edit, isStaged: isStaged, axis: .vertical) { stage(.value($0)) }
+            default:
+                TextBox(edit: edit, isStaged: isStaged) { stage(.value($0)) }
+            }
         } else {
-            Text(edit.text ?? (edit == .default ? "DEFAULT" : "NULL"))
+            Text(edit.label)
                 .font(.system(size: 12, design: .monospaced))
                 .foregroundStyle(edit.text == nil ? .tertiary : .primary)
                 .textSelection(.enabled)
@@ -100,6 +114,72 @@ private struct Field: View {
                 .padding(6)
                 .fieldBackground(isStaged)
         }
+    }
+
+    private func popup(_ values: [String], _ stage: @escaping (BrowseTab.Edit) -> Void) -> some View {
+        var choices = values.map { BrowseTab.Edit.value($0) }
+        if column.nullable == true { choices.append(.value(nil)) }
+        if !choices.contains(edit) { choices.append(edit) }
+
+        return Picker("Value", selection: Binding { edit } set: { stage($0) }) {
+            ForEach(choices, id: \.self) { Text($0.label).tag($0) }
+        }
+        .labelsHidden()
+        .pickerStyle(.menu)
+        .padding(2)
+        .background(isStaged ? Color.accentColor.opacity(0.18) : .clear, in: .rect(cornerRadius: 6))
+    }
+}
+
+private struct DateButton: View {
+    let kind: Page.Column.Kind
+    let text: String?
+    let stage: (String) -> Void
+
+    @State private var isPresented = false
+
+    var body: some View {
+        Button("Choose Date", systemImage: "calendar") { isPresented = true }
+            .labelStyle(.iconOnly)
+            .buttonStyle(.borderless)
+            .popover(isPresented: $isPresented, arrowEdge: .bottom) {
+                DatePopover(kind: kind, stamp: Stamp(text, kind: kind) ?? Stamp(date: Stamp.now(""), suffix: ""), stage: stage)
+            }
+    }
+}
+
+private struct DatePopover: View {
+    let kind: Page.Column.Kind
+    let suffix: String
+    let stage: (String) -> Void
+
+    @State private var date: Date
+
+    init(kind: Page.Column.Kind, stamp: Stamp, stage: @escaping (String) -> Void) {
+        self.kind = kind
+        suffix = stamp.suffix
+        self.stage = stage
+        _date = State(initialValue: stamp.date)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if kind != .time {
+                DatePicker("Date", selection: $date, displayedComponents: .date)
+                    .datePickerStyle(.graphical)
+            }
+            HStack {
+                if kind != .date {
+                    DatePicker("Time", selection: $date, displayedComponents: .hourAndMinute)
+                }
+                Spacer()
+                Button("Now") { date = Stamp.now(suffix) }
+            }
+        }
+        .labelsHidden()
+        .environment(\.timeZone, .gmt)
+        .padding()
+        .onChange(of: date) { stage(Stamp(date: date, suffix: suffix).text(kind)) }
     }
 }
 
@@ -136,5 +216,50 @@ private extension View {
     func fieldBackground(_ isStaged: Bool) -> some View {
         background(isStaged ? Color.accentColor.opacity(0.18) : Color(nsColor: .textBackgroundColor), in: .rect(cornerRadius: 5))
             .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(.separator))
+    }
+}
+
+// Server-printed values are wall-clock text, so they're parsed and shown in GMT and written back with their own offset.
+private struct Stamp {
+    private static let formats: [Page.Column.Kind: String] = [.timestamp: "yyyy-MM-dd HH:mm:ss", .date: "yyyy-MM-dd", .time: "HH:mm:ss"]
+
+    var date: Date
+    var suffix: String
+
+    init(date: Date, suffix: String) {
+        self.date = date
+        self.suffix = suffix
+    }
+
+    init?(_ text: String?, kind: Page.Column.Kind) {
+        guard let text else { return nil }
+        let parts = kind == .date ? nil : text.wholeMatch(of: /(.+?)(\.\d+)?([+-]\d\d(?::?\d\d)?)?/)
+        guard let date = Self.formatter(kind).date(from: parts.map { String($0.1) } ?? text) else { return nil }
+        self.date = date
+        suffix = parts?.3.map(String.init) ?? ""
+    }
+
+    static func now(_ suffix: String) -> Date {
+        let digits = suffix.filter(\.isNumber)
+        let offset = suffix.isEmpty ? TimeZone.current.secondsFromGMT() : (Int(digits.prefix(2)) ?? 0) * 3600 + (Int(digits.dropFirst(2)) ?? 0) * 60
+        return .now.addingTimeInterval(TimeInterval(suffix.hasPrefix("-") ? -offset : offset))
+    }
+
+    func text(_ kind: Page.Column.Kind) -> String {
+        Self.formatter(kind).string(from: date) + suffix
+    }
+
+    private static func formatter(_ kind: Page.Column.Kind) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .gmt
+        formatter.dateFormat = formats[kind]
+        return formatter
+    }
+}
+
+private extension BrowseTab.Edit {
+    var label: String {
+        text ?? (self == .default ? "DEFAULT" : "NULL")
     }
 }
