@@ -1,13 +1,111 @@
 use crate::Error;
+use crate::engines::{Session, postgres, redis};
+use crate::params::{self, Browse, Connect, Objects, Schemas};
 use serde_json::{Value, json};
+use std::sync::Arc;
+use tokio::sync::Mutex;
 
-pub async fn handle(method: String, _params: Option<Value>) -> Option<Result<Value, Error>> {
-    match method.as_str() {
-        "ping" => Some(Ok(ping())),
-        _ => None,
-    }
+const PROTOCOL_VERSION: u32 = 1;
+
+pub type State = Arc<Mutex<Option<Arc<Session>>>>;
+
+pub async fn handle(
+    state: State,
+    method: String,
+    params: Option<Value>,
+) -> Option<Result<Value, Error>> {
+    let result: Result<Value, Error> = match method.as_str() {
+        "ping" => Ok(ping()),
+        "describe" => Ok(describe()),
+        "connect" => connect(&state, params).await,
+        "databases" => databases(&state).await,
+        "schemas" => schemas(&state, params).await,
+        "objects" => objects(&state, params).await,
+        "browse" => browse(&state, params).await,
+        _ => return None,
+    };
+
+    Some(result)
 }
 
 fn ping() -> Value {
-    json!({ "name": "recordcrate-drivers", "version": env!("CARGO_PKG_VERSION") })
+    json!({
+        "name": "recordcrate-drivers",
+        "version": env!("CARGO_PKG_VERSION"),
+        "protocol": PROTOCOL_VERSION,
+    })
+}
+
+fn describe() -> Value {
+    json!({
+        "engines": [
+            {
+                "id": "postgres",
+                "name": "PostgreSQL",
+                "connection": "network",
+                "default_port": postgres::DEFAULT_PORT,
+                "tls": true,
+                "schemas": true,
+            },
+            {
+                "id": "sqlite",
+                "name": "SQLite",
+                "connection": "file",
+                "default_port": null,
+                "tls": false,
+                "schemas": false,
+            },
+            {
+                "id": "redis",
+                "name": "Redis",
+                "connection": "network",
+                "default_port": redis::DEFAULT_PORT,
+                "tls": true,
+                "schemas": false,
+            },
+        ]
+    })
+}
+
+async fn connect(state: &State, params: Option<Value>) -> Result<Value, Error> {
+    let params: Connect = params::parse(params)?;
+    let (session, connected) = Session::connect(params).await?;
+    *state.lock().await = Some(Arc::new(session));
+
+    Ok(serde_json::to_value(connected)?)
+}
+
+async fn databases(state: &State) -> Result<Value, Error> {
+    let session: Arc<Session> = current(state).await?;
+
+    Ok(serde_json::to_value(session.databases().await?)?)
+}
+
+async fn schemas(state: &State, params: Option<Value>) -> Result<Value, Error> {
+    let session: Arc<Session> = current(state).await?;
+    let params: Schemas = params::parse(params)?;
+
+    Ok(serde_json::to_value(session.schemas(params).await?)?)
+}
+
+async fn objects(state: &State, params: Option<Value>) -> Result<Value, Error> {
+    let session: Arc<Session> = current(state).await?;
+    let params: Objects = params::parse(params)?;
+
+    Ok(serde_json::to_value(session.objects(params).await?)?)
+}
+
+async fn browse(state: &State, params: Option<Value>) -> Result<Value, Error> {
+    let session: Arc<Session> = current(state).await?;
+    let params: Browse = params::parse(params)?;
+
+    Ok(serde_json::to_value(session.browse(params).await?)?)
+}
+
+async fn current(state: &State) -> Result<Arc<Session>, Error> {
+    state
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "Not connected".into())
 }
