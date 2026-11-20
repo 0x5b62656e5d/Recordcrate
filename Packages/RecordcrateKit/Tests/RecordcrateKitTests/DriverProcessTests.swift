@@ -1,0 +1,51 @@
+import Foundation
+import Testing
+@testable import RecordcrateKit
+
+struct DriverProcessTests {
+    @Test func correlatesRepliesAnsweredOutOfOrder() async throws {
+        let driver = try DriverProcess(executable: fakeDriver("""
+            read first
+            read second
+            for line in "$second" "$first"; do
+                id=$(echo "$line" | sed -E 's/.*"id":([0-9]+).*/\\1/')
+                method=$(echo "$line" | sed -E 's/.*"method":"([^"]*)".*/\\1/')
+                echo "{\\"jsonrpc\\":\\"2.0\\",\\"id\\":$id,\\"result\\":\\"$method\\"}"
+            done
+            """))
+
+        async let first: String = driver.request("first")
+        async let second: String = driver.request("second")
+
+        #expect(try await [first, second] == ["first", "second"])
+    }
+
+    @Test func throwsErrorResponses() async throws {
+        let driver = try DriverProcess(executable: fakeDriver("""
+            read line
+            id=$(echo "$line" | sed -E 's/.*"id":([0-9]+).*/\\1/')
+            echo "{\\"jsonrpc\\":\\"2.0\\",\\"id\\":$id,\\"error\\":{\\"code\\":-32601,\\"message\\":\\"Method not found: nope\\"}}"
+            """))
+
+        await #expect(throws: DriverError.response(code: -32601, message: "Method not found: nope")) {
+            let _: String = try await driver.request("nope")
+        }
+    }
+
+    @Test func failsPendingRequestsWhenTheProcessExits() async throws {
+        let driver = try DriverProcess(executable: fakeDriver("read line"))
+
+        await #expect(throws: DriverError.exited) {
+            let _: String = try await driver.request("ping")
+        }
+    }
+
+    private func fakeDriver(_ script: String) throws -> URL {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let url = folder.appending(path: "driver")
+        try "#!/bin/sh\n\(script)\n".write(to: url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        return url
+    }
+}

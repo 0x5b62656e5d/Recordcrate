@@ -17,6 +17,9 @@
       "version": {
         "up-to-next-minor-version": "0.1.1",
       },
+    }, {
+      "kind": "local",
+      "path": "../Packages/RecordcrateKit",
     },
   ],
   "files": [
@@ -67,6 +70,10 @@
       ],
       "package-product-members": [
         {
+          "package": "RecordcrateKit",
+          "product-name": "RecordcrateKit",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
           "package": "Truss",
           "product-name": "Truss",
           "build-phase": { "build-phase": "frameworks" },
