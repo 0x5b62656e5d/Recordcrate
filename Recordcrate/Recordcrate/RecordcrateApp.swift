@@ -42,6 +42,10 @@ import Truss
                     .disabled(!isPending)
                 Button("Discard Changes") { browse?.discard() }
                     .disabled(!isPending)
+                Divider()
+                Button("Export…") { delegate.workspace.export() }
+                    .keyboardShortcut("e", modifiers: [.command, .shift])
+                    .disabled(!delegate.workspace.canExport)
             }
 
             CommandGroup(after: .pasteboard) {

@@ -4,6 +4,7 @@ import SwiftUI
 struct QueryView: View {
     let tab: QueryTab
 
+    @Environment(Workspace.self) private var workspace
     @State private var isShowingHistory = false
 
     var body: some View {
@@ -131,6 +132,10 @@ struct QueryView: View {
                     }
                     .buttonStyle(.borderless)
                 }
+                Button("Export", systemImage: "square.and.arrow.up") { workspace.export() }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                    .help("Export (⇧⌘E)")
                 Spacer()
             }
             .padding(.horizontal, 10)

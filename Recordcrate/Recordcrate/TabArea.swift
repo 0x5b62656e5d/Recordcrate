@@ -100,6 +100,9 @@ struct TabArea: View {
                 }
                 .labelStyle(.titleAndIcon)
             }
+            Button("Export", systemImage: "square.and.arrow.up") { workspace.export() }
+                .disabled(tab.page == nil)
+                .help("Export (⇧⌘E)")
             if tab.kind == .table {
                 Button("Row", systemImage: "plus") { tab.addRow() }
                     .labelStyle(.titleAndIcon)

@@ -57,6 +57,7 @@ struct Editing: Identifiable {
     var deleting: SavedConnection?
     var queries = 0
     var showsInspector = false
+    var exporting: Export?
     let history = QueryHistory()
     @ObservationIgnored weak var undoManager: UndoManager?
 
@@ -91,12 +92,17 @@ struct Editing: Identifiable {
         if case .browse(let tab)? = activeTab { tab } else { nil }
     }
 
+    var activeResult: ResultSet? {
+        guard let tab = activeQuery, case .result(let index) = tab.pane, tab.results.indices.contains(index) else { return nil }
+        return tab.results[index]
+    }
+
     var inspected: (any GridSource)? {
-        switch activeTab {
-        case .browse(let tab): tab
-        case .query(let tab): if case .result(let index) = tab.pane, tab.results.indices.contains(index) { tab.results[index] } else { nil }
-        case nil: nil
-        }
+        activeBrowse ?? activeResult
+    }
+
+    var canExport: Bool {
+        activeBrowse?.page != nil || activeResult != nil
     }
 
     var target: DatabaseRef? {
@@ -304,6 +310,31 @@ struct Editing: Identifiable {
             connections.removeAll { $0.id == id }
             Keychain.deletePassword(for: id)
             persist()
+        }
+    }
+
+    func export() {
+        if let tab = activeBrowse, tab.page != nil {
+            guard let (url, format) = ExportFormat.choose(name: tab.name, from: tab.isKeys ? [.csv, .json] : ExportFormat.allCases) else { return }
+            let export = Export(name: tab.name, total: tab.page?.total.flatMap { $0.exact ? $0.count : nil })
+            exporting = export
+            export.task = Task {
+                do {
+                    try await tab.export(to: url, as: format, progress: export)
+                } catch {
+                    try? FileManager.default.removeItem(at: url)
+                    if !(error is CancellationError) { NSAlert(error: error).runModal() }
+                }
+                exporting = nil
+            }
+        } else if let result = activeResult, let (url, format) = ExportFormat.choose(name: "Result \(result.number)", from: [.csv, .json]) {
+            do {
+                var file = try ExportFile(url: url, format: format, columns: result.columns)
+                try file.write(result.rows, columns: result.columns)
+                try file.close()
+            } catch {
+                NSAlert(error: error).runModal()
+            }
         }
     }
 

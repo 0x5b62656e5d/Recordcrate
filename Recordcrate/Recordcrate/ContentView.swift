@@ -28,6 +28,7 @@ struct ContentView: View {
         .onChange(of: undoManager, initial: true) { workspace.undoManager = undoManager }
         .sheet(item: $workspace.editing) { ConnectionSheet(editing: $0) }
         .sheet(item: $workspace.askingPassword) { PasswordPrompt(connection: $0) }
+        .sheet(item: $workspace.exporting) { ExportProgress(export: $0).interactiveDismissDisabled() }
         .confirmationDialog(
             "Delete “\(workspace.deleting?.name ?? "")”?",
             isPresented: Binding { workspace.deleting != nil } set: { if !$0 { workspace.deleting = nil } },

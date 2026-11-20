@@ -57,6 +57,7 @@ enum Tab: Identifiable {
     }
 
     static let pageSize = 100
+    static let exportPageSize = 1_000
     private static let generated = ["nextval(", "gen_random_uuid(", "uuid_generate_"]
 
     let id: Node
@@ -242,6 +243,33 @@ enum Tab: Identifiable {
 
     func statements(_ changes: [Change]) async throws -> [String] {
         try await process.apply(ApplyRequest(database: id.database ?? "", schema: schema, object: name, preview: true, changes: changes)).statements
+    }
+
+    func export(to url: URL, as format: ExportFormat, progress: Export) async throws {
+        var file: ExportFile?
+        var token: String?
+        repeat {
+            let page = try await process.browse(BrowseRequest(
+                database: id.database ?? "",
+                schema: schema,
+                object: isKeys ? nil : name,
+                sort: sort.map { [$0] } ?? primaryKey.map { Sort(column: $0, descending: false) },
+                filter: filter.isEmpty ? nil : filter,
+                limit: Self.exportPageSize,
+                page: token
+            ))
+            try Task.checkCancellation()
+            let names = page.columns.map(\.name)
+            let inserts = format == .sql && !page.rows.isEmpty ? page.rows.map { Change(op: .insert, values: Dictionary(uniqueKeysWithValues: zip(names, $0))) } : []
+            let statements = inserts.isEmpty ? [] : try await statements(inserts)
+            try Task.checkCancellation()
+
+            if file == nil { file = try ExportFile(url: url, format: format, columns: page.columns) }
+            try file?.write(page.rows, columns: page.columns, statements: statements)
+            progress.rows += page.rows.count
+            token = page.nextPage
+        } while token != nil
+        try file?.close()
     }
 
     func leave(then action: @escaping () -> Void) {
