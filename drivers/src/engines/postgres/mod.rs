@@ -297,7 +297,7 @@ impl Session {
     }
 
     pub async fn apply(&self, params: Apply) -> Result<Applied, Error> {
-        if self.read_only {
+        if self.read_only && !params.preview {
             return Err(READ_ONLY.into());
         }
 
