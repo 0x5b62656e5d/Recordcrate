@@ -389,3 +389,160 @@ async fn bad_password() {
     assert!(err.starts_with("Password authentication failed"), "{}", err);
     assert!(!err.contains("AuthenticationFailed"), "{}", err);
 }
+
+async fn execute(
+    state: &State,
+    database: &str,
+    statement: &str,
+    limit: u32,
+) -> Result<Value, String> {
+    call(
+        state,
+        "execute",
+        json!({
+            "database": database,
+            "session": null,
+            "query_id": "q",
+            "statement": statement,
+            "limit": limit,
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn execute_commands() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_keys(server, |server, prefix| async move {
+        let state: State = State::default();
+        call(&state, "connect", connect_params(&server, "disable"))
+            .await
+            .expect("connect");
+        let db: String = format!("db{}", server.database);
+        let value: Value = json!([{ "name": "value", "type": "text", "kind": "text" }]);
+        let pairs: Value = json!([
+            { "name": "field", "type": "text", "kind": "text" },
+            { "name": "value", "type": "text", "kind": "text" },
+        ]);
+
+        let set: Value = execute(
+            &state,
+            &db,
+            &format!("SET {prefix}greeting \"hello \\\"big\\\"\\tworld\""),
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(set["columns"], value);
+        assert_eq!(set["rows"], json!([["OK"]]));
+        assert_eq!(set["affected"], Value::Null);
+        let get: Value = execute(&state, &db, &format!("get {prefix}greeting"), 10)
+            .await
+            .unwrap();
+        assert_eq!(get["rows"], json!([["hello \"big\"\tworld"]]));
+
+        execute(
+            &state,
+            &db,
+            &format!("SET '{prefix}single quoted' 'it\\'s here'"),
+            10,
+        )
+        .await
+        .unwrap();
+        let single: Value = execute(&state, &db, &format!("GET \"{prefix}single quoted\""), 10)
+            .await
+            .unwrap();
+        assert_eq!(single["rows"], json!([["it's here"]]));
+
+        let missing: Value = execute(&state, &db, &format!("GET {prefix}missing"), 10)
+            .await
+            .unwrap();
+        assert_eq!(missing["rows"], json!([[null]]));
+
+        let count: Value = execute(&state, &db, &format!("LLEN {prefix}list"), 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            count["columns"],
+            json!([{ "name": "value", "type": "integer", "kind": "integer" }])
+        );
+        assert_eq!(count["rows"], json!([["10"]]));
+
+        let range: Value = execute(&state, &db, &format!("LRANGE {prefix}list 0 -1"), 10)
+            .await
+            .unwrap();
+        assert_eq!(range["columns"], value);
+        assert_eq!(range["rows"].as_array().unwrap().len(), 10);
+        assert_eq!(range["rows"][0], json!(["1"]));
+        assert_eq!(range["truncated"], false);
+        let short: Value = execute(&state, &db, &format!("LRANGE {prefix}list 0 -1"), 3)
+            .await
+            .unwrap();
+        assert_eq!(short["rows"], json!([["1"], ["2"], ["3"]]));
+        assert_eq!(short["truncated"], true);
+
+        execute(&state, &db, &format!("HSET {prefix}hash b 2"), 10)
+            .await
+            .unwrap();
+        let hash: Value = execute(&state, &db, &format!("HGETALL {prefix}hash"), 10)
+            .await
+            .unwrap();
+        assert_eq!(hash["columns"], pairs);
+        let mut rows: Vec<Value> = hash["rows"].as_array().unwrap().clone();
+        rows.sort_by_key(|row| row[0].as_str().unwrap().to_string());
+        assert_eq!(rows, vec![json!(["a", "1"]), json!(["b", "2"])]);
+
+        let config: Result<Value, String> =
+            execute(&state, &db, "config get maxmemory-policy", 10).await;
+        match config {
+            Ok(config) => {
+                assert_eq!(config["columns"], pairs);
+                assert_eq!(config["rows"][0][0], "maxmemory-policy");
+            }
+            Err(err) => println!("skipping CONFIG GET: {}", err),
+        }
+
+        let scored: Value = execute(
+            &state,
+            &db,
+            &format!("ZRANGE {prefix}zset 0 -1 WITHSCORES"),
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(scored["rows"], json!([["low"], ["1"], ["high"], ["2.5"]]));
+
+        let stream: Value = execute(&state, &db, &format!("XRANGE {prefix}stream - +"), 10)
+            .await
+            .unwrap();
+        let entry: Value = serde_json::from_str(stream["rows"][0][0].as_str().unwrap()).unwrap();
+        assert_eq!(entry[1], json!(["field", "value"]));
+
+        let err: String = execute(&state, &db, "NOPE x", 10).await.unwrap_err();
+        assert!(err.starts_with("ERR unknown command"), "{}", err);
+        let err: String = execute(&state, &db, &format!("INCR {prefix}greeting"), 10)
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("ERR value is not an integer"), "{}", err);
+        let err: String = execute(&state, &db, "SELECT 1", 10).await.unwrap_err();
+        assert_eq!(err, "SELECT isn't supported in the query editor");
+        let err: String = execute(&state, &db, "GET \"open", 10).await.unwrap_err();
+        assert_eq!(err, "Unbalanced quotes");
+        let err: String = execute(&state, &db, "   ", 10).await.unwrap_err();
+        assert_eq!(err, "Empty command");
+
+        let err: String = call(&state, "cancel", json!({ "query_id": "q" }))
+            .await
+            .unwrap_err();
+        assert_eq!(err, "Redis can't cancel commands");
+        let ended: Value = call(&state, "end_session", json!({ "session": "a" }))
+            .await
+            .unwrap();
+        assert_eq!(ended, json!({}));
+    })
+    .await;
+}

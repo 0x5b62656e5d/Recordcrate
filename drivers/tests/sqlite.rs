@@ -334,3 +334,142 @@ async fn type_matrix() {
     }
     assert_eq!(types["columns"][11]["type"], "DECIMAL(10, 2)");
 }
+
+async fn execute(
+    state: &State,
+    query_id: &str,
+    statement: &str,
+    limit: u32,
+) -> Result<Value, String> {
+    call(
+        state,
+        "execute",
+        json!({
+            "database": "main",
+            "session": "a",
+            "query_id": query_id,
+            "statement": statement,
+            "limit": limit,
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn execute_statements() {
+    let scratch: Scratch = scratch();
+    let state: State = connected(&scratch).await;
+
+    let select: Value = execute(
+        &state,
+        "q1",
+        "SELECT id, flag, data, price, whole, id * 2 AS twice FROM types ORDER BY id",
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        select["columns"],
+        json!([
+            { "name": "id", "type": "INTEGER", "kind": "integer" },
+            { "name": "flag", "type": "BOOLEAN", "kind": "boolean" },
+            { "name": "data", "type": "BLOB", "kind": "bytes" },
+            { "name": "price", "type": "DECIMAL(10, 2)", "kind": "decimal" },
+            { "name": "whole", "type": "DOUBLE", "kind": "float" },
+            { "name": "twice", "type": "", "kind": "other" },
+        ])
+    );
+    assert_eq!(
+        select["rows"],
+        json!([
+            ["1", "true", "\\xdeadbeef", "12.5", "2.0", "2"],
+            ["2", "false", "\\x", null, "-0.25", "4"],
+        ])
+    );
+    assert_eq!(select["affected"], Value::Null);
+    assert_eq!(select["truncated"], false);
+
+    let created: Value = execute(&state, "q2", "CREATE TABLE scratch (id INTEGER)", 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        created,
+        json!({ "columns": [], "rows": [], "affected": null, "truncated": false })
+    );
+
+    let cases: [(&str, Value); 4] = [
+        ("INSERT INTO scratch SELECT id FROM items", json!(25)),
+        ("UPDATE scratch SET id = id + 100 WHERE id > 20", json!(5)),
+        ("/* tidy */ DELETE FROM scratch WHERE id < 3", json!(2)),
+        ("CREATE INDEX scratch_id ON scratch (id)", Value::Null),
+    ];
+    for (statement, affected) in cases {
+        let result: Value = execute(&state, "q3", statement, 10).await.unwrap();
+        assert_eq!(result["affected"], affected, "{}", statement);
+    }
+
+    let truncated: Value = execute(&state, "q4", "SELECT id FROM items ORDER BY id", 10)
+        .await
+        .unwrap();
+    assert_eq!(truncated["rows"].as_array().unwrap().len(), 10);
+    assert_eq!(truncated["truncated"], true);
+
+    let exact: Value = execute(&state, "q5", "SELECT id FROM items", 25)
+        .await
+        .unwrap();
+    assert_eq!(exact["truncated"], false);
+
+    let err: String = execute(&state, "q6", "SELECT * FORM items", 10)
+        .await
+        .unwrap_err();
+    assert!(err.contains("syntax error"), "{}", err);
+}
+
+#[tokio::test]
+async fn execute_cancel() {
+    let scratch: Scratch = scratch();
+    let state: State = connected(&scratch).await;
+
+    let running = tokio::spawn({
+        let state: State = Arc::clone(&state);
+        async move {
+            execute(
+                &state,
+                "slow",
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000000000) \
+                 SELECT count(*) FROM n",
+                10,
+            )
+            .await
+        }
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let started: std::time::Instant = std::time::Instant::now();
+    let cancelled: Value = call(&state, "cancel", json!({ "query_id": "slow" }))
+        .await
+        .unwrap();
+    assert_eq!(cancelled, json!({}));
+    let err: String = running.await.unwrap().unwrap_err();
+    assert_eq!(err, "Query cancelled");
+    assert!(
+        started.elapsed().as_secs() < 2,
+        "took {:?}",
+        started.elapsed()
+    );
+
+    let next: Value = execute(&state, "after", "SELECT 1 AS one", 10)
+        .await
+        .unwrap();
+    assert_eq!(next["rows"], json!([["1"]]));
+
+    let unknown: Value = call(&state, "cancel", json!({ "query_id": "slow" }))
+        .await
+        .unwrap();
+    assert_eq!(unknown, json!({}));
+
+    let ended: Value = call(&state, "end_session", json!({ "session": "a" }))
+        .await
+        .unwrap();
+    assert_eq!(ended, json!({}));
+}

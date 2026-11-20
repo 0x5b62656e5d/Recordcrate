@@ -613,3 +613,370 @@ async fn bad_password() {
     println!("bad password: {}", err);
     assert!(err.starts_with("password authentication failed"), "{}", err);
 }
+
+async fn execute(
+    state: &State,
+    database: &str,
+    session: Option<&str>,
+    statement: &str,
+    limit: u32,
+) -> Result<Value, String> {
+    call(
+        state,
+        "execute",
+        json!({
+            "database": database,
+            "session": session,
+            "query_id": random(),
+            "statement": statement,
+            "limit": limit,
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn execute_statements() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_schema(server, |server, schema| async move {
+        let state: State = connected(&server).await;
+        let db: &str = &server.database;
+
+        let select: Value = execute(
+            &state,
+            db,
+            Some("a"),
+            &format!(
+                "SELECT id, name, id > 1 AS later, NOT id > 1 AS first, label, price, doc, \
+                 created, data FROM {schema}.items JOIN {schema}.types USING (id) ORDER BY id"
+            ),
+            100,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            select["columns"],
+            json!([
+                { "name": "id", "type": "integer", "kind": "integer" },
+                { "name": "name", "type": "text", "kind": "text" },
+                { "name": "later", "type": "boolean", "kind": "boolean" },
+                { "name": "first", "type": "boolean", "kind": "boolean" },
+                { "name": "label", "type": "character varying(10)", "kind": "text" },
+                { "name": "price", "type": "numeric(10,2)", "kind": "decimal" },
+                { "name": "doc", "type": "jsonb", "kind": "json" },
+                { "name": "created", "type": "timestamp without time zone", "kind": "timestamp" },
+                { "name": "data", "type": "bytea", "kind": "bytes" },
+            ])
+        );
+        assert_eq!(
+            select["rows"],
+            json!([
+                [
+                    "1",
+                    "item 1",
+                    "false",
+                    "true",
+                    "hi",
+                    "12.50",
+                    "{\"a\": 1}",
+                    "2026-11-10 10:00:12",
+                    "\\xdeadbeef"
+                ],
+                [
+                    "2", "item 2", "true", "false", null, null, null, null, "\\x"
+                ],
+            ])
+        );
+        assert_eq!(select["affected"], Value::Null);
+        assert_eq!(select["truncated"], false);
+
+        let shared: Value = execute(&state, db, None, "SELECT true AS yes", 10)
+            .await
+            .unwrap();
+        assert_eq!(shared["rows"], json!([["true"]]));
+
+        let created: Value = execute(
+            &state,
+            db,
+            Some("a"),
+            &format!("CREATE TABLE {schema}.scratch (id int, note text)"),
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            created,
+            json!({ "columns": [], "rows": [], "affected": null, "truncated": false })
+        );
+
+        let cases: [(String, Value); 4] = [
+            (
+                format!("INSERT INTO {schema}.scratch SELECT g, 'n' FROM generate_series(1, 5) g"),
+                json!(5),
+            ),
+            (
+                format!("UPDATE {schema}.scratch SET note = 'm' WHERE id > 3"),
+                json!(2),
+            ),
+            (
+                format!("-- tidy up\nDELETE FROM {schema}.scratch WHERE id = 1"),
+                json!(1),
+            ),
+            (
+                format!("UPDATE {schema}.scratch SET id = 0 WHERE false"),
+                json!(0),
+            ),
+        ];
+        for (statement, affected) in cases {
+            let result: Value = execute(&state, db, Some("a"), &statement, 10)
+                .await
+                .unwrap();
+            assert_eq!(result["affected"], affected, "{}", statement);
+            assert_eq!(result["columns"], json!([]), "{}", statement);
+        }
+
+        let returning: Value = execute(
+            &state,
+            db,
+            Some("a"),
+            &format!("DELETE FROM {schema}.scratch WHERE id = 2 RETURNING id"),
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(returning["rows"], json!([["2"]]));
+        assert_eq!(returning["affected"], Value::Null);
+
+        let explained: Value = execute(
+            &state,
+            db,
+            Some("a"),
+            &format!("EXPLAIN SELECT * FROM {schema}.items"),
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(explained["columns"][0]["name"], "QUERY PLAN");
+        assert_eq!(explained["columns"][0]["kind"], "text");
+
+        let done: Value = execute(&state, db, Some("a"), "DO $$ BEGIN PERFORM 1; END $$", 10)
+            .await
+            .unwrap();
+        assert_eq!(done["columns"], json!([]));
+        assert_eq!(done["affected"], Value::Null);
+
+        let err: String = execute(&state, db, Some("a"), "SELECT * FORM items", 10)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "syntax error at or near \"FORM\" (at character 10)");
+
+        let err: String = execute(&state, db, Some("a"), "SELECT nope FROM pg_class", 10)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "column \"nope\" does not exist (at character 8)");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn execute_without_types() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    let state: State = connected(&server).await;
+    let result: Value = execute(
+        &state,
+        &server.database,
+        Some("a"),
+        "SELECT 1 AS one; SELECT true AS yes, 'x' AS letter",
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        result["columns"],
+        json!([
+            { "name": "yes", "type": "unknown", "kind": "other" },
+            { "name": "letter", "type": "unknown", "kind": "other" },
+        ])
+    );
+    assert_eq!(result["rows"], json!([["t", "x"]]));
+}
+
+#[tokio::test]
+async fn execute_truncates() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    let state: State = connected(&server).await;
+    let db: &str = &server.database;
+    for session in [Some("a"), None] {
+        let started: std::time::Instant = std::time::Instant::now();
+        let result: Value = execute(
+            &state,
+            db,
+            session,
+            "SELECT generate_series(1, 100000000) AS g, repeat('x', 100) AS pad",
+            10,
+        )
+        .await
+        .unwrap();
+        assert!(
+            started.elapsed().as_secs() < 10,
+            "took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(result["rows"].as_array().unwrap().len(), 10);
+        assert_eq!(result["rows"][9][0], "10");
+        assert_eq!(result["truncated"], true);
+
+        let next: Value = execute(&state, db, session, "SELECT 1 AS one", 10)
+            .await
+            .unwrap();
+        assert_eq!(next["rows"], json!([["1"]]));
+        assert_eq!(next["truncated"], false);
+    }
+
+    let exact: Value = execute(&state, db, Some("a"), "SELECT generate_series(1, 3)", 3)
+        .await
+        .unwrap();
+    assert_eq!(exact["rows"].as_array().unwrap().len(), 3);
+    assert_eq!(exact["truncated"], false);
+}
+
+#[tokio::test]
+async fn execute_truncates_in_transaction() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    let state: State = connected(&server).await;
+    let db: &str = &server.database;
+    execute(&state, db, Some("a"), "BEGIN", 10).await.unwrap();
+    execute(&state, db, Some("a"), "CREATE TEMP TABLE kept (id int)", 10)
+        .await
+        .unwrap();
+    let result: Value = execute(
+        &state,
+        db,
+        Some("a"),
+        "SELECT generate_series(1, 2000000) AS g",
+        5,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["truncated"], true);
+
+    let kept: Value = execute(&state, db, Some("a"), "SELECT count(*) FROM kept", 10)
+        .await
+        .unwrap();
+    assert_eq!(kept["rows"], json!([["0"]]));
+    execute(&state, db, Some("a"), "ROLLBACK", 10)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn execute_sessions() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_schema(server, |server, schema| async move {
+        let state: State = connected(&server).await;
+        let db: &str = &server.database;
+        let count: String = format!("SELECT count(*) FROM {schema}.items WHERE id = 100");
+
+        execute(&state, db, Some("a"), "BEGIN", 10).await.unwrap();
+        let inserted: Value = execute(
+            &state,
+            db,
+            Some("a"),
+            &format!("INSERT INTO {schema}.items VALUES (100, 'pending')"),
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(inserted["affected"], 1);
+
+        let inside: Value = execute(&state, db, Some("a"), &count, 10).await.unwrap();
+        assert_eq!(inside["rows"], json!([["1"]]));
+        let outside: Value = execute(&state, db, Some("b"), &count, 10).await.unwrap();
+        assert_eq!(outside["rows"], json!([["0"]]));
+        let shared: Value = execute(&state, db, None, &count, 10).await.unwrap();
+        assert_eq!(shared["rows"], json!([["0"]]));
+
+        let ended: Value = call(&state, "end_session", json!({ "session": "a" }))
+            .await
+            .unwrap();
+        assert_eq!(ended, json!({}));
+
+        let after: Value = execute(&state, db, Some("a"), &count, 10).await.unwrap();
+        assert_eq!(after["rows"], json!([["0"]]));
+        let other: Value = execute(&state, db, Some("b"), &count, 10).await.unwrap();
+        assert_eq!(other["rows"], json!([["0"]]));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn execute_cancel() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    let state: State = connected(&server).await;
+    let database: String = server.database.clone();
+    let running = tokio::spawn({
+        let state: State = Arc::clone(&state);
+        async move {
+            call(
+                &state,
+                "execute",
+                json!({
+                    "database": database,
+                    "session": "slow",
+                    "query_id": "sleeper",
+                    "statement": "SELECT pg_sleep(30)",
+                    "limit": 10,
+                }),
+            )
+            .await
+        }
+    });
+
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let started: std::time::Instant = std::time::Instant::now();
+    let cancelled: Value = call(&state, "cancel", json!({ "query_id": "sleeper" }))
+        .await
+        .unwrap();
+    assert_eq!(cancelled, json!({}));
+    let err: String = running.await.unwrap().unwrap_err();
+    assert_eq!(err, "Query cancelled");
+    assert!(
+        started.elapsed().as_secs() < 3,
+        "took {:?}",
+        started.elapsed()
+    );
+
+    let next: Value = execute(&state, &server.database, Some("slow"), "SELECT 1", 10)
+        .await
+        .unwrap();
+    assert_eq!(next["rows"], json!([["1"]]));
+
+    let unknown: Value = call(&state, "cancel", json!({ "query_id": "sleeper" }))
+        .await
+        .unwrap();
+    assert_eq!(unknown, json!({}));
+}
