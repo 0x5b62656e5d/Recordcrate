@@ -546,3 +546,30 @@ async fn execute_commands() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn apply_unsupported() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    let state: State = State::default();
+    call(&state, "connect", connect_params(&server, "disable"))
+        .await
+        .expect("connect");
+    let err: String = call(
+        &state,
+        "apply",
+        json!({
+            "database": format!("db{}", server.database),
+            "schema": null,
+            "object": null,
+            "preview": false,
+            "changes": [],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, "Redis key editing isn't supported yet");
+}

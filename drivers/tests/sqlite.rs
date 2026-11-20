@@ -616,3 +616,189 @@ async fn browse_filters() {
         .unwrap();
     assert_eq!(survived["total"], json!({ "count": 25, "exact": true }));
 }
+
+const EDITS_SQL: &str = r#"
+CREATE TABLE edits (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    note TEXT,
+    flag BOOLEAN,
+    data BLOB,
+    amount REAL,
+    created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    mood TEXT DEFAULT 'calm'
+);
+INSERT INTO edits (id, name, note) VALUES (1, 'one', 'first'), (2, 'two', NULL), (3, 'three', 'x');
+CREATE TABLE logs (msg TEXT, n INTEGER);
+INSERT INTO logs VALUES ('a', 1), ('dup', NULL), ('dup', NULL);
+"#;
+
+async fn apply(
+    state: &State,
+    object: &str,
+    changes: Value,
+    preview: bool,
+) -> Result<Value, String> {
+    call(
+        state,
+        "apply",
+        json!({
+            "database": "main",
+            "schema": null,
+            "object": object,
+            "preview": preview,
+            "changes": changes,
+        }),
+    )
+    .await
+}
+
+async fn rows(state: &State, object: &str, sort: &str) -> Value {
+    call(
+        state,
+        "browse",
+        browse(
+            object,
+            json!({ "sort": [{ "column": sort, "descending": false }] }),
+        ),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn apply_changes() {
+    let scratch: Scratch = scratch();
+    Connection::open(&scratch.path)
+        .expect("open scratch file")
+        .execute_batch(EDITS_SQL)
+        .expect("setup edits");
+    let state: State = connected(&scratch).await;
+
+    let applied: Value = apply(
+        &state,
+        "edits",
+        json!([
+            { "op": "update", "match": { "id": "1" }, "values": { "name": "uno", "note": null, "amount": "2.5" }, "defaults": [] },
+            { "op": "insert", "match": null, "values": { "id": "4", "name": "four" }, "defaults": ["created", "mood"] },
+            { "op": "delete", "match": { "id": "3" }, "values": {}, "defaults": [] },
+            { "op": "update", "match": { "id": "2", "note": null }, "values": { "note": "was null" }, "defaults": [] },
+        ]),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied["affected"], 4);
+
+    let page: Value = rows(&state, "edits", "id").await;
+    assert_eq!(page["total"]["count"], 3);
+    assert_eq!(column(&page, 0, "name"), "uno");
+    assert_eq!(column(&page, 0, "note"), Value::Null);
+    assert_eq!(column(&page, 0, "amount"), "2.5");
+    assert_eq!(column(&page, 1, "note"), "was null");
+    assert_eq!(column(&page, 2, "id"), "4");
+    assert_eq!(column(&page, 2, "mood"), "calm");
+    assert!(column(&page, 2, "created").is_string());
+
+    let applied: Value = apply(
+        &state,
+        "edits",
+        json!([
+            { "op": "update", "match": { "id": "1" }, "values": { "data": "\\xdeadbeef", "flag": "true" } },
+            { "op": "update", "match": { "id": "2" }, "values": { "data": "\\x", "flag": "false" }, "defaults": ["mood"] },
+        ]),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied["affected"], 2);
+    let page: Value = rows(&state, "edits", "id").await;
+    assert_eq!(column(&page, 0, "data"), "\\xdeadbeef");
+    assert_eq!(column(&page, 0, "flag"), "true");
+    assert_eq!(column(&page, 1, "data"), "\\x");
+    assert_eq!(column(&page, 1, "flag"), "false");
+    assert_eq!(column(&page, 1, "mood"), "calm");
+
+    let applied: Value = apply(
+        &state,
+        "logs",
+        json!([{ "op": "update", "match": { "msg": "a", "n": "1" }, "values": { "n": "10" } }]),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied["affected"], 1);
+
+    let err: String = apply(
+        &state,
+        "logs",
+        json!([
+            { "op": "update", "match": { "msg": "a", "n": "10" }, "values": { "n": "99" } },
+            { "op": "delete", "match": { "msg": "dup", "n": null } },
+        ]),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, "Change 2 matched 2 rows");
+    let page: Value = rows(&state, "logs", "msg").await;
+    assert_eq!(page["rows"][0], json!(["a", "10"]));
+    assert_eq!(page["total"]["count"], 3);
+
+    let err: String = apply(
+        &state,
+        "edits",
+        json!([
+            { "op": "update", "match": { "id": "1" }, "values": { "name": "kept?" } },
+            { "op": "update", "match": { "id": "2" }, "values": { "nope": "x" } },
+        ]),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, "Change 2: Unknown column: nope");
+
+    let err: String = apply(
+        &state,
+        "edits",
+        json!([
+            { "op": "update", "match": { "id": "1" }, "values": { "name": "kept?" } },
+            { "op": "insert", "values": { "id": "2", "name": "again" } },
+        ]),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, "Change 2: UNIQUE constraint failed: edits.id");
+    let page: Value = rows(&state, "edits", "id").await;
+    assert_eq!(column(&page, 0, "name"), "uno");
+
+    let preview: Value = apply(
+        &state,
+        "edits",
+        json!([
+            { "op": "update", "match": { "id": "1" }, "values": { "name": "it's", "note": null, "flag": "false" } },
+            { "op": "insert", "values": { "id": "5", "name": "five", "data": "\\x00ff" }, "defaults": ["mood"] },
+            { "op": "update", "match": { "id": "5" }, "values": {}, "defaults": ["mood", "note"] },
+            { "op": "delete", "match": { "id": "2" } },
+        ]),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        preview,
+        json!({
+            "affected": null,
+            "statements": [
+                "UPDATE \"edits\" SET \"name\" = 'it''s', \"note\" = NULL, \"flag\" = 0 WHERE \"id\" = '1'",
+                "INSERT INTO \"edits\" (\"id\", \"name\", \"data\") VALUES ('5', 'five', X'00ff')",
+                "UPDATE \"edits\" SET \"note\" = NULL, \"mood\" = 'calm' WHERE \"id\" = '5'",
+                "DELETE FROM \"edits\" WHERE \"id\" = '2'",
+            ],
+        })
+    );
+    let page: Value = rows(&state, "edits", "id").await;
+    assert_eq!(column(&page, 0, "name"), "uno");
+    assert_eq!(page["total"]["count"], 3);
+}

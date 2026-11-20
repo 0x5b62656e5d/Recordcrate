@@ -1168,3 +1168,272 @@ async fn browse_filters() {
     })
     .await;
 }
+
+const EDITS_SQL: &str = r#"
+CREATE TABLE edits (
+    id int PRIMARY KEY,
+    name text NOT NULL,
+    note text,
+    flag boolean,
+    data bytea,
+    label varchar(3),
+    created timestamptz NOT NULL DEFAULT now(),
+    mood text DEFAULT 'calm'
+);
+INSERT INTO edits (id, name, note) VALUES (1, 'one', 'first'), (2, 'two', NULL), (3, 'three', 'x');
+CREATE TABLE logs (msg text, doc json, n int);
+INSERT INTO logs VALUES ('a', '{"x":1}', 1), ('dup', NULL, 2), ('dup', NULL, 2);
+"#;
+
+async fn apply(
+    state: &State,
+    database: &str,
+    schema: &str,
+    object: &str,
+    changes: Value,
+    preview: bool,
+) -> Result<Value, String> {
+    call(
+        state,
+        "apply",
+        json!({
+            "database": database,
+            "schema": schema,
+            "object": object,
+            "preview": preview,
+            "changes": changes,
+        }),
+    )
+    .await
+}
+
+async fn rows(state: &State, database: &str, schema: &str, object: &str, sort: &str) -> Value {
+    call(
+        state,
+        "browse",
+        browse(
+            database,
+            schema,
+            object,
+            json!({ "sort": [{ "column": sort, "descending": false }] }),
+        ),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn apply_changes() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_schema(server, |server, schema| async move {
+        let setup: Client = admin(&server, &server.database).await;
+        setup
+            .batch_execute(&format!("SET search_path TO {schema}; {EDITS_SQL}"))
+            .await
+            .expect("setup edits");
+        let state: State = connected(&server).await;
+        let db: &str = &server.database;
+
+        let applied: Value = apply(
+            &state,
+            db,
+            &schema,
+            "edits",
+            json!([
+                { "op": "update", "match": { "id": "1" }, "values": { "name": "uno", "note": null }, "defaults": [] },
+                { "op": "insert", "match": null, "values": { "id": "4", "name": "four" }, "defaults": ["created", "mood"] },
+                { "op": "delete", "match": { "id": "3" }, "values": {}, "defaults": [] },
+                { "op": "update", "match": { "id": "2", "note": null }, "values": { "note": "was null" }, "defaults": [] },
+            ]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied["affected"], 4);
+        assert_eq!(applied["statements"].as_array().unwrap().len(), 4);
+
+        let page: Value = rows(&state, db, &schema, "edits", "id").await;
+        assert_eq!(page["total"]["count"], 3);
+        assert_eq!(column(&page, 0, "name"), "uno");
+        assert_eq!(column(&page, 0, "note"), Value::Null);
+        assert_eq!(column(&page, 1, "note"), "was null");
+        assert_eq!(column(&page, 2, "id"), "4");
+        assert_eq!(column(&page, 2, "mood"), "calm");
+        assert!(column(&page, 2, "created").is_string());
+
+        let applied: Value = apply(
+            &state,
+            db,
+            &schema,
+            "edits",
+            json!([
+                { "op": "update", "match": { "id": "1" }, "values": { "data": "\\xdeadbeef", "flag": "true" } },
+                { "op": "update", "match": { "id": "2" }, "values": { "data": "\\x", "flag": "false" }, "defaults": ["mood"] },
+            ]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied["affected"], 2);
+        let page: Value = rows(&state, db, &schema, "edits", "id").await;
+        assert_eq!(column(&page, 0, "data"), "\\xdeadbeef");
+        assert_eq!(column(&page, 0, "flag"), "true");
+        assert_eq!(column(&page, 1, "data"), "\\x");
+        assert_eq!(column(&page, 1, "flag"), "false");
+
+        let applied: Value = apply(
+            &state,
+            db,
+            &schema,
+            "logs",
+            json!([
+                { "op": "update", "match": { "msg": "a", "doc": "{\"x\":1}", "n": "1" }, "values": { "n": "10" } },
+            ]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied["affected"], 1);
+
+        let err: String = apply(
+            &state,
+            db,
+            &schema,
+            "logs",
+            json!([
+                { "op": "update", "match": { "msg": "a", "doc": "{\"x\":1}", "n": "10" }, "values": { "n": "99" } },
+                { "op": "delete", "match": { "msg": "dup", "doc": null, "n": "2" } },
+            ]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Change 2 matched 2 rows");
+        let page: Value = rows(&state, db, &schema, "logs", "msg").await;
+        assert_eq!(page["rows"][0], json!(["a", "{\"x\":1}", "10"]));
+        assert_eq!(page["total"]["count"], 3);
+
+        let err: String = apply(
+            &state,
+            db,
+            &schema,
+            "edits",
+            json!([{ "op": "update", "match": { "id": "99" }, "values": { "name": "x" } }]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Change 1 matched 0 rows");
+
+        let err: String = apply(
+            &state,
+            db,
+            &schema,
+            "edits",
+            json!([
+                { "op": "update", "match": { "id": "1" }, "values": { "name": "kept?" } },
+                { "op": "update", "match": { "id": "2" }, "values": { "nope": "x" } },
+            ]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Change 2: Unknown column: nope");
+        let err: String = apply(
+            &state,
+            db,
+            &schema,
+            "edits",
+            json!([{ "op": "delete", "match": { "nope": "1" } }]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Change 1: Unknown column: nope");
+
+        let err: String = apply(
+            &state,
+            db,
+            &schema,
+            "edits",
+            json!([
+                { "op": "update", "match": { "id": "1" }, "values": { "name": "kept?" } },
+                { "op": "insert", "values": { "id": "2", "name": "again" } },
+            ]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "Change 2: duplicate key value violates unique constraint \"edits_pkey\""
+        );
+        let err: String = apply(
+            &state,
+            db,
+            &schema,
+            "edits",
+            json!([{ "op": "update", "match": { "id": "1" }, "values": { "label": "toolong" } }]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "Change 1: value too long for type character varying(3)"
+        );
+        let page: Value = rows(&state, db, &schema, "edits", "id").await;
+        assert_eq!(column(&page, 0, "name"), "uno");
+
+        let preview: Value = apply(
+            &state,
+            db,
+            &schema,
+            "edits",
+            json!([
+                { "op": "update", "match": { "id": "1" }, "values": { "name": "it's", "note": null } },
+                { "op": "insert", "values": { "id": "5", "name": "five", "data": "\\x00ff" }, "defaults": ["mood"] },
+                { "op": "delete", "match": { "id": "2" } },
+            ]),
+            true,
+        )
+        .await
+        .unwrap();
+        let table: String = format!("\"{schema}\".\"edits\"");
+        assert_eq!(
+            preview,
+            json!({
+                "affected": null,
+                "statements": [
+                    format!("UPDATE {table} SET \"name\" = 'it''s'::text, \"note\" = NULL WHERE \"id\" = '1'::integer"),
+                    format!("INSERT INTO {table} (\"id\", \"name\", \"data\", \"mood\") VALUES ('5'::integer, 'five'::text, '\\x00ff'::bytea, DEFAULT)"),
+                    format!("DELETE FROM {table} WHERE \"id\" = '2'::integer"),
+                ],
+            })
+        );
+        let preview: Value = apply(
+            &state,
+            db,
+            &schema,
+            "logs",
+            json!([{ "op": "delete", "match": { "msg": "dup", "doc": null, "n": "2" } }]),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            preview["statements"][0],
+            format!(
+                "DELETE FROM \"{schema}\".\"logs\" WHERE \"msg\"::text = 'dup' AND \"doc\"::text IS NULL AND \"n\"::text = '2'"
+            )
+        );
+        let page: Value = rows(&state, db, &schema, "edits", "id").await;
+        assert_eq!(column(&page, 0, "name"), "uno");
+        assert_eq!(page["total"]["count"], 3);
+    })
+    .await;
+}
