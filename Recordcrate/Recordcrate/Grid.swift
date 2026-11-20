@@ -74,7 +74,9 @@ struct Grid: NSViewRepresentable {
             let switched = self.source !== source
             if switched {
                 self.source?.scroll = scroll.contentView.bounds.origin
+                tab?.isGridFocused = false
                 self.source = source
+                tab?.isGridFocused = table.window?.firstResponder === table
             }
 
             let columnsChanged = switched || source.columns != columns
@@ -85,7 +87,10 @@ struct Grid: NSViewRepresentable {
             columns = source.columns
             rows = source.rows
             changes = staged
-            if columnsChanged { rebuild(table) }
+            if columnsChanged {
+                rebuild(table)
+                focusColumn = 1
+            }
 
             let indicator = source.sort.flatMap { NSImage(named: $0.descending ? "NSDescendingSortIndicator" : "NSAscendingSortIndicator") }
             for column in table.tableColumns {
@@ -105,6 +110,7 @@ struct Grid: NSViewRepresentable {
             offset = source.offset
             table.reloadData()
             table.deselectAll(nil)
+            source.selection = []
             table.tableColumns.first?.width = width(String(offset + rows.count).count)
             if switched, let point = source.scroll {
                 scroll.contentView.scroll(to: point)
