@@ -24,6 +24,9 @@ struct TabArea: View {
     private func content(_ tab: Tab) -> some View {
         Grid(tab: tab)
             .overlay {
+                if tab.mode == .json, let page = tab.page { JSONView(page: page) }
+            }
+            .overlay {
                 if let error = tab.error {
                     VStack(spacing: 8) {
                         Text(error)
@@ -42,7 +45,23 @@ struct TabArea: View {
     }
 
     private func bottomBar(_ tab: Tab) -> some View {
-        HStack {
+        @Bindable var tab = tab
+
+        return HStack {
+            Picker("View", selection: $tab.mode) {
+                Text("Data").tag(Tab.Mode.data)
+                Text("JSON").tag(Tab.Mode.json)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+            if tab.mode == .json, let page = tab.page {
+                Button("Copy", systemImage: "doc.on.doc") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(JSONView.json(page), forType: .string)
+                }
+                .labelStyle(.titleAndIcon)
+            }
             Spacer()
             if let page = tab.page {
                 Text(status(tab, page))

@@ -3,6 +3,10 @@ import Observation
 import RecordcrateKit
 
 @Observable final class Tab: Identifiable {
+    enum Mode {
+        case data, json
+    }
+
     static let pageSize = 100
 
     let id: Node
@@ -10,6 +14,7 @@ import RecordcrateKit
     var page: Page?
     var pages: [(token: String?, offset: Int)] = [(nil, 0)]
     var sort: Sort?
+    var mode = Mode.data
     var isLoading = false
     var error: String?
     var duration: Duration?
