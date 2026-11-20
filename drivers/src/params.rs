@@ -1,0 +1,58 @@
+use crate::Error;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+#[derive(Deserialize)]
+pub struct Connect {
+    pub database: Option<String>,
+    pub engine: String,
+    pub host: Option<String>,
+    pub password: Option<String>,
+    pub path: Option<String>,
+    pub port: Option<u16>,
+    pub tls: Option<Tls>,
+    pub user: Option<String>,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct Tls {
+    pub ca_file: Option<String>,
+    pub cert_file: Option<String>,
+    pub key_file: Option<String>,
+    pub mode: String,
+}
+
+#[derive(Deserialize)]
+pub struct Schemas {
+    pub database: String,
+}
+
+#[derive(Deserialize)]
+pub struct Objects {
+    pub database: String,
+    pub schema: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct Browse {
+    pub database: String,
+    pub filter: Option<String>,
+    pub limit: u32,
+    pub object: Option<String>,
+    pub page: Option<String>,
+    pub schema: Option<String>,
+    pub sort: Option<Vec<Sort>>,
+}
+
+#[derive(Deserialize)]
+pub struct Sort {
+    pub column: String,
+    pub descending: bool,
+}
+
+pub fn parse<T: DeserializeOwned>(params: Option<Value>) -> Result<T, Error> {
+    let value: Value = params.unwrap_or(Value::Null);
+
+    serde_json::from_value(value).map_err(|err| format!("Invalid params: {}", err).into())
+}

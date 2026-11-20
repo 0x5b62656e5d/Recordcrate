@@ -1,0 +1,166 @@
+pub mod postgres;
+
+use crate::Error;
+use crate::params::{Browse, Connect, Objects, Schemas, Sort, Tls};
+use serde::Serialize;
+
+pub const MAX_LIMIT: u32 = 10_000;
+
+pub enum Session {
+    Postgres(postgres::Session),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum TlsMode {
+    Disable,
+    Prefer,
+    Require,
+    VerifyCa,
+    VerifyFull,
+}
+
+#[derive(Serialize)]
+pub struct Connected {
+    pub database: String,
+    pub server: String,
+}
+
+#[derive(Serialize)]
+pub struct Named {
+    pub name: String,
+}
+
+#[derive(Serialize)]
+pub struct Object {
+    pub kind: String,
+    pub name: String,
+}
+
+#[derive(Serialize)]
+pub struct Column {
+    pub kind: String,
+    pub name: String,
+    pub r#type: String,
+}
+
+#[derive(Serialize)]
+pub struct Total {
+    pub count: i64,
+    pub exact: bool,
+}
+
+#[derive(Serialize)]
+pub struct Page {
+    pub columns: Vec<Column>,
+    pub next_page: Option<String>,
+    pub rows: Vec<Vec<Option<String>>>,
+    pub total: Option<Total>,
+}
+
+impl Session {
+    pub async fn connect(params: Connect) -> Result<(Session, Connected), Error> {
+        match params.engine.as_str() {
+            "postgres" => {
+                let (session, connected) = postgres::Session::connect(params).await?;
+
+                Ok((Session::Postgres(session), connected))
+            }
+            engine => Err(format!("Unknown engine: {}", engine).into()),
+        }
+    }
+
+    pub async fn databases(&self) -> Result<Vec<Named>, Error> {
+        match self {
+            Session::Postgres(session) => session.databases().await,
+        }
+    }
+
+    pub async fn schemas(&self, params: Schemas) -> Result<Vec<Named>, Error> {
+        match self {
+            Session::Postgres(session) => session.schemas(&params.database).await,
+        }
+    }
+
+    pub async fn objects(&self, params: Objects) -> Result<Vec<Object>, Error> {
+        match self {
+            Session::Postgres(session) => session.objects(params).await,
+        }
+    }
+
+    pub async fn browse(&self, params: Browse) -> Result<Page, Error> {
+        if params.limit == 0 || params.limit > MAX_LIMIT {
+            return Err(format!("limit must be between 1 and {}", MAX_LIMIT).into());
+        }
+
+        match self {
+            Session::Postgres(session) => session.browse(params).await,
+        }
+    }
+}
+
+pub fn tls_mode(tls: &Option<Tls>) -> Result<TlsMode, Error> {
+    let mode: &str = match tls {
+        Some(tls) => tls.mode.as_str(),
+        None => return Ok(TlsMode::Disable),
+    };
+
+    match mode {
+        "disable" => Ok(TlsMode::Disable),
+        "prefer" => Ok(TlsMode::Prefer),
+        "require" => Ok(TlsMode::Require),
+        "verify-ca" => Ok(TlsMode::VerifyCa),
+        "verify-full" => Ok(TlsMode::VerifyFull),
+        mode => Err(format!("Unknown TLS mode: {}", mode).into()),
+    }
+}
+
+pub fn required<'a>(value: &'a Option<String>, name: &str) -> Result<&'a str, Error> {
+    match value.as_deref() {
+        Some(value) if !value.is_empty() => Ok(value),
+        _ => Err(format!("Missing {}", name).into()),
+    }
+}
+
+pub fn quote(identifier: &str) -> String {
+    format!("\"{}\"", identifier.replace('"', "\"\""))
+}
+
+pub fn order_by(
+    sort: &Option<Vec<Sort>>,
+    columns: &[Column],
+    table: &str,
+) -> Result<String, Error> {
+    let sort: &[Sort] = match sort {
+        Some(sort) if !sort.is_empty() => sort,
+        _ => return Ok(String::new()),
+    };
+
+    let mut terms: Vec<String> = Vec::new();
+    for item in sort {
+        if !columns.iter().any(|column| column.name == item.column) {
+            return Err(format!("Unknown sort column: {}", item.column).into());
+        }
+
+        let direction: &str = if item.descending { "DESC" } else { "ASC" };
+        terms.push(format!("{}.{} {}", table, quote(&item.column), direction));
+    }
+
+    Ok(format!(" ORDER BY {}", terms.join(", ")))
+}
+
+pub fn offset(page: &Option<String>) -> Result<i64, Error> {
+    match page {
+        Some(page) => page
+            .parse::<i64>()
+            .ok()
+            .filter(|offset| *offset >= 0)
+            .ok_or_else(|| format!("Invalid page: {}", page).into()),
+        None => Ok(0),
+    }
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    let digits: String = bytes.iter().map(|byte| format!("{:02x}", byte)).collect();
+
+    format!("\\x{}", digits)
+}

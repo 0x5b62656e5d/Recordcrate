@@ -74,7 +74,7 @@ TLS modes:
 | `disable` | No TLS |
 | `prefer` | TLS if the server offers it, otherwise plain |
 | `require` | TLS, certificate not checked |
-| `verify-ca` | TLS, certificate must chain to `ca_file` or the system roots |
+| `verify-ca` | TLS, certificate must chain to `ca_file` when given, otherwise to the system roots |
 | `verify-full` | As `verify-ca`, and the certificate must match `host` |
 
 Result:
