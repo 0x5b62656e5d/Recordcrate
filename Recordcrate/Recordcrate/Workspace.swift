@@ -362,6 +362,7 @@ struct Editing: Identifiable {
     private func closeTabs(where shouldClose: (Tab) -> Bool) {
         let index = tabs.firstIndex { $0.id == active } ?? 0
         for case .query(let tab) in tabs.filter(shouldClose) { tab.endSession() }
+        for case .browse(let tab) in tabs.filter(shouldClose) { undoManager?.removeAllActions(withTarget: tab) }
         tabs.removeAll(where: shouldClose)
         guard !tabs.contains(where: { $0.id == active }) else { return }
 
