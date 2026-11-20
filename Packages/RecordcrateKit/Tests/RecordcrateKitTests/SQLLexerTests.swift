@@ -1,0 +1,192 @@
+import Foundation
+import Testing
+@testable import RecordcrateKit
+
+struct SQLLexerTests {
+    private let postgres = SQLLexer(dialect: .postgres)
+    private let sqlite = SQLLexer(dialect: .sqlite)
+    private let redis = SQLLexer(dialect: .redis)
+
+    @Test func picksDialectFromEngine() {
+        #expect(Dialect(engine: "postgres") == .postgres)
+        #expect(Dialect(engine: "sqlite") == .sqlite)
+        #expect(Dialect(engine: "redis") == .redis)
+    }
+
+    @Test func lexesBasicStatement() {
+        #expect(lex(postgres, "SELECT id, name FROM users WHERE age >= 18;") == [
+            .keyword("SELECT"), .identifier("id"), .punctuation(","), .identifier("name"), .keyword("FROM"), .identifier("users"),
+            .keyword("WHERE"), .identifier("age"), .operator(">="), .number("18"), .punctuation(";"),
+        ])
+    }
+
+    @Test func matchesKeywordsCaseInsensitively() {
+        #expect(lex(sqlite, "select Current_Timestamp sel3ct en$") == [
+            .keyword("select"), .keyword("Current_Timestamp"), .identifier("sel3ct"), .identifier("en$"),
+        ])
+    }
+
+    @Test func doublesQuotesInsideStrings() {
+        #expect(lex(sqlite, "'it''s' x") == [.string("'it''s'"), .identifier("x")])
+        #expect(lex(sqlite, "''") == [.string("''")])
+    }
+
+    @Test func readsBackslashEscapesOnlyInPostgresEscapeStrings() {
+        #expect(lex(postgres, #"E'it\'s' x"#) == [.string(#"E'it\'s'"#), .identifier("x")])
+        #expect(lex(postgres, #"e'\\' x"#) == [.string(#"e'\\'"#), .identifier("x")])
+        #expect(lex(postgres, #"'a\' x"#) == [.string(#"'a\'"#), .identifier("x")])
+        #expect(lex(sqlite, "X'00ff' x") == [.string("X'00ff'"), .identifier("x")])
+    }
+
+    @Test func lexesComments() {
+        #expect(lex(postgres, "a -- note ; 'x'\nb") == [.identifier("a"), .comment("-- note ; 'x'"), .identifier("b")])
+        #expect(lex(postgres, "a /* x; */ b") == [.identifier("a"), .comment("/* x; */"), .identifier("b")])
+        #expect(lex(postgres, "1--2") == [.number("1"), .comment("--2")])
+        #expect(lex(postgres, "a+/*c*/b") == [.identifier("a"), .operator("+"), .comment("/*c*/"), .identifier("b")])
+    }
+
+    @Test func nestsBlockCommentsOnlyInPostgres() {
+        #expect(lex(postgres, "/* a /* b */ c */ d") == [.comment("/* a /* b */ c */"), .identifier("d")])
+        #expect(lex(sqlite, "/* a /* b */ c") == [.comment("/* a /* b */"), .identifier("c")])
+    }
+
+    @Test func lexesDollarQuotes() {
+        #expect(lex(postgres, "$$ it's; $$ x") == [.string("$$ it's; $$"), .identifier("x")])
+        #expect(lex(postgres, "$fn$ a $$ b $fn$ x") == [.string("$fn$ a $$ b $fn$"), .identifier("x")])
+        #expect(lex(postgres, "$1 + $23") == [.parameter("$1"), .operator("+"), .parameter("$23")])
+    }
+
+    @Test func lexesQuotedIdentifiers() {
+        #expect(lex(postgres, #""my ""col""" x"#) == [.quotedIdentifier(#""my ""col""""#), .identifier("x")])
+        #expect(lex(sqlite, "`a``b` [c d] x") == [.quotedIdentifier("`a``b`"), .quotedIdentifier("[c d]"), .identifier("x")])
+        #expect(lex(postgres, "a[1]") == [.identifier("a"), .punctuation("["), .number("1"), .punctuation("]")])
+    }
+
+    @Test func lexesParameters() {
+        #expect(lex(sqlite, "? ?2 :name @at $dollar") == [
+            .parameter("?"), .parameter("?2"), .parameter(":name"), .parameter("@at"), .parameter("$dollar"),
+        ])
+        #expect(lex(postgres, "x::int = :name") == [.identifier("x"), .operator("::"), .keyword("int"), .operator("="), .parameter(":name")])
+        #expect(lex(postgres, "data ? 'k'") == [.identifier("data"), .operator("?"), .string("'k'")])
+    }
+
+    @Test func lexesNumbers() {
+        #expect(lex(postgres, "1 1.5 .5 1e10 2.5E-3 0xFF 3.") == [
+            .number("1"), .number("1.5"), .number(".5"), .number("1e10"), .number("2.5E-3"), .number("0xFF"), .number("3."),
+        ])
+        #expect(lex(postgres, "t.a") == [.identifier("t"), .punctuation("."), .identifier("a")])
+    }
+
+    @Test func runsUnterminatedTokensToTheEnd() {
+        #expect(lex(postgres, "SELECT 'abc") == [.keyword("SELECT"), .string("'abc")])
+        #expect(lex(postgres, "SELECT /* abc") == [.keyword("SELECT"), .comment("/* abc")])
+        #expect(lex(postgres, "/* a /* b */") == [.comment("/* a /* b */")])
+        #expect(lex(postgres, "$x$ abc") == [.string("$x$ abc")])
+        #expect(lex(postgres, #"E'\"#) == [.string(#"E'\"#)])
+        #expect(lex(postgres, #""abc"#) == [.quotedIdentifier(#""abc"#)])
+        #expect(lex(sqlite, "[abc") == [.quotedIdentifier("[abc")])
+        #expect(lex(postgres, "-- end") == [.comment("-- end")])
+    }
+
+    @Test func usesUTF16Ranges() {
+        let text = "SELECT '🦆', café"
+        let tokens = postgres.tokens(in: text)
+        #expect(tokens.map(\.range) == [NSRange(location: 0, length: 6), NSRange(location: 7, length: 4), NSRange(location: 11, length: 1), NSRange(location: 13, length: 4)])
+        #expect(lex(postgres, text) == [.keyword("SELECT"), .string("'🦆'"), .punctuation(","), .identifier("café")])
+    }
+
+    @Test func splitsStatementsOutsideStringsAndComments() {
+        let text = "SELECT ';';\n-- a; b\nSELECT $$;$$ /* ; */ ;\n\n;  UPDATE t SET a = 1  "
+        #expect(substrings(text, postgres.statements(in: text)) == ["SELECT ';'", "SELECT $$;$$", "UPDATE t SET a = 1"])
+    }
+
+    @Test func skipsStatementsMadeOfComments() {
+        let text = "SELECT 1; -- done\n/* really */"
+        #expect(substrings(text, sqlite.statements(in: text)) == ["SELECT 1"])
+        #expect(sqlite.statements(in: "").isEmpty)
+        #expect(sqlite.statements(in: " ;; ").isEmpty)
+    }
+
+    @Test func findsTheStatementAtTheCursor() {
+        let text = "SELECT 1;\nSELECT 2;\n\n"
+        func at(_ location: Int) -> String? {
+            postgres.statement(at: location, in: text).map { (text as NSString).substring(with: $0) }
+        }
+
+        #expect(at(0) == "SELECT 1")
+        #expect(at(3) == "SELECT 1")
+        #expect(at(9) == "SELECT 1")
+        #expect(at(10) == "SELECT 2")
+        #expect(at(19) == "SELECT 2")
+        #expect(at(21) == "SELECT 2")
+        #expect(postgres.statement(at: 0, in: "") == nil)
+        #expect(postgres.statement(at: 2, in: " \n") == nil)
+    }
+
+    @Test func treatsEachRedisLineAsACommand() {
+        let text = "SET k \"a b\" \n\n  HGETALL user:1\nincrby n -5"
+        #expect(substrings(text, redis.statements(in: text)) == [#"SET k "a b""#, "HGETALL user:1", "incrby n -5"])
+        #expect(lex(redis, text) == [
+            .keyword("SET"), .identifier("k"), .string(#""a b""#), .keyword("HGETALL"), .identifier("user:1"),
+            .keyword("incrby"), .identifier("n"), .number("-5"),
+        ])
+        #expect(lex(redis, #"SET k "a\"b" 'c"#) == [.keyword("SET"), .identifier("k"), .string(#""a\"b""#), .string("'c")])
+    }
+
+    @Test func findsTheRedisLineAtTheCursor() {
+        let text = "GET a\n\nGET b\n"
+        #expect(redis.statement(at: 5, in: text) == NSRange(location: 0, length: 5))
+        #expect(redis.statement(at: 6, in: text) == NSRange(location: 0, length: 5))
+        #expect(redis.statement(at: 8, in: text) == NSRange(location: 7, length: 5))
+        #expect(redis.statement(at: 13, in: text) == NSRange(location: 7, length: 5))
+    }
+
+    @Test(.timeLimit(.minutes(1))) func lexesLargeScriptsQuickly() {
+        let line = "SELECT u.id, 'it''s' AS note, count(*) FROM \"users\" u /* c */ WHERE u.age >= 18 AND u.name LIKE $1; -- tail\n"
+        let script = String(repeating: line, count: 5_000)
+
+        let clock = ContinuousClock()
+        var tokens: [Token] = []
+        var statements: [NSRange] = []
+        let elapsed = clock.measure {
+            tokens = postgres.tokens(in: script)
+            statements = postgres.statements(in: script)
+        }
+
+        #expect(tokens.count == 5_000 * 31)
+        #expect(statements.count == 5_000)
+        #expect(elapsed < .milliseconds(500))
+    }
+
+    private func lex(_ lexer: SQLLexer, _ text: String) -> [Lexeme] {
+        lexer.tokens(in: text).map { Lexeme($0.kind, (text as NSString).substring(with: $0.range)) }
+    }
+
+    private func substrings(_ text: String, _ ranges: [NSRange]) -> [String] {
+        ranges.map { (text as NSString).substring(with: $0) }
+    }
+}
+
+private struct Lexeme: Equatable, CustomStringConvertible {
+    let kind: Token.Kind
+    let text: String
+
+    init(_ kind: Token.Kind, _ text: String) {
+        self.kind = kind
+        self.text = text
+    }
+
+    static func keyword(_ text: String) -> Lexeme { Lexeme(.keyword, text) }
+    static func identifier(_ text: String) -> Lexeme { Lexeme(.identifier, text) }
+    static func quotedIdentifier(_ text: String) -> Lexeme { Lexeme(.quotedIdentifier, text) }
+    static func string(_ text: String) -> Lexeme { Lexeme(.string, text) }
+    static func number(_ text: String) -> Lexeme { Lexeme(.number, text) }
+    static func comment(_ text: String) -> Lexeme { Lexeme(.comment, text) }
+    static func `operator`(_ text: String) -> Lexeme { Lexeme(.operator, text) }
+    static func punctuation(_ text: String) -> Lexeme { Lexeme(.punctuation, text) }
+    static func parameter(_ text: String) -> Lexeme { Lexeme(.parameter, text) }
+
+    var description: String {
+        "\(kind)(\(text))"
+    }
+}

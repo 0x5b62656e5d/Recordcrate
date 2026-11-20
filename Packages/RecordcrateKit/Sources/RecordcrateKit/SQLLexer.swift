@@ -1,0 +1,352 @@
+import Foundation
+
+public nonisolated enum Dialect: Sendable {
+    case postgres, sqlite, redis
+
+    public init(engine: String) {
+        self = switch engine {
+        case "postgres": .postgres
+        case "redis": .redis
+        default: .sqlite
+        }
+    }
+}
+
+public nonisolated struct Token: Hashable, Sendable {
+    public enum Kind: Sendable {
+        case keyword, identifier, quotedIdentifier, string, number, comment, `operator`, punctuation, parameter
+    }
+
+    public let kind: Kind
+    public let range: NSRange
+}
+
+public nonisolated struct SQLLexer: Sendable {
+    public let dialect: Dialect
+
+    public init(dialect: Dialect) {
+        self.dialect = dialect
+    }
+
+    public func tokens(in text: String) -> [Token] {
+        let units = Array(text.utf16)
+        return dialect == .redis ? redisTokens(units) : sqlTokens(units)
+    }
+
+    public func statements(in text: String) -> [NSRange] {
+        segments(Array(text.utf16)).compactMap(\.statement)
+    }
+
+    public func statement(at location: Int, in text: String) -> NSRange? {
+        let segments = segments(Array(text.utf16))
+        guard let index = segments.firstIndex(where: { location <= $0.end }) else { return nil }
+        return segments[index].statement ?? segments[..<index].last { $0.statement != nil }?.statement
+    }
+
+    private struct Segment {
+        let end: Int
+        let statement: NSRange?
+    }
+
+    private func segments(_ s: [UInt16]) -> [Segment] {
+        var segments: [Segment] = []
+
+        if dialect == .redis {
+            var start = 0
+            while start <= s.count {
+                let end = s[start...].firstIndex(of: .newline) ?? s.count
+                var first = start, last = end
+                while first < last, isSpace(s[first]) { first += 1 }
+                while last > first, isSpace(s[last - 1]) { last -= 1 }
+                segments.append(Segment(end: end, statement: first < last ? NSRange(location: first, length: last - first) : nil))
+                start = end + 1
+            }
+            return segments
+        }
+
+        var first: Token?, last: Token?
+        for token in sqlTokens(s) {
+            if token.kind == .punctuation, s[token.range.location] == .semicolon {
+                segments.append(Segment(end: NSMaxRange(token.range), statement: span(first, last)))
+                first = nil
+                last = nil
+            } else if token.kind != .comment {
+                first = first ?? token
+                last = token
+            }
+        }
+        segments.append(Segment(end: s.count, statement: span(first, last)))
+        return segments
+    }
+
+    private func span(_ first: Token?, _ last: Token?) -> NSRange? {
+        guard let first, let last else { return nil }
+        return NSRange(location: first.range.location, length: NSMaxRange(last.range) - first.range.location)
+    }
+
+    private func sqlTokens(_ s: [UInt16]) -> [Token] {
+        let n = s.count
+        var tokens: [Token] = []
+        tokens.reserveCapacity(n / 4)
+        var i = 0
+
+        func at(_ j: Int) -> UInt16 {
+            j < n ? s[j] : 0
+        }
+
+        func skip(_ predicate: (UInt16) -> Bool) {
+            while i < n, predicate(s[i]) { i += 1 }
+        }
+
+        func quoted(close: UInt16, backslashes: Bool = false) {
+            while i < n {
+                if backslashes, s[i] == .backslash {
+                    i += 2
+                } else if s[i] == close {
+                    i += 1
+                    guard at(i) == close else { return }
+                    i += 1
+                } else {
+                    i += 1
+                }
+            }
+            i = n
+        }
+
+        while i < n {
+            let c = s[i]
+            let start = i
+            let kind: Token.Kind
+
+            if isSpace(c) {
+                i += 1
+                continue
+            } else if c == .minus, at(i + 1) == .minus {
+                skip { $0 != .newline && $0 != .carriageReturn }
+                kind = .comment
+            } else if c == .slash, at(i + 1) == .star {
+                i += 2
+                var depth = 1
+                while i < n, depth > 0 {
+                    if s[i] == .star, at(i + 1) == .slash {
+                        depth -= 1
+                        i += 2
+                    } else if dialect == .postgres, s[i] == .slash, at(i + 1) == .star {
+                        depth += 1
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                }
+                i = min(i, n)
+                kind = .comment
+            } else if c == .apostrophe {
+                i += 1
+                quoted(close: .apostrophe)
+                kind = .string
+            } else if c == .doubleQuote || (c == .backtick && dialect == .sqlite) {
+                i += 1
+                quoted(close: c)
+                kind = .quotedIdentifier
+            } else if c == .openBracket, dialect == .sqlite {
+                i = s[i...].firstIndex(of: .closeBracket).map { $0 + 1 } ?? n
+                kind = .quotedIdentifier
+            } else if c == .dollar, dialect == .postgres, isDigit(at(i + 1)) {
+                i += 1
+                skip(isDigit)
+                kind = .parameter
+            } else if c == .dollar, dialect == .postgres, let tag = dollarTag(s, at: i) {
+                i = closingTag(s, tag, from: i + tag.count)
+                kind = .string
+            } else if c == .colon, at(i + 1) == .colon {
+                i += 2
+                kind = .operator
+            } else if (c == .colon || (dialect == .sqlite && (c == .at || c == .dollar))) && isIdentifierStart(at(i + 1)) {
+                i += 1
+                skip(isIdentifier)
+                kind = .parameter
+            } else if c == .question, dialect == .sqlite {
+                i += 1
+                skip(isDigit)
+                kind = .parameter
+            } else if isDigit(c) || (c == .dot && isDigit(at(i + 1))) {
+                number(s, &i)
+                kind = .number
+            } else if isIdentifierStart(c) {
+                skip(isIdentifier)
+                if i - start == 1, at(i) == .apostrophe, Self.stringPrefixes.contains(c) {
+                    i += 1
+                    quoted(close: .apostrophe, backslashes: dialect == .postgres && c | 0x20 == 0x65)
+                    kind = .string
+                } else {
+                    kind = isKeyword(s[start..<i]) ? .keyword : .identifier
+                }
+            } else if isOperator(c) {
+                i += 1
+                while i < n, isOperator(s[i]), !(s[i] == .minus && at(i + 1) == .minus), !(s[i] == .slash && at(i + 1) == .star) { i += 1 }
+                kind = .operator
+            } else {
+                i += 1
+                kind = .punctuation
+            }
+
+            tokens.append(Token(kind: kind, range: NSRange(location: start, length: i - start)))
+        }
+        return tokens
+    }
+
+    private func redisTokens(_ s: [UInt16]) -> [Token] {
+        let n = s.count
+        var tokens: [Token] = []
+        var i = 0
+        var isFirst = true
+
+        while i < n {
+            let c = s[i]
+            let start = i
+            if c == .newline {
+                isFirst = true
+                i += 1
+                continue
+            } else if isSpace(c) {
+                i += 1
+                continue
+            }
+
+            let kind: Token.Kind
+            if c == .apostrophe || c == .doubleQuote {
+                i += 1
+                while i < n, s[i] != c, s[i] != .newline { i += s[i] == .backslash && c == .doubleQuote && i + 1 < n && s[i + 1] != .newline ? 2 : 1 }
+                if i < n, s[i] == c { i += 1 }
+                kind = isFirst ? .keyword : .string
+            } else {
+                while i < n, !isSpace(s[i]) { i += 1 }
+                kind = isFirst ? .keyword : s[start..<i].allSatisfy { isDigit($0) || $0 == .minus || $0 == .dot } && s[start..<i].contains(where: isDigit) ? .number : .identifier
+            }
+            isFirst = false
+            tokens.append(Token(kind: kind, range: NSRange(location: start, length: i - start)))
+        }
+        return tokens
+    }
+
+    private func number(_ s: [UInt16], _ i: inout Int) {
+        let n = s.count
+        func at(_ j: Int) -> UInt16 { j < n ? s[j] : 0 }
+
+        if s[i] == .zero, at(i + 1) | 0x20 == 0x78, isHex(at(i + 2)) {
+            i += 2
+            while i < n, isHex(s[i]) { i += 1 }
+            return
+        }
+
+        while i < n, isDigit(s[i]) { i += 1 }
+        if at(i) == .dot {
+            i += 1
+            while i < n, isDigit(s[i]) { i += 1 }
+        }
+        if at(i) | 0x20 == 0x65, isDigit(at(i + 1)) || ((at(i + 1) == .plus || at(i + 1) == .minus) && isDigit(at(i + 2))) {
+            i += 2
+            while i < n, isDigit(s[i]) { i += 1 }
+        }
+    }
+
+    private func dollarTag(_ s: [UInt16], at start: Int) -> ArraySlice<UInt16>? {
+        var j = start + 1
+        while j < s.count, isIdentifierStart(s[j]) || (j > start + 1 && isDigit(s[j])) { j += 1 }
+        return j < s.count && s[j] == .dollar ? s[start...j] : nil
+    }
+
+    private func closingTag(_ s: [UInt16], _ tag: ArraySlice<UInt16>, from start: Int) -> Int {
+        var j = start
+        while let dollar = s[j...].firstIndex(of: .dollar) {
+            if s[dollar...].starts(with: tag) { return dollar + tag.count }
+            j = dollar + 1
+        }
+        return s.count
+    }
+
+    private func isKeyword(_ word: ArraySlice<UInt16>) -> Bool {
+        word.count <= Self.longestKeyword && Self.key(word).map(Self.keywordKeys.contains) == true
+    }
+
+    // Packs a word of letters and underscores into five bits per character, so lookups don't build strings.
+    private static func key(_ word: some Sequence<UInt16>) -> UInt128? {
+        var key: UInt128 = 0
+        for c in word {
+            guard c == .underscore || (c | 0x20 >= 0x61 && c | 0x20 <= 0x7A) else { return nil }
+            key = key << 5 | UInt128(c & 0x1F)
+        }
+        return key
+    }
+
+    private func isSpace(_ c: UInt16) -> Bool {
+        c == .space || c == .tab || c == .newline || c == .carriageReturn || c == 0x0C
+    }
+
+    private func isDigit(_ c: UInt16) -> Bool {
+        c >= .zero && c <= .zero + 9
+    }
+
+    private func isHex(_ c: UInt16) -> Bool {
+        isDigit(c) || (c | 0x20 >= 0x61 && c | 0x20 <= 0x66)
+    }
+
+    private func isIdentifierStart(_ c: UInt16) -> Bool {
+        (c | 0x20 >= 0x61 && c | 0x20 <= 0x7A) || c == .underscore || c >= 0x80
+    }
+
+    private func isIdentifier(_ c: UInt16) -> Bool {
+        isIdentifierStart(c) || isDigit(c) || c == .dollar
+    }
+
+    private func isOperator(_ c: UInt16) -> Bool {
+        Self.operators.contains(c) || (dialect == .postgres && c == .question)
+    }
+
+    private static let operators = Set("+-*/<>=~!@#%^&|".utf16)
+    private static let stringPrefixes = Set("eEbBxXnN".utf16)
+
+    private static let keywords = """
+        ABORT ACTION ADD AFTER ALL ALTER ALWAYS ANALYZE AND ANY ARRAY AS ASC ATTACH AUTOINCREMENT BEFORE BEGIN BETWEEN BIGINT BIGSERIAL \
+        BLOB BOOL BOOLEAN BOTH BY BYTEA CALL CASCADE CASE CAST CHAR CHARACTER CHECK COLLATE COLUMN COMMENT COMMIT CONCURRENTLY CONFLICT \
+        CONSTRAINT COPY CREATE CROSS CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP CURRENT_USER DATABASE DATE DEALLOCATE DECIMAL DECLARE \
+        DEFAULT DEFERRABLE DEFERRED DELETE DESC DETACH DISTINCT DO DOUBLE DROP EACH ELSE END ENUM ESCAPE EXCEPT EXCLUSIVE EXECUTE EXISTS \
+        EXPLAIN EXTENSION FALSE FETCH FILTER FIRST FLOAT FOLLOWING FOR FOREIGN FROM FULL FUNCTION GENERATED GLOB GRANT GROUP GROUPS \
+        HAVING IDENTITY IF ILIKE IMMEDIATE IN INDEX INHERITS INITIALLY INNER INSERT INSTEAD INT INTEGER INTERSECT INTERVAL INTO IS ISNULL \
+        JOIN JSON JSONB KEY LANGUAGE LAST LATERAL LEFT LIKE LIMIT LISTEN LOCAL LOCK MATCH MATERIALIZED NATURAL NEXT NO NOT NOTHING NOTIFY \
+        NOTNULL NULL NULLS NUMERIC OF OFFSET ON ONLY OR ORDER OTHERS OUTER OVER OWNER PARTITION PLAN PRAGMA PRECEDING PRECISION PREPARE \
+        PRIMARY PROCEDURE RAISE RANGE REAL RECURSIVE REFERENCES REFRESH REGEXP REINDEX RELEASE RENAME REPLACE RESTRICT RETURN RETURNING \
+        RETURNS REVOKE RIGHT ROLE ROLLBACK ROW ROWID ROWS SAVEPOINT SCHEMA SELECT SEQUENCE SERIAL SESSION SET SHOW SIMILAR SMALLINT \
+        STRICT TABLE TEMP TEMPORARY TEXT THEN TIES TIME TIMESTAMP TIMESTAMPTZ TO TRANSACTION TRIGGER TRUE TRUNCATE TYPE UNBOUNDED UNION \
+        UNIQUE UNLOGGED UPDATE USER USING UUID VACUUM VALUES VARCHAR VARYING VIEW VIRTUAL WHEN WHERE WINDOW WITH WITHOUT ZONE
+        """.split(separator: " ")
+
+    private static let longestKeyword = keywords.map(\.count).max() ?? 0
+
+    private static let keywordKeys = Set(keywords.compactMap { key($0.utf16) })
+}
+
+private nonisolated extension UInt16 {
+    static let tab: UInt16 = 0x09
+    static let newline: UInt16 = 0x0A
+    static let carriageReturn: UInt16 = 0x0D
+    static let space: UInt16 = 0x20
+    static let doubleQuote: UInt16 = 0x22
+    static let dollar: UInt16 = 0x24
+    static let apostrophe: UInt16 = 0x27
+    static let star: UInt16 = 0x2A
+    static let plus: UInt16 = 0x2B
+    static let minus: UInt16 = 0x2D
+    static let dot: UInt16 = 0x2E
+    static let slash: UInt16 = 0x2F
+    static let zero: UInt16 = 0x30
+    static let colon: UInt16 = 0x3A
+    static let semicolon: UInt16 = 0x3B
+    static let question: UInt16 = 0x3F
+    static let at: UInt16 = 0x40
+    static let openBracket: UInt16 = 0x5B
+    static let backslash: UInt16 = 0x5C
+    static let closeBracket: UInt16 = 0x5D
+    static let underscore: UInt16 = 0x5F
+    static let backtick: UInt16 = 0x60
+}
