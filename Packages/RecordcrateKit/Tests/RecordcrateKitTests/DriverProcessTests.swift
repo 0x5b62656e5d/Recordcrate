@@ -84,7 +84,7 @@ struct DriverProcessTests {
         let driver = try DriverProcess(executable: fakeDriver("""
             read line
             id=$(echo "$line" | sed -E 's/.*"id":([0-9]+).*/\\1/')
-            echo '{"jsonrpc":"2.0","id":'$id',"result":{"columns":[{"name":"id","type":"int4","kind":"integer"},{"name":"note","type":"text","kind":"text"}],"rows":[["1",null],["2","hi"]],"next_page":null,"total":null}}'
+            echo '{"jsonrpc":"2.0","id":'$id',"result":{"columns":[{"name":"id","type":"int4","kind":"integer"},{"name":"note","type":"text","kind":"text"}],"rows":[["1",null],["2","hi"]],"next_page":null,"total":null,"primary_key":[]}}'
             """))
 
         let page = try await driver.browse(BrowseRequest(database: "main", object: "notes", limit: 50))
@@ -94,6 +94,55 @@ struct DriverProcessTests {
         #expect(page.rows == [["1", nil], ["2", "hi"]])
         #expect(page.nextPage == nil)
         #expect(page.total == nil)
+    }
+
+    @Test func decodesColumnMetadataAndPrimaryKey() async throws {
+        let driver = try DriverProcess(executable: fakeDriver("""
+            read line
+            id=$(echo "$line" | sed -E 's/.*"id":([0-9]+).*/\\1/')
+            echo '{"jsonrpc":"2.0","id":'$id',"result":{"columns":[{"name":"id","type":"integer","kind":"integer","nullable":false,"default":"now()","values":null,"references":null},{"name":"mood","type":"mood","kind":"text","nullable":true,"default":null,"values":["sad","ok"],"references":{"schema":"public","table":"account","column":"id"}}],"rows":[],"next_page":null,"total":null,"primary_key":["id"]}}'
+            """))
+
+        let page = try await driver.browse(BrowseRequest(database: "main", object: "notes", limit: 50))
+
+        #expect(page.primaryKey == ["id"])
+        #expect(page.columns.map(\.nullable) == [false, true])
+        #expect(page.columns[0].default == "now()")
+        #expect(page.columns[1].values == ["sad", "ok"])
+        #expect(page.columns[1].references == Page.Column.Reference(schema: "public", table: "account", column: "id"))
+    }
+
+    @Test func decodesQueryColumnsWithoutMetadata() async throws {
+        let driver = try DriverProcess(executable: fakeDriver("""
+            read line
+            id=$(echo "$line" | sed -E 's/.*"id":([0-9]+).*/\\1/')
+            echo '{"jsonrpc":"2.0","id":'$id',"result":{"columns":[{"name":"n","type":"int4","kind":"integer"}],"rows":[],"affected":null,"truncated":false}}'
+            """))
+
+        let result = try await driver.execute(ExecuteRequest(database: "main", session: nil, queryId: "q", statement: "SELECT 1", limit: 1))
+
+        #expect(result.columns[0].nullable == nil)
+        #expect(result.columns[0].default == nil)
+    }
+
+    @Test func sendsApplyAndDecodesTheResult() async throws {
+        let driver = try DriverProcess(executable: fakeDriver("""
+            read line
+            id=$(echo "$line" | sed -E 's/.*"id":([0-9]+).*/\\1/')
+            for part in '"method":"apply"' '"preview":true' '"op":"update"' '"match":{"id":"1"}' '"createdAt":null' '"defaults":["updatedAt"]' '"op":"insert"' '"values":{}'; do
+                case "$line" in *"$part"*) ;; *) exit 1 ;; esac
+            done
+            case "$line" in *'"match":null'*) exit 1 ;; esac
+            echo '{"jsonrpc":"2.0","id":'$id',"result":{"statements":["UPDATE a","INSERT b"],"affected":null}}'
+            """))
+
+        let applied = try await driver.apply(ApplyRequest(database: "main", schema: nil, object: "notes", preview: true, changes: [
+            Change(op: .update, match: ["id": "1"], values: ["createdAt": nil], defaults: ["updatedAt"]),
+            Change(op: .insert),
+        ]))
+
+        #expect(applied.statements == ["UPDATE a", "INSERT b"])
+        #expect(applied.affected == nil)
     }
 
     @Test func sendsExecuteAndDecodesTheResult() async throws {

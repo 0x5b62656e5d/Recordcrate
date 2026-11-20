@@ -94,9 +94,19 @@ public nonisolated struct Page: Decodable, Sendable {
             case text, integer, float, decimal, boolean, date, time, timestamp, json, bytes, uuid, other
         }
 
+        public struct Reference: Decodable, Hashable, Sendable {
+            public let schema: String?
+            public let table: String
+            public let column: String
+        }
+
         public let name: String
         public let type: String
         public let kind: Kind
+        public let nullable: Bool?
+        public let `default`: String?
+        public let values: [String]?
+        public let references: Reference?
     }
 
     public struct Total: Decodable, Hashable, Sendable {
@@ -108,6 +118,46 @@ public nonisolated struct Page: Decodable, Sendable {
     public let rows: [[String?]]
     public let nextPage: String?
     public let total: Total?
+    public let primaryKey: [String]
+}
+
+public nonisolated struct Change: Encodable, Hashable, Sendable {
+    public enum Op: String, Encodable, Sendable {
+        case update, insert, delete
+    }
+
+    public var op: Op
+    public var match: [String: String?]?
+    public var values: [String: String?]
+    public var defaults: [String]
+
+    public init(op: Op, match: [String: String?]? = nil, values: [String: String?] = [:], defaults: [String] = []) {
+        self.op = op
+        self.match = match
+        self.values = values
+        self.defaults = defaults
+    }
+}
+
+public nonisolated struct ApplyRequest: Encodable, Sendable {
+    public var database: String
+    public var schema: String?
+    public var object: String
+    public var preview: Bool
+    public var changes: [Change]
+
+    public init(database: String, schema: String?, object: String, preview: Bool, changes: [Change]) {
+        self.database = database
+        self.schema = schema
+        self.object = object
+        self.preview = preview
+        self.changes = changes
+    }
+}
+
+public nonisolated struct Applied: Decodable, Sendable {
+    public let statements: [String]
+    public let affected: Int?
 }
 
 public nonisolated struct ExecuteRequest: Encodable, Sendable {
@@ -159,6 +209,10 @@ public extension DriverProcess {
 
     nonisolated func browse(_ params: BrowseRequest) async throws -> Page {
         try await request("browse", params: params)
+    }
+
+    nonisolated func apply(_ params: ApplyRequest) async throws -> Applied {
+        try await request("apply", params: params)
     }
 
     nonisolated func execute(_ params: ExecuteRequest) async throws -> QueryResult {
