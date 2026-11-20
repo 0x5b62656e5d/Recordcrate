@@ -46,7 +46,7 @@ enum Tab: Identifiable {
     var error: String?
     var duration: Duration?
 
-    @ObservationIgnored var scroll = CGPoint.zero
+    @ObservationIgnored var scroll: CGPoint?
     @ObservationIgnored private let process: DriverProcess
 
     init(id: Node, kind: DatabaseObject.Kind?, process: DriverProcess) {

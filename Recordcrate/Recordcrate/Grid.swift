@@ -7,7 +7,7 @@ protocol GridSource: AnyObject {
     var rows: [[String?]] { get }
     var offset: Int { get }
     var sort: Sort? { get }
-    var scroll: CGPoint { get set }
+    var scroll: CGPoint? { get set }
     func toggleSort(_ column: String)
 }
 
@@ -78,8 +78,8 @@ struct Grid: NSViewRepresentable {
             table.reloadData()
             table.deselectAll(nil)
             table.tableColumns.first?.width = width(String(offset + rows.count).count)
-            if switched {
-                scroll.contentView.scroll(to: source.scroll)
+            if switched, let point = source.scroll {
+                scroll.contentView.scroll(to: point)
                 scroll.reflectScrolledClipView(scroll.contentView)
             } else {
                 table.scrollRowToVisible(0)
