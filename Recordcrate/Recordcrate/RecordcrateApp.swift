@@ -26,6 +26,12 @@ import Truss
                 .keyboardShortcut("w")
             }
 
+            CommandGroup(before: .toolbar) {
+                Button("Reload") { delegate.workspace.reloadCurrent() }
+                    .keyboardShortcut("r")
+                Divider()
+            }
+
             CommandGroup(before: .windowArrangement) {
                 Button("Show Previous Tab") { delegate.workspace.selectTab(offset: -1) }
                     .keyboardShortcut("[", modifiers: [.command, .shift])

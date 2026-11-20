@@ -94,4 +94,9 @@ import RecordcrateKit
         pages = [(nil, 0)]
         Task { await load() }
     }
+
+    func refetch() {
+        guard !isLoading else { return }
+        Task { await load() }
+    }
 }

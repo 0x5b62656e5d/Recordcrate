@@ -170,6 +170,11 @@ struct Editing: Identifiable {
         }
     }
 
+    func reloadCurrent() {
+        activeTab?.refetch()
+        if let current { refresh(.database(current.connection, current.database)) }
+    }
+
     func load(_ node: Node) async {
         guard let process = processes[node.connection], !loading.contains(node) else { return }
         loading.insert(node)
