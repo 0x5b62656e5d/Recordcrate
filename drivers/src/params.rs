@@ -12,6 +12,8 @@ pub struct Connect {
     pub password: Option<String>,
     pub path: Option<String>,
     pub port: Option<u16>,
+    #[serde(default)]
+    pub read_only: bool,
     pub tls: Option<Tls>,
     pub user: Option<String>,
 }

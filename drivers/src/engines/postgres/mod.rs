@@ -4,8 +4,8 @@ use crate::Error;
 use crate::engines::changes::{self, Dialect, Write};
 use crate::engines::queries::Queries;
 use crate::engines::{
-    Applied, Column, Connected, Editing, Named, Object, Outcome, Page, Reference, Total, keyword,
-    offset, order_by, quote, required, string_literal, tls_mode, where_clause,
+    Applied, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, Reference, Total,
+    keyword, offset, order_by, quote, required, string_literal, tls_mode, where_clause,
 };
 use crate::params::{Apply, Browse, Connect, Execute, Objects};
 use futures_util::StreamExt;
@@ -98,6 +98,7 @@ pub struct Session {
     pub database: String,
     pub links: Mutex<HashMap<Key, Arc<Link>>>,
     pub queries: Queries<CancelToken>,
+    pub read_only: bool,
 }
 
 pub struct Link {
@@ -129,7 +130,7 @@ impl Session {
         }
 
         let connector: MakeRustlsConnect = tls::connector(mode, &params.tls)?;
-        let client: Client = open(&config, &connector).await?;
+        let client: Client = open(&config, &connector, params.read_only).await?;
         let row: Row = client
             .query_one(
                 "SELECT current_database(), current_setting('server_version')",
@@ -157,6 +158,7 @@ impl Session {
             database: database.clone(),
             links: Mutex::new(links),
             queries: Queries::default(),
+            read_only: params.read_only,
         };
 
         Ok((session, Connected { database, server }))
@@ -282,6 +284,10 @@ impl Session {
     }
 
     pub async fn apply(&self, params: Apply) -> Result<Applied, Error> {
+        if self.read_only {
+            return Err(READ_ONLY.into());
+        }
+
         let schema: &str = required(&params.schema, "schema")?;
         let object: &str = required(&params.object, "object")?;
         let link: Arc<Link> = self.link(&params.database, None).await?;
@@ -473,7 +479,7 @@ impl Session {
         let mut config: Config = self.config.clone();
         config.dbname(database);
         let link: Arc<Link> = Arc::new(Link {
-            client: open(&config, &self.connector).await?,
+            client: open(&config, &self.connector, self.read_only).await?,
             turn: Mutex::new(()),
         });
         links.insert(key, Arc::clone(&link));
@@ -490,7 +496,11 @@ impl Session {
     }
 }
 
-async fn open(config: &Config, connector: &MakeRustlsConnect) -> Result<Client, Error> {
+async fn open(
+    config: &Config,
+    connector: &MakeRustlsConnect,
+    read_only: bool,
+) -> Result<Client, Error> {
     let (client, connection) = config.connect(connector.clone()).await.map_err(db_error)?;
     tokio::spawn(async move {
         match connection.await {
@@ -498,10 +508,12 @@ async fn open(config: &Config, connector: &MakeRustlsConnect) -> Result<Client, 
             Err(err) => log::warn!("Postgres connection failed: {}", err),
         }
     });
-    client
-        .batch_execute("SET bytea_output = 'hex'")
-        .await
-        .map_err(db_error)?;
+    let setup: &str = if read_only {
+        "SET bytea_output = 'hex'; SET default_transaction_read_only = on"
+    } else {
+        "SET bytea_output = 'hex'"
+    };
+    client.batch_execute(setup).await.map_err(db_error)?;
 
     Ok(client)
 }

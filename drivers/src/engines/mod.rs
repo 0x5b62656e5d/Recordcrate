@@ -11,6 +11,7 @@ use crate::params::{
 use serde::Serialize;
 
 pub const MAX_LIMIT: u32 = 10_000;
+pub const READ_ONLY: &str = "This connection is read-only";
 
 pub enum Session {
     Postgres(postgres::Session),

@@ -1,5 +1,7 @@
 use crate::Error;
-use crate::engines::{Column, Connected, Named, Outcome, Page, TlsMode, Total, required, tls_mode};
+use crate::engines::{
+    Column, Connected, Named, Outcome, Page, READ_ONLY, TlsMode, Total, required, tls_mode,
+};
 use crate::params::{Browse, Connect, Execute, Tls};
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use redis::{
@@ -13,6 +15,8 @@ use std::str::Chars;
 use std::time::Duration;
 use tokio::sync::Mutex;
 
+const COMMAND_FLAGS: usize = 2;
+const COMMAND_SUBCOMMANDS: usize = 9;
 const CONNECT_RETRIES: usize = 0;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_PATTERN: &str = "*";
@@ -41,8 +45,16 @@ const UNSUPPORTED_COMMANDS: [&str; 13] = [
 ];
 
 pub struct Session {
+    pub commands: Mutex<HashMap<String, Option<Command>>>,
     pub connections: Mutex<HashMap<i64, ConnectionManager>>,
     pub info: ConnectionInfo,
+    pub read_only: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Command {
+    pub container: bool,
+    pub write: bool,
 }
 
 struct Scan {
@@ -109,8 +121,10 @@ impl Session {
         log::info!("Connected to {}", server);
 
         let session: Session = Session {
+            commands: Mutex::new(HashMap::new()),
             connections: Mutex::new(HashMap::from([(database, connection)])),
             info,
+            read_only: params.read_only,
         };
         let connected: Connected = Connected {
             database: name(database),
@@ -186,6 +200,10 @@ impl Session {
         }
 
         let mut connection: ConnectionManager = self.connection(index(&params.database)?).await?;
+        if self.read_only && self.writes(&mut connection, &arguments).await? {
+            return Err(READ_ONLY.into());
+        }
+
         let mut command: Cmd = Cmd::new();
         for argument in &arguments {
             command.arg(argument);
@@ -207,6 +225,69 @@ impl Session {
             || PAIRED_COMMANDS.contains(&full_name.as_str());
 
         Ok(outcome(reply, paired, params.limit as usize))
+    }
+
+    async fn writes(
+        &self,
+        connection: &mut ConnectionManager,
+        arguments: &[Vec<u8>],
+    ) -> Result<bool, Error> {
+        let name: String = match arguments.first() {
+            Some(name) => String::from_utf8_lossy(name).to_lowercase(),
+            None => return Ok(false),
+        };
+        let command: Command = match self.command(connection, &name).await? {
+            Some(command) => command,
+            None => return Ok(false),
+        };
+        let subcommand: String = match (command.container, arguments.get(1)) {
+            (true, Some(subcommand)) => format!(
+                "{}|{}",
+                name,
+                String::from_utf8_lossy(subcommand).to_lowercase()
+            ),
+            _ => return Ok(command.write),
+        };
+
+        Ok(self
+            .command(connection, &subcommand)
+            .await?
+            .map_or(command.write, |found| found.write))
+    }
+
+    async fn command(
+        &self,
+        connection: &mut ConnectionManager,
+        name: &str,
+    ) -> Result<Option<Command>, Error> {
+        if let Some(found) = self.commands.lock().await.get(name) {
+            return Ok(*found);
+        }
+
+        let reply: Value = redis::cmd("COMMAND")
+            .arg("INFO")
+            .arg(name)
+            .query_async(connection)
+            .await
+            .map_err(server_error)?;
+        let command: Option<Command> = match reply {
+            Value::Array(entries) => match entries.first() {
+                Some(Value::Array(details)) => Some(Command {
+                    container: matches!(
+                        details.get(COMMAND_SUBCOMMANDS),
+                        Some(Value::Array(subcommands)) if !subcommands.is_empty()
+                    ),
+                    write: details
+                        .get(COMMAND_FLAGS)
+                        .is_some_and(|flags| texts(flags).iter().any(|flag| flag == "write")),
+                }),
+                _ => None,
+            },
+            _ => None,
+        };
+        self.commands.lock().await.insert(name.to_string(), command);
+
+        Ok(command)
     }
 
     async fn connection(&self, database: i64) -> Result<ConnectionManager, Error> {

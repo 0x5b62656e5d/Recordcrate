@@ -2,8 +2,8 @@ use crate::Error;
 use crate::engines::changes::{self, Dialect, Write};
 use crate::engines::queries::Queries;
 use crate::engines::{
-    Applied, Column, Connected, Editing, Named, Object, Outcome, Page, Reference, Total, hex,
-    keyword, offset, order_by, quote, required, string_literal, unhex, where_clause,
+    Applied, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, Reference, Total,
+    hex, keyword, offset, order_by, quote, required, string_literal, unhex, where_clause,
 };
 use crate::params::{Apply, Browse, Connect, Execute};
 use rusqlite::types::{Value, ValueRef};
@@ -39,6 +39,7 @@ pub struct Session {
     pub connection: Arc<Mutex<Connection>>,
     pub interrupt: Arc<InterruptHandle>,
     pub queries: Arc<Queries<Arc<InterruptHandle>>>,
+    pub read_only: bool,
 }
 
 const DIALECT: Dialect = Dialect {
@@ -57,7 +58,9 @@ struct Table {
 impl Session {
     pub async fn connect(params: Connect) -> Result<(Session, Connected), Error> {
         let path: String = required(&params.path, "path")?.to_string();
-        let connection: Connection = tokio::task::spawn_blocking(move || open(&path)).await??;
+        let read_only: bool = params.read_only;
+        let connection: Connection =
+            tokio::task::spawn_blocking(move || open(&path, read_only)).await??;
         let server: String = format!("SQLite {}", rusqlite::version());
         log::info!("Opened {}", server);
 
@@ -65,6 +68,7 @@ impl Session {
             interrupt: Arc::new(connection.get_interrupt_handle()),
             connection: Arc::new(Mutex::new(connection)),
             queries: Arc::new(Queries::default()),
+            read_only,
         };
 
         Ok((
@@ -91,6 +95,10 @@ impl Session {
     }
 
     pub async fn apply(&self, params: Apply) -> Result<Applied, Error> {
+        if self.read_only {
+            return Err(READ_ONLY.into());
+        }
+
         self.run(move |connection| apply(connection, params)).await
     }
 
@@ -135,8 +143,13 @@ impl Session {
     }
 }
 
-fn open(path: &str) -> Result<Connection, Error> {
-    let flags: OpenFlags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+fn open(path: &str, read_only: bool) -> Result<Connection, Error> {
+    let access: OpenFlags = if read_only {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    };
+    let flags: OpenFlags = access | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let connection: Connection = Connection::open_with_flags(path, flags)?;
     connection.query_row("SELECT count(*) FROM sqlite_schema", [], |row| {
         row.get::<_, i64>(0)
