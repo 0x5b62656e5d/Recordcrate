@@ -110,6 +110,29 @@ public nonisolated struct Page: Decodable, Sendable {
     public let total: Total?
 }
 
+public nonisolated struct ExecuteRequest: Encodable, Sendable {
+    public var database: String
+    public var session: String?
+    public var queryId: String
+    public var statement: String
+    public var limit: Int
+
+    public init(database: String, session: String?, queryId: String, statement: String, limit: Int) {
+        self.database = database
+        self.session = session
+        self.queryId = queryId
+        self.statement = statement
+        self.limit = limit
+    }
+}
+
+public nonisolated struct QueryResult: Decodable, Sendable {
+    public let columns: [Page.Column]
+    public let rows: [[String?]]
+    public let affected: Int?
+    public let truncated: Bool
+}
+
 public extension DriverProcess {
     nonisolated func describe() async throws -> [Engine] {
         let description: Description = try await request("describe")
@@ -137,7 +160,21 @@ public extension DriverProcess {
     nonisolated func browse(_ params: BrowseRequest) async throws -> Page {
         try await request("browse", params: params)
     }
+
+    nonisolated func execute(_ params: ExecuteRequest) async throws -> QueryResult {
+        try await request("execute", params: params)
+    }
+
+    nonisolated func cancel(queryId: String) async throws {
+        let _: Empty = try await request("cancel", params: ["query_id": queryId])
+    }
+
+    nonisolated func endSession(_ session: String) async throws {
+        let _: Empty = try await request("end_session", params: ["session": session])
+    }
 }
+
+private nonisolated struct Empty: Decodable {}
 
 private nonisolated struct Description: Decodable {
     let engines: [Engine]

@@ -96,6 +96,36 @@ struct DriverProcessTests {
         #expect(page.total == nil)
     }
 
+    @Test func sendsExecuteAndDecodesTheResult() async throws {
+        let driver = try DriverProcess(executable: fakeDriver("""
+            read line
+            id=$(echo "$line" | sed -E 's/.*"id":([0-9]+).*/\\1/')
+            case "$line" in *'"query_id":"q1"'*'"session":"s1"'*|*'"session":"s1"'*'"query_id":"q1"'*) ;; *) exit 1 ;; esac
+            echo '{"jsonrpc":"2.0","id":'$id',"result":{"columns":[{"name":"n","type":"int4","kind":"integer"}],"rows":[["1"]],"affected":null,"truncated":true}}'
+            """))
+
+        let result = try await driver.execute(ExecuteRequest(database: "main", session: "s1", queryId: "q1", statement: "SELECT 1", limit: 1))
+
+        #expect(result.rows == [["1"]])
+        #expect(result.affected == nil)
+        #expect(result.truncated)
+    }
+
+    @Test func sendsCancelAndEndSession() async throws {
+        let driver = try DriverProcess(executable: fakeDriver("""
+            while read line; do
+                id=$(echo "$line" | sed -E 's/.*"id":([0-9]+).*/\\1/')
+                case "$line" in
+                    *'"params":{"query_id":"q1"}'*|*'"params":{"session":"s1"}'*) echo '{"jsonrpc":"2.0","id":'$id',"result":{}}' ;;
+                    *) echo '{"jsonrpc":"2.0","id":'$id',"error":{"code":-32000,"message":"bad"}}' ;;
+                esac
+            done
+            """))
+
+        try await driver.cancel(queryId: "q1")
+        try await driver.endSession("s1")
+    }
+
     private func fakeDriver(_ script: String) throws -> URL {
         let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
