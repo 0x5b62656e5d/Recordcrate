@@ -1,0 +1,282 @@
+import AppKit
+import Observation
+import RecordcrateKit
+import os
+
+enum Node: Hashable {
+    case connection(UUID)
+    case database(UUID, String)
+    case schema(UUID, String, String)
+    case object(UUID, String, String?, String)
+
+    var connection: UUID {
+        switch self {
+        case .connection(let id), .database(let id, _), .schema(let id, _, _), .object(let id, _, _, _): id
+        }
+    }
+
+    var database: String? {
+        switch self {
+        case .connection: nil
+        case .database(_, let database), .schema(_, let database, _), .object(_, let database, _, _): database
+        }
+    }
+}
+
+struct DatabaseRef: Hashable {
+    let connection: UUID
+    let database: String
+}
+
+struct Editing: Identifiable {
+    var connection: SavedConnection
+    let isNew: Bool
+
+    var id: UUID { connection.id }
+}
+
+@Observable final class Workspace {
+    static let helper = Bundle.main.bundleURL.appending(path: "Contents/Helpers/recordcrate-drivers")
+
+    var engines: [Engine] = []
+    var connections: [SavedConnection] = []
+    var servers: [UUID: String] = [:]
+    var databases: [UUID: [String]] = [:]
+    var schemas: [Node: [String]] = [:]
+    var objects: [Node: [DatabaseObject]] = [:]
+    var loading: Set<Node> = []
+    var errors: [Node: String] = [:]
+    var expanded: Set<Node> = []
+    var current: DatabaseRef?
+    var selectedObject: Node?
+    var filter = ""
+    var editing: Editing?
+    var askingPassword: SavedConnection?
+    var deleting: SavedConnection?
+
+    var selection: Node? {
+        didSet {
+            guard let selection, let database = selection.database else { return }
+            current = DatabaseRef(connection: selection.connection, database: database)
+            if case .object = selection { selectedObject = selection }
+        }
+    }
+
+    private var processes: [UUID: DriverProcess] = [:]
+    @ObservationIgnored private let store = ConnectionStore()
+    @ObservationIgnored private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Recordcrate", category: "workspace")
+
+    func start() async {
+        do {
+            connections = try store.load()
+        } catch {
+            logger.error("Loading connections failed: \(error.localizedDescription, privacy: .public)")
+        }
+
+        do {
+            engines = try await DriverProcess(executable: Self.helper).describe()
+        } catch {
+            logger.error("Describing engines failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    func connection(_ id: UUID) -> SavedConnection? {
+        connections.first { $0.id == id }
+    }
+
+    func engine(_ id: String) -> Engine? {
+        engines.first { $0.id == id }
+    }
+
+    func isOpen(_ id: UUID) -> Bool {
+        processes[id] != nil
+    }
+
+    func setExpanded(_ node: Node, _ isExpanded: Bool) {
+        guard isExpanded else {
+            expanded.remove(node)
+            return
+        }
+
+        expanded.insert(node)
+        switch node {
+        case .connection(let id) where processes[id] == nil && !loading.contains(node):
+            open(id)
+        case .database where schemas[node] == nil && objects[node] == nil:
+            Task { await load(node) }
+        default:
+            break
+        }
+    }
+
+    func open(_ id: UUID, password: String? = nil) {
+        guard let connection = connection(id) else { return }
+        guard password != nil || connection.passwordPolicy == .keychain else {
+            askingPassword = connection
+            return
+        }
+
+        expanded.insert(.connection(id))
+        Task { await connect(connection, password: password ?? Keychain.password(for: id)) }
+    }
+
+    func disconnect(_ id: UUID) {
+        let process = processes.removeValue(forKey: id)
+        Task { await process?.terminate() }
+
+        servers[id] = nil
+        databases[id] = nil
+        schemas = schemas.filter { $0.key.connection != id }
+        objects = objects.filter { $0.key.connection != id }
+        errors = errors.filter { $0.key.connection != id }
+        expanded = expanded.filter { $0.connection != id }
+        if current?.connection == id { current = nil }
+        if selectedObject?.connection == id { selectedObject = nil }
+    }
+
+    func refresh(_ node: Node) {
+        guard processes[node.connection] != nil else { return open(node.connection) }
+
+        Task {
+            await load(node)
+            guard case .connection(let id) = node else { return }
+            for database in expanded where database.connection == id {
+                if case .database = database { await load(database) }
+            }
+        }
+    }
+
+    func load(_ node: Node) async {
+        guard let process = processes[node.connection], !loading.contains(node) else { return }
+        loading.insert(node)
+        errors[node] = nil
+        defer { loading.remove(node) }
+
+        do {
+            switch node {
+            case .connection(let id):
+                databases[id] = try await process.databases()
+            case .database(let id, let database) where connection(id).flatMap { engine($0.engine) }?.schemas == true:
+                let names = try await process.schemas(database: database)
+                try await withThrowingTaskGroup(of: (String, [DatabaseObject]).self) { group in
+                    for name in names {
+                        group.addTask { (name, try await process.objects(database: database, schema: name)) }
+                    }
+                    for try await (name, list) in group { objects[.schema(id, database, name)] = list }
+                }
+                schemas[node] = names
+            case .database(_, let database):
+                objects[node] = try await process.objects(database: database, schema: nil)
+            case .schema, .object:
+                break
+            }
+        } catch {
+            if processes[node.connection] === process { errors[node] = error.localizedDescription }
+        }
+    }
+
+    func test(_ connection: SavedConnection, password: String) async throws -> (server: String, duration: Duration) {
+        let process = try DriverProcess(executable: Self.helper)
+        let start = ContinuousClock.now
+        let connected = try await process.connect(connection.connectParams(password: password))
+        return (connected.server, .now - start)
+    }
+
+    func newConnection() {
+        editing = Editing(connection: SavedConnection(engine: engines.first?.id ?? "postgres"), isNew: true)
+    }
+
+    func edit(_ id: UUID) {
+        guard let connection = connection(id) else { return }
+        editing = Editing(connection: connection, isNew: false)
+    }
+
+    func save(_ connection: SavedConnection, password: String) throws {
+        if connection.passwordPolicy == .keychain, !password.isEmpty {
+            try Keychain.setPassword(password, for: connection.id)
+        } else {
+            Keychain.deletePassword(for: connection.id)
+        }
+
+        if let index = connections.firstIndex(where: { $0.id == connection.id }) {
+            connections[index] = connection
+        } else {
+            connections.append(connection)
+        }
+        persist()
+
+        if processes[connection.id] != nil {
+            disconnect(connection.id)
+            open(connection.id)
+        }
+    }
+
+    func duplicate(_ id: UUID) {
+        guard let index = connections.firstIndex(where: { $0.id == id }) else { return }
+        var copy = connections[index]
+        copy.id = UUID()
+        copy.name += " copy"
+        if let password = Keychain.password(for: id) { try? Keychain.setPassword(password, for: copy.id) }
+        connections.insert(copy, at: index + 1)
+        persist()
+    }
+
+    func delete(_ id: UUID) {
+        disconnect(id)
+        if selection?.connection == id { selection = nil }
+        connections.removeAll { $0.id == id }
+        Keychain.deletePassword(for: id)
+        persist()
+    }
+
+    func copyURL(_ id: UUID) {
+        guard let connection = connection(id) else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(connection.url, forType: .string)
+    }
+
+    private func connect(_ connection: SavedConnection, password: String?) async {
+        let id = connection.id
+        let node = Node.connection(id)
+        errors[node] = nil
+        loading.insert(node)
+        defer { loading.remove(node) }
+
+        let process: DriverProcess
+        do {
+            process = try DriverProcess(executable: Self.helper) { [weak self] process in
+                guard let self else { return }
+                Task { @MainActor in self.exited(process, connection: id) }
+            }
+        } catch {
+            errors[node] = error.localizedDescription
+            return
+        }
+        processes[id] = process
+
+        do {
+            let connected = try await process.connect(connection.connectParams(password: password))
+            servers[id] = connected.server
+            current = DatabaseRef(connection: id, database: connected.database)
+            databases[id] = try await process.databases()
+        } catch {
+            guard processes[id] === process else { return }
+            disconnect(id)
+            errors[node] = error.localizedDescription
+        }
+    }
+
+    private func exited(_ process: DriverProcess, connection id: UUID) {
+        guard processes[id] === process else { return }
+        disconnect(id)
+        errors[.connection(id)] = DriverError.exited.localizedDescription
+    }
+
+    private func persist() {
+        do {
+            try store.save(connections)
+        } catch {
+            logger.error("Saving connections failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+}

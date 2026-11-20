@@ -6,6 +6,7 @@ import os
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let updater = Updater(repo: "0x5b62656e5d/Recordcrate")
     let driverStatus = DriverStatus()
+    let workspace = Workspace()
 
     lazy var settingsWindow = SettingsWindow(panes: [
         SettingsPane("General", systemImage: "gearshape.fill") {
@@ -19,6 +20,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         updater.start()
+        Task { await workspace.start() }
         Task { await startDriver() }
     }
 
