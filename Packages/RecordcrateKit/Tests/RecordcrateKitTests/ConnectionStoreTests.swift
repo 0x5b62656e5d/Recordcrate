@@ -18,6 +18,7 @@ struct ConnectionStoreTests {
         postgres.database = "omnivault"
         postgres.tls = TLS(mode: .verifyFull, caFile: "/etc/ca.pem")
         postgres.passwordPolicy = .ask
+        postgres.safeMode = .confirmWrites
 
         var sqlite = SavedConnection(engine: "sqlite")
         sqlite.name = "notes.db"
@@ -26,6 +27,28 @@ struct ConnectionStoreTests {
         try store.save([postgres, sqlite])
 
         #expect(try store.load() == [postgres, sqlite])
+    }
+
+    @Test func decodesMissingSafeModeAsOff() throws {
+        let json = #"[{"id":"5E0B7C1A-1111-4E6B-9C1D-2F3A4B5C6D7E","name":"old","engine":"postgres","host":"db","user":"","database":"","path":"","tls":{"mode":"prefer"},"passwordPolicy":"keychain"}]"#
+        try FileManager.default.createDirectory(at: store.url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(json.utf8).write(to: store.url)
+
+        let connections = try store.load()
+
+        #expect(connections.map(\.name) == ["old"])
+        #expect(connections.first?.safeMode == .off)
+    }
+
+    @Test func sendsReadOnlyOnlyInReadOnlySafeMode() {
+        var connection = SavedConnection(engine: "postgres")
+        #expect(!connection.connectParams(password: nil).readOnly)
+
+        connection.safeMode = .confirmWrites
+        #expect(!connection.connectParams(password: nil).readOnly)
+
+        connection.safeMode = .readOnly
+        #expect(connection.connectParams(password: nil).readOnly)
     }
 
     @Test func leavesEmptyFieldsOutOfConnectParams() {

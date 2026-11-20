@@ -5,6 +5,10 @@ public nonisolated struct SavedConnection: Codable, Hashable, Identifiable, Send
         case keychain, ask
     }
 
+    public enum SafeMode: String, Codable, CaseIterable, Sendable {
+        case off, confirmWrites, readOnly
+    }
+
     public var id = UUID()
     public var name = ""
     public var engine: String
@@ -15,6 +19,7 @@ public nonisolated struct SavedConnection: Codable, Hashable, Identifiable, Send
     public var path = ""
     public var tls: TLS
     public var passwordPolicy = PasswordPolicy.keychain
+    public var safeMode = SafeMode.off
 
     public init(engine: String) {
         self.engine = engine
@@ -30,7 +35,8 @@ public nonisolated struct SavedConnection: Codable, Hashable, Identifiable, Send
             password: password?.nilIfEmpty,
             database: database.nilIfEmpty,
             path: path.nilIfEmpty,
-            tls: tls
+            tls: tls,
+            readOnly: safeMode == .readOnly
         )
     }
 }
@@ -54,6 +60,13 @@ public nonisolated struct ConnectionStore: Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(connections).write(to: url, options: .atomic)
+    }
+}
+
+// Lets connections saved before safe mode existed decode, as off.
+extension KeyedDecodingContainer {
+    nonisolated func decode(_ type: SavedConnection.SafeMode.Type, forKey key: Key) throws -> SavedConnection.SafeMode {
+        try decodeIfPresent(type, forKey: key) ?? .off
     }
 }
 

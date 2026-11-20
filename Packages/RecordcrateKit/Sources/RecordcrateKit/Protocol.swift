@@ -42,6 +42,7 @@ public nonisolated struct ConnectParams: Encodable, Sendable {
     public var database: String?
     public var path: String?
     public var tls: TLS?
+    public var readOnly = false
 }
 
 public nonisolated struct Connected: Decodable, Sendable {
