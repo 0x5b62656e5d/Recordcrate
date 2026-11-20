@@ -8,6 +8,8 @@ import RecordcrateKit
     let id: Node
     let kind: DatabaseObject.Kind?
     var page: Page?
+    var pages: [(token: String?, offset: Int)] = [(nil, 0)]
+    var sort: Sort?
     var isLoading = false
     var error: String?
     var duration: Duration?
@@ -33,12 +35,23 @@ import RecordcrateKit
         if case .database = id { true } else { false }
     }
 
+    var offset: Int {
+        pages.last?.offset ?? 0
+    }
+
     func load() async {
         isLoading = true
         error = nil
         defer { isLoading = false }
 
-        let request = BrowseRequest(database: id.database ?? "", schema: schema, object: isKeys ? nil : name, limit: Self.pageSize)
+        let request = BrowseRequest(
+            database: id.database ?? "",
+            schema: schema,
+            object: isKeys ? nil : name,
+            sort: sort.map { [$0] } ?? [],
+            limit: Self.pageSize,
+            page: pages.last?.token
+        )
         let start = ContinuousClock.now
         do {
             page = try await process.browse(request)
@@ -46,5 +59,32 @@ import RecordcrateKit
         } catch {
             self.error = error.localizedDescription
         }
+    }
+
+    func next() {
+        guard let page, let token = page.nextPage, !isLoading else { return }
+        pages.append((token, offset + page.rows.count))
+        Task { await load() }
+    }
+
+    func back() {
+        guard pages.count > 1, !isLoading else { return }
+        pages.removeLast()
+        Task { await load() }
+    }
+
+    func toggleSort(_ column: String) {
+        guard !isKeys, !isLoading else { return }
+        sort = switch sort {
+        case let sort? where sort.column == column: sort.descending ? nil : Sort(column: column, descending: true)
+        default: Sort(column: column, descending: false)
+        }
+        reload()
+    }
+
+    func reload() {
+        guard !isLoading else { return }
+        pages = [(nil, 0)]
+        Task { await load() }
     }
 }

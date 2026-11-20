@@ -42,6 +42,7 @@ struct Grid: NSViewRepresentable {
 
         private var tab: Tab?
         private var page: Page?
+        private var offset = 0
 
         func show(_ tab: Tab, in scroll: NSScrollView) {
             guard let table = scroll.documentView as? NSTableView else { return }
@@ -55,11 +56,17 @@ struct Grid: NSViewRepresentable {
             let rowsChanged = switched || tab.page?.rows != page?.rows
             page = tab.page
             if columnsChanged { rebuild(table) }
+
+            let indicator = tab.sort.flatMap { NSImage(named: $0.descending ? "NSDescendingSortIndicator" : "NSAscendingSortIndicator") }
+            for column in table.tableColumns {
+                table.setIndicatorImage(name(of: column) == tab.sort?.column ? indicator : nil, in: column)
+            }
             guard rowsChanged else { return }
 
+            offset = tab.offset
             table.reloadData()
             table.deselectAll(nil)
-            table.tableColumns.first?.width = width(String(page?.rows.count ?? 0).count)
+            table.tableColumns.first?.width = width(String(offset + (page?.rows.count ?? 0)).count)
             if switched {
                 scroll.contentView.scroll(to: tab.scroll)
                 scroll.reflectScrolledClipView(scroll.contentView)
@@ -78,7 +85,7 @@ struct Grid: NSViewRepresentable {
             guard let field = cell.textField else { return cell }
 
             if tableColumn.identifier == Self.number {
-                field.stringValue = String(row + 1)
+                field.stringValue = String(offset + row + 1)
                 field.font = Self.font
                 field.textColor = .secondaryLabelColor
                 field.alignment = .right
@@ -90,6 +97,11 @@ struct Grid: NSViewRepresentable {
                 field.alignment = [.integer, .float, .decimal].contains(page.columns[index].kind) ? .right : .left
             }
             return cell
+        }
+
+        func tableView(_ tableView: NSTableView, didClick tableColumn: NSTableColumn) {
+            guard let name = name(of: tableColumn) else { return }
+            tab?.toggleSort(name)
         }
 
         func tableView(_ tableView: NSTableView, shouldReorderColumn columnIndex: Int, toColumn newColumnIndex: Int) -> Bool {
@@ -122,9 +134,13 @@ struct Grid: NSViewRepresentable {
                 let tableColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(String(index)))
                 tableColumn.headerCell.attributedStringValue = header
                 let longest = page?.rows.prefix(50).map { $0[index]?.count ?? 4 }.max() ?? 0
-                tableColumn.width = min(320, max(header.size().width + 24, width(longest)))
+                tableColumn.width = min(320, max(header.size().width + 32, width(longest)))
                 table.addTableColumn(tableColumn)
             }
+        }
+
+        private func name(of column: NSTableColumn) -> String? {
+            Int(column.identifier.rawValue).flatMap { page?.columns[$0].name }
         }
 
         private func width(_ characters: Int) -> CGFloat {

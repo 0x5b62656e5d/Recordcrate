@@ -9,6 +9,8 @@ struct TabArea: View {
             VStack(spacing: 0) {
                 TabBar()
                 content(tab)
+                Divider()
+                bottomBar(tab)
             }
             .navigationTitle(tab.name)
             .navigationSubtitle(tab.schema ?? "")
@@ -37,5 +39,33 @@ struct TabArea: View {
                     ProgressView()
                 }
             }
+    }
+
+    private func bottomBar(_ tab: Tab) -> some View {
+        HStack {
+            Spacer()
+            if let page = tab.page {
+                Text(status(tab, page))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            Button("Previous Page", systemImage: "chevron.left") { tab.back() }
+                .disabled(tab.pages.count < 2 || tab.isLoading)
+            Button("Next Page", systemImage: "chevron.right") { tab.next() }
+                .disabled(tab.page?.nextPage == nil || tab.isLoading)
+        }
+        .labelStyle(.iconOnly)
+        .buttonStyle(.borderless)
+        .padding(.horizontal, 10)
+        .frame(height: 38)
+    }
+
+    private func status(_ tab: Tab, _ page: Page) -> String {
+        let time = tab.duration.map { " · \($0.formatted(.units(allowed: [.milliseconds], width: .abbreviated)))" } ?? ""
+        guard !page.rows.isEmpty else { return "No rows" + time }
+
+        let rows = "Rows \((tab.offset + 1).formatted())–\((tab.offset + page.rows.count).formatted())"
+        let total = page.total.map { $0.exact ? " of \($0.count.formatted())" : " of ~\($0.count.formatted(.number.notation(.compactName)))" } ?? ""
+        return rows + total + time
     }
 }
