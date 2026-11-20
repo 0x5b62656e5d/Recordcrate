@@ -56,6 +56,7 @@ struct Editing: Identifiable {
     var askingPassword: SavedConnection?
     var deleting: SavedConnection?
     var queries = 0
+    var showsInspector = false
     let history = QueryHistory()
     @ObservationIgnored weak var undoManager: UndoManager?
 
@@ -88,6 +89,14 @@ struct Editing: Identifiable {
 
     var activeBrowse: BrowseTab? {
         if case .browse(let tab)? = activeTab { tab } else { nil }
+    }
+
+    var inspected: (any GridSource)? {
+        switch activeTab {
+        case .browse(let tab): tab
+        case .query(let tab): if case .result(let index) = tab.pane, tab.results.indices.contains(index) { tab.results[index] } else { nil }
+        case nil: nil
+        }
     }
 
     var target: DatabaseRef? {

@@ -151,7 +151,7 @@ import RecordcrateKit
     }
 }
 
-final class ResultSet: GridSource, Identifiable {
+@Observable final class ResultSet: GridSource, Identifiable {
     let number: Int
     let columns: [Page.Column]
     let rows: [[String?]]
@@ -159,7 +159,7 @@ final class ResultSet: GridSource, Identifiable {
     let duration: Duration
     let offset = 0
     let sort: Sort? = nil
-    var scroll: CGPoint?
+    @ObservationIgnored var scroll: CGPoint?
     var selection = IndexSet()
 
     init(_ result: QueryResult, number: Int, duration: Duration) {

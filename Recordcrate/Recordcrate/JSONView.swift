@@ -13,13 +13,15 @@ struct JSONView: NSViewRepresentable {
     }()
 
     static func json(columns: [Page.Column], rows: [[String?]]) -> String {
-        let objects = rows.map { row in
-            let fields = zip(columns, row).map { column, value in
-                "    \(string(column.name)): \(literal(value, kind: column.kind))"
-            }
-            return "  {\n" + fields.joined(separator: ",\n") + "\n  }"
-        }
+        let objects = rows.map { object(columns: columns, row: $0, indent: "  ") }
         return objects.isEmpty ? "[]" : "[\n" + objects.joined(separator: ",\n") + "\n]"
+    }
+
+    static func object(columns: [Page.Column], row: [String?], indent: String = "") -> String {
+        let fields = zip(columns, row).map { column, value in
+            "\(indent)  \(string(column.name)): \(literal(value, kind: column.kind))"
+        }
+        return "\(indent){\n" + fields.joined(separator: ",\n") + "\n\(indent)}"
     }
 
     private static func literal(_ value: String?, kind: Page.Column.Kind) -> String {

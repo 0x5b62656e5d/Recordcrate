@@ -57,6 +57,11 @@ import Truss
                     .disabled(rows.isEmpty || browse?.isGridFocused != true)
             }
 
+            CommandGroup(after: .sidebar) {
+                Button("Toggle Inspector") { delegate.workspace.showsInspector.toggle() }
+                    .keyboardShortcut("i", modifiers: [.command, .option])
+            }
+
             CommandGroup(before: .toolbar) {
                 Button("Reload") { delegate.workspace.reloadCurrent() }
                     .keyboardShortcut("r")

@@ -15,6 +15,14 @@ struct ContentView: View {
                 .toolbar {
                     ToolbarItem(placement: .navigation) { DatabaseSwitcher() }
                 }
+                .inspector(isPresented: $workspace.showsInspector) {
+                    Inspector()
+                        .inspectorColumnWidth(min: 240, ideal: 280, max: 420)
+                        .toolbar {
+                            Spacer()
+                            Button("Toggle Inspector", systemImage: "sidebar.right") { workspace.showsInspector.toggle() }
+                        }
+                }
         }
         .frame(minWidth: 720, minHeight: 420)
         .onChange(of: undoManager, initial: true) { workspace.undoManager = undoManager }
