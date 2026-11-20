@@ -14,6 +14,7 @@ import RecordcrateKit
     var page: Page?
     var pages: [(token: String?, offset: Int)] = [(nil, 0)]
     var sort: Sort?
+    var filter = ""
     var mode = Mode.data
     var isLoading = false
     var error: String?
@@ -54,6 +55,7 @@ import RecordcrateKit
             schema: schema,
             object: isKeys ? nil : name,
             sort: sort.map { [$0] } ?? [],
+            filter: filter.isEmpty ? nil : filter,
             limit: Self.pageSize,
             page: pages.last?.token
         )

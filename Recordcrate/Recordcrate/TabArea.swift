@@ -8,6 +8,10 @@ struct TabArea: View {
         if let tab = workspace.activeTab {
             VStack(spacing: 0) {
                 TabBar()
+                if tab.isKeys {
+                    filterField(tab)
+                    Divider()
+                }
                 content(tab)
                 Divider()
                 bottomBar(tab)
@@ -19,6 +23,21 @@ struct TabArea: View {
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+
+    private func filterField(_ tab: Tab) -> some View {
+        @Bindable var tab = tab
+
+        return HStack {
+            Image(systemName: "line.3.horizontal.decrease")
+                .foregroundStyle(.secondary)
+            TextField("Key pattern, e.g. sessions:*", text: $tab.filter)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12, design: .monospaced))
+                .onSubmit { tab.reload() }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 30)
     }
 
     private func content(_ tab: Tab) -> some View {
