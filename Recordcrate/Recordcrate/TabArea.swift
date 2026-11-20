@@ -11,8 +11,8 @@ struct TabArea: View {
                 switch tab {
                 case .browse(let tab):
                     browse(tab)
-                case .query:
-                    Color(nsColor: .textBackgroundColor)
+                case .query(let tab):
+                    QueryView(tab: tab)
                 }
             }
             .navigationTitle(tab.name)

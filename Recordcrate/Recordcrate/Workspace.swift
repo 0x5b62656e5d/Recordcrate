@@ -169,9 +169,9 @@ struct Editing: Identifiable {
     }
 
     func newQuery() {
-        guard let ref = target, let process = processes[ref.connection] else { return }
+        guard let ref = target, let process = processes[ref.connection], let connection = connection(ref.connection) else { return }
         queries += 1
-        let tab = QueryTab(connection: ref.connection, database: ref.database, number: queries, process: process)
+        let tab = QueryTab(connection: ref.connection, database: ref.database, number: queries, dialect: Dialect(engine: connection.engine), process: process)
         tabs.append(.query(tab))
         selection = tab.id
     }
