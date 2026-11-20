@@ -11,6 +11,9 @@ struct ContentView: View {
             Sidebar()
         } detail: {
             ObjectPlaceholder()
+                .toolbar {
+                    ToolbarItem(placement: .navigation) { DatabaseSwitcher() }
+                }
         }
         .frame(minWidth: 720, minHeight: 420)
         .sheet(item: $workspace.editing) { ConnectionSheet(editing: $0) }
