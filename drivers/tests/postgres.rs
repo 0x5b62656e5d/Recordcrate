@@ -1437,3 +1437,61 @@ async fn apply_changes() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn read_only() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_schema(server, |server, schema| async move {
+        let state: State = State::default();
+        let mut params: Value = connect_params(&server, &server.database, server.mode);
+        params["read_only"] = json!(true);
+        call(&state, "connect", params).await.expect("connect");
+        let db: &str = &server.database;
+
+        let err: String = apply(
+            &state,
+            db,
+            &schema,
+            "items",
+            json!([{ "op": "delete", "match": { "id": "1" } }]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "This connection is read-only");
+
+        for session in [Some("a"), None] {
+            let err: String = execute(
+                &state,
+                db,
+                session,
+                &format!("INSERT INTO {schema}.items VALUES (100, 'nope')"),
+                10,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, "cannot execute INSERT in a read-only transaction");
+
+            let select: Value = execute(
+                &state,
+                db,
+                session,
+                &format!("SELECT count(*) FROM {schema}.items"),
+                10,
+            )
+            .await
+            .unwrap();
+            assert_eq!(select["rows"], json!([["25"]]));
+        }
+
+        let page: Value = call(&state, "browse", browse(db, &schema, "items", json!({})))
+            .await
+            .unwrap();
+        assert_eq!(page["total"]["count"], 25);
+    })
+    .await;
+}

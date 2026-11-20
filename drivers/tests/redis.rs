@@ -573,3 +573,50 @@ async fn apply_unsupported() {
     .unwrap_err();
     assert_eq!(err, "Redis key editing isn't supported yet");
 }
+
+#[tokio::test]
+async fn read_only() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_keys(server, |server, prefix| async move {
+        let state: State = State::default();
+        let mut params: Value = connect_params(&server, "disable");
+        params["read_only"] = json!(true);
+        call(&state, "connect", params).await.expect("connect");
+        let db: String = format!("db{}", server.database);
+
+        for command in [
+            format!("SET {prefix}string changed"),
+            format!("set {prefix}fresh 1"),
+            format!("DEL {prefix}string"),
+            format!("XGROUP CREATE {prefix}stream readers $"),
+        ] {
+            let err: String = execute(&state, &db, &command, 10).await.unwrap_err();
+            assert_eq!(err, "This connection is read-only", "{}", command);
+        }
+
+        let get: Value = execute(&state, &db, &format!("GET {prefix}string"), 10)
+            .await
+            .unwrap();
+        assert_eq!(get["rows"], json!([["hello"]]));
+        let encoding: Value = execute(&state, &db, &format!("OBJECT ENCODING {prefix}list"), 10)
+            .await
+            .unwrap();
+        assert_eq!(encoding["rows"].as_array().unwrap().len(), 1);
+        let err: String = execute(&state, &db, "NOPE x", 10).await.unwrap_err();
+        assert!(err.starts_with("ERR unknown command"), "{}", err);
+
+        let writable: State = State::default();
+        call(&writable, "connect", connect_params(&server, "disable"))
+            .await
+            .expect("connect");
+        let fresh: Value = execute(&writable, &db, &format!("EXISTS {prefix}fresh"), 10)
+            .await
+            .unwrap();
+        assert_eq!(fresh["rows"], json!([["0"]]));
+    })
+    .await;
+}

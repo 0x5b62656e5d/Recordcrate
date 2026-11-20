@@ -802,3 +802,36 @@ async fn apply_changes() {
     assert_eq!(column(&page, 0, "name"), "uno");
     assert_eq!(page["total"]["count"], 3);
 }
+
+#[tokio::test]
+async fn read_only() {
+    let scratch: Scratch = scratch();
+    let state: State = State::default();
+    call(
+        &state,
+        "connect",
+        json!({ "engine": "sqlite", "path": scratch.path.to_str().unwrap(), "read_only": true }),
+    )
+    .await
+    .expect("connect");
+
+    let err: String = apply(
+        &state,
+        "items",
+        json!([{ "op": "delete", "match": { "id": "1" } }]),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, "This connection is read-only");
+
+    let err: String = execute(&state, "w", "INSERT INTO items (name) VALUES ('nope')", 10)
+        .await
+        .unwrap_err();
+    assert!(err.contains("readonly database"), "{}", err);
+
+    let select: Value = execute(&state, "r", "SELECT count(*) AS n FROM items", 10)
+        .await
+        .unwrap();
+    assert_eq!(select["rows"], json!([["25"]]));
+}
