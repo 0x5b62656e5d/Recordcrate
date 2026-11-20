@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import Observation
 import RecordcrateKit
 
@@ -12,6 +12,7 @@ import RecordcrateKit
     var error: String?
     var duration: Duration?
 
+    @ObservationIgnored var scroll = CGPoint.zero
     @ObservationIgnored private let process: DriverProcess
 
     init(id: Node, kind: DatabaseObject.Kind?, process: DriverProcess) {
