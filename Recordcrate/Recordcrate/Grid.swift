@@ -112,10 +112,16 @@ struct Grid: NSViewRepresentable {
             guard let page, !table.selectedRowIndexes.isEmpty else { return }
             let columns = table.tableColumns.compactMap { Int($0.identifier.rawValue) }
             let text = table.selectedRowIndexes.map { row in
-                columns.map { page.rows[row][$0] ?? "" }.joined(separator: "\t")
+                columns.map { Self.field(page.rows[row][$0]) }.joined(separator: "\t")
             }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text.joined(separator: "\n"), forType: .string)
+        }
+
+        private static func field(_ value: String?) -> String {
+            guard let value else { return "" }
+            guard value.rangeOfCharacter(from: CharacterSet(charactersIn: "\t\n\r\"")) != nil else { return value }
+            return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""
         }
 
         private func rebuild(_ table: NSTableView) {
