@@ -56,6 +56,7 @@ struct Editing: Identifiable {
     var askingPassword: SavedConnection?
     var deleting: SavedConnection?
     var queries = 0
+    let history = QueryHistory()
 
     var selection: Node? {
         didSet {
@@ -168,10 +169,10 @@ struct Editing: Identifiable {
         current = ref
     }
 
-    func newQuery() {
-        guard let ref = target, let process = processes[ref.connection], let connection = connection(ref.connection) else { return }
+    func newQuery(_ text: String = "", on ref: DatabaseRef? = nil) {
+        guard let ref = ref ?? target, let process = processes[ref.connection], let connection = connection(ref.connection) else { return }
         queries += 1
-        let tab = QueryTab(connection: ref.connection, database: ref.database, number: queries, dialect: Dialect(engine: connection.engine), process: process)
+        let tab = QueryTab(connection: ref.connection, database: ref.database, number: queries, dialect: Dialect(engine: connection.engine), text: text, process: process, history: history)
         tabs.append(.query(tab))
         selection = tab.id
     }

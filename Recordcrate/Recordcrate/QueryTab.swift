@@ -22,17 +22,19 @@ import RecordcrateKit
 
     @ObservationIgnored let editor: Editor
     @ObservationIgnored private let process: DriverProcess
+    @ObservationIgnored private let history: QueryHistory
     @ObservationIgnored private var running: String?
     @ObservationIgnored private var stopped = false
 
-    init(connection: UUID, database: String, number: Int, dialect: Dialect, process: DriverProcess) {
+    init(connection: UUID, database: String, number: Int, dialect: Dialect, text: String, process: DriverProcess, history: QueryHistory) {
         let session = UUID()
         id = .query(connection, session)
         self.session = session.uuidString
         self.number = number
         self.database = database
         self.process = process
-        editor = Editor(dialect: dialect)
+        self.history = history
+        editor = Editor(dialect: dialect, string: text)
     }
 
     var name: String {
@@ -107,21 +109,29 @@ import RecordcrateKit
     private func execute(_ statement: String) async -> Bool {
         let queryId = UUID().uuidString
         running = queryId
+        let database = database
         let start = ContinuousClock.now
+        func record(_ outcome: HistoryEntry.Outcome) {
+            history.record(HistoryEntry(connection: id.connection, database: database, statement: statement, duration: .now - start, outcome: outcome))
+        }
 
         do {
             let result = try await process.execute(ExecuteRequest(database: database, session: session, queryId: queryId, statement: statement, limit: Self.limit))
             let duration = ContinuousClock.now - start
             if !result.columns.isEmpty {
                 results.append(ResultSet(result, number: results.count + 1, duration: duration))
+                record(.rows(count: result.rows.count, truncated: result.truncated))
             } else if let affected = result.affected {
                 messages.append(Message(text: "\(plural(affected, "row")) affected · \(milliseconds(duration))"))
+                record(.affected(affected))
             } else {
                 messages.append(Message(text: "\(summary(statement)) · \(milliseconds(duration))"))
+                record(.done)
             }
             return true
         } catch {
             messages.append(Message(text: error.localizedDescription, statement: snippet(statement), isError: true))
+            record(.error(error.localizedDescription))
             return false
         }
     }

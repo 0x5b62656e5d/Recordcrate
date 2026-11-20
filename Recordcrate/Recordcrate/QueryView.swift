@@ -4,6 +4,8 @@ import SwiftUI
 struct QueryView: View {
     let tab: QueryTab
 
+    @State private var isShowingHistory = false
+
     var body: some View {
         VStack(spacing: 0) {
             toolbar
@@ -43,6 +45,12 @@ struct QueryView: View {
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
             }
+            Button("History", systemImage: "clock.arrow.circlepath") { isShowingHistory.toggle() }
+                .labelStyle(.iconOnly)
+                .help("History")
+                .popover(isPresented: $isShowingHistory, arrowEdge: .bottom) {
+                    HistoryView(tab: tab) { isShowingHistory = false }
+                }
         }
         .labelStyle(.titleAndIcon)
         .buttonStyle(.borderless)
