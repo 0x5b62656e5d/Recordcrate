@@ -28,7 +28,7 @@ enum Tab: Identifiable {
     }
 }
 
-@Observable final class BrowseTab: Identifiable {
+@Observable final class BrowseTab: Identifiable, GridSource {
     enum Mode {
         case data, json
     }
@@ -57,6 +57,14 @@ enum Tab: Identifiable {
 
     var name: String {
         if case .object(_, _, _, let name) = id { name } else { id.database ?? "" }
+    }
+
+    var columns: [Page.Column] {
+        page?.columns ?? []
+    }
+
+    var rows: [[String?]] {
+        page?.rows ?? []
     }
 
     var schema: String? {

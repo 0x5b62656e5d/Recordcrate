@@ -2,8 +2,17 @@ import AppKit
 import RecordcrateKit
 import SwiftUI
 
+protocol GridSource: AnyObject {
+    var columns: [Page.Column] { get }
+    var rows: [[String?]] { get }
+    var offset: Int { get }
+    var sort: Sort? { get }
+    var scroll: CGPoint { get set }
+    func toggleSort(_ column: String)
+}
+
 struct Grid: NSViewRepresentable {
-    let tab: BrowseTab
+    let source: any GridSource
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -31,7 +40,7 @@ struct Grid: NSViewRepresentable {
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
-        context.coordinator.show(tab, in: scroll)
+        context.coordinator.show(source, in: scroll)
     }
 
     final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
@@ -40,35 +49,37 @@ struct Grid: NSViewRepresentable {
         private static let nullFont = NSFont(descriptor: font.fontDescriptor.withSymbolicTraits(.italic), size: 12) ?? font
         private static let characterWidth = "0".size(withAttributes: [.font: font]).width
 
-        private var tab: BrowseTab?
-        private var page: Page?
+        private var source: (any GridSource)?
+        private var columns: [Page.Column] = []
+        private var rows: [[String?]] = []
         private var offset = 0
 
-        func show(_ tab: BrowseTab, in scroll: NSScrollView) {
+        func show(_ source: any GridSource, in scroll: NSScrollView) {
             guard let table = scroll.documentView as? NSTableView else { return }
-            let switched = self.tab !== tab
+            let switched = self.source !== source
             if switched {
-                self.tab?.scroll = scroll.contentView.bounds.origin
-                self.tab = tab
+                self.source?.scroll = scroll.contentView.bounds.origin
+                self.source = source
             }
 
-            let columnsChanged = switched || tab.page?.columns != page?.columns
-            let rowsChanged = switched || tab.page?.rows != page?.rows
-            page = tab.page
+            let columnsChanged = switched || source.columns != columns
+            let rowsChanged = switched || source.rows != rows
+            columns = source.columns
+            rows = source.rows
             if columnsChanged { rebuild(table) }
 
-            let indicator = tab.sort.flatMap { NSImage(named: $0.descending ? "NSDescendingSortIndicator" : "NSAscendingSortIndicator") }
+            let indicator = source.sort.flatMap { NSImage(named: $0.descending ? "NSDescendingSortIndicator" : "NSAscendingSortIndicator") }
             for column in table.tableColumns {
-                table.setIndicatorImage(name(of: column) == tab.sort?.column ? indicator : nil, in: column)
+                table.setIndicatorImage(name(of: column) == source.sort?.column ? indicator : nil, in: column)
             }
             guard rowsChanged else { return }
 
-            offset = tab.offset
+            offset = source.offset
             table.reloadData()
             table.deselectAll(nil)
-            table.tableColumns.first?.width = width(String(offset + (page?.rows.count ?? 0)).count)
+            table.tableColumns.first?.width = width(String(offset + rows.count).count)
             if switched {
-                scroll.contentView.scroll(to: tab.scroll)
+                scroll.contentView.scroll(to: source.scroll)
                 scroll.reflectScrolledClipView(scroll.contentView)
             } else {
                 table.scrollRowToVisible(0)
@@ -76,11 +87,11 @@ struct Grid: NSViewRepresentable {
         }
 
         func numberOfRows(in tableView: NSTableView) -> Int {
-            page?.rows.count ?? 0
+            rows.count
         }
 
         func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-            guard let tableColumn, let page else { return nil }
+            guard let tableColumn else { return nil }
             let cell = tableView.makeView(withIdentifier: Cell.identifier, owner: nil) as? Cell ?? Cell()
             guard let field = cell.textField else { return cell }
 
@@ -90,18 +101,18 @@ struct Grid: NSViewRepresentable {
                 field.textColor = .secondaryLabelColor
                 field.alignment = .right
             } else if let index = Int(tableColumn.identifier.rawValue) {
-                let value = page.rows[row][index]
+                let value = rows[row][index]
                 field.stringValue = value?.components(separatedBy: .newlines).joined(separator: " ") ?? "NULL"
                 field.font = value == nil ? Self.nullFont : Self.font
                 field.textColor = value == nil ? .tertiaryLabelColor : .labelColor
-                field.alignment = [.integer, .float, .decimal].contains(page.columns[index].kind) ? .right : .left
+                field.alignment = [.integer, .float, .decimal].contains(columns[index].kind) ? .right : .left
             }
             return cell
         }
 
         func tableView(_ tableView: NSTableView, didClick tableColumn: NSTableColumn) {
             guard let name = name(of: tableColumn) else { return }
-            tab?.toggleSort(name)
+            source?.toggleSort(name)
         }
 
         func tableView(_ tableView: NSTableView, shouldReorderColumn columnIndex: Int, toColumn newColumnIndex: Int) -> Bool {
@@ -109,10 +120,10 @@ struct Grid: NSViewRepresentable {
         }
 
         func copy(from table: NSTableView) {
-            guard let page, !table.selectedRowIndexes.isEmpty else { return }
+            guard !table.selectedRowIndexes.isEmpty else { return }
             let columns = table.tableColumns.compactMap { Int($0.identifier.rawValue) }
             let text = table.selectedRowIndexes.map { row in
-                columns.map { Self.field(page.rows[row][$0]) }.joined(separator: "\t")
+                columns.map { Self.field(rows[row][$0]) }.joined(separator: "\t")
             }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text.joined(separator: "\n"), forType: .string)
@@ -133,21 +144,21 @@ struct Grid: NSViewRepresentable {
             number.resizingMask = []
             table.addTableColumn(number)
 
-            for (index, column) in (page?.columns ?? []).enumerated() {
+            for (index, column) in columns.enumerated() {
                 let header = NSMutableAttributedString(string: column.name, attributes: [.foregroundColor: NSColor.labelColor])
                 header.append(NSAttributedString(string: "  \(column.type)", attributes: [.foregroundColor: NSColor.secondaryLabelColor]))
                 header.addAttribute(.font, value: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize), range: NSRange(location: 0, length: header.length))
 
                 let tableColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(String(index)))
                 tableColumn.headerCell.attributedStringValue = header
-                let longest = page?.rows.prefix(50).map { $0[index]?.count ?? 4 }.max() ?? 0
+                let longest = rows.prefix(50).map { $0[index]?.count ?? 4 }.max() ?? 0
                 tableColumn.width = min(320, max(header.size().width + 32, width(longest)))
                 table.addTableColumn(tableColumn)
             }
         }
 
         private func name(of column: NSTableColumn) -> String? {
-            Int(column.identifier.rawValue).flatMap { page?.columns[$0].name }
+            Int(column.identifier.rawValue).map { columns[$0].name }
         }
 
         private func width(_ characters: Int) -> CGFloat {

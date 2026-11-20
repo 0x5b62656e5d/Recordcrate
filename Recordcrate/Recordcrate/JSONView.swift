@@ -3,7 +3,8 @@ import RecordcrateKit
 import SwiftUI
 
 struct JSONView: NSViewRepresentable {
-    let page: Page
+    let columns: [Page.Column]
+    let rows: [[String?]]
 
     private static let encoder = {
         let encoder = JSONEncoder()
@@ -11,9 +12,9 @@ struct JSONView: NSViewRepresentable {
         return encoder
     }()
 
-    static func json(_ page: Page) -> String {
-        let objects = page.rows.map { row in
-            let fields = zip(page.columns, row).map { column, value in
+    static func json(columns: [Page.Column], rows: [[String?]]) -> String {
+        let objects = rows.map { row in
+            let fields = zip(columns, row).map { column, value in
                 "    \(string(column.name)): \(literal(value, kind: column.kind))"
             }
             return "  {\n" + fields.joined(separator: ",\n") + "\n  }"
@@ -46,7 +47,7 @@ struct JSONView: NSViewRepresentable {
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let text = scroll.documentView as? NSTextView else { return }
-        let json = Self.json(page)
+        let json = Self.json(columns: columns, rows: rows)
         if text.string != json { text.string = json }
     }
 }

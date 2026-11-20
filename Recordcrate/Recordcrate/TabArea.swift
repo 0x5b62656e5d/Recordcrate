@@ -57,9 +57,9 @@ struct TabArea: View {
     }
 
     private func content(_ tab: BrowseTab) -> some View {
-        Grid(tab: tab)
+        Grid(source: tab)
             .overlay {
-                if tab.mode == .json, let page = tab.page { JSONView(page: page) }
+                if tab.mode == .json, tab.page != nil { JSONView(columns: tab.columns, rows: tab.rows) }
             }
             .overlay {
                 if let error = tab.error {
@@ -90,10 +90,10 @@ struct TabArea: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .fixedSize()
-            if tab.mode == .json, let page = tab.page {
+            if tab.mode == .json, tab.page != nil {
                 Button("Copy", systemImage: "doc.on.doc") {
                     NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(JSONView.json(page), forType: .string)
+                    NSPasteboard.general.setString(JSONView.json(columns: tab.columns, rows: tab.rows), forType: .string)
                 }
                 .labelStyle(.titleAndIcon)
             }
