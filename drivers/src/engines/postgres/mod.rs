@@ -27,6 +27,7 @@ const APPLICATION_NAME: &str = "Recordcrate";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const COUNTED_COMMANDS: [&str; 6] = ["COPY", "DELETE", "INSERT", "MERGE", "UPDATE", "WITH"];
 pub const DEFAULT_PORT: u16 = 5432;
+const DEFAULT_SCHEMA: &str = "public";
 const DRAIN_GRACE: Duration = Duration::from_millis(100);
 const EXACT_COUNT_THRESHOLD: f32 = 1_000_000.0;
 const UNKNOWN_TYPE: &str = "unknown";
@@ -89,6 +90,14 @@ const DIALECT: Dialect = Dialect {
     placeholder,
     target,
 };
+
+const SIMILAR_SQL: &str = "SELECT n.nspname, c.relname \
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+    WHERE lower(c.relname) = lower($1::text) AND c.relname::text <> $1::text \
+    AND ($2::text IS NULL OR lower(n.nspname) = lower($2::text)) \
+    AND c.relkind IN ('r', 'p', 'f', 'v', 'm') \
+    AND left(n.nspname, 3) <> 'pg_' AND n.nspname <> 'information_schema' \
+    LIMIT 2";
 
 type Key = (String, Option<String>);
 
@@ -239,10 +248,14 @@ impl Session {
         let offset: i64 = offset(&params.page)?;
         let limit: i64 = i64::from(params.limit);
 
-        let mut rows: Vec<Row> = client
-            .query(&sql, &[&(limit + 1), &offset])
-            .await
-            .map_err(db_error)?;
+        let mut rows: Vec<Row> = match client.query(&sql, &[&(limit + 1), &offset]).await {
+            Ok(rows) => rows,
+            Err(err) => {
+                let hint: String = hint(client, &err).await;
+
+                return Err(format!("{}{}", db_error(err), hint).into());
+            }
+        };
         let next_page: Option<String> = if rows.len() > params.limit as usize {
             Some((offset + limit).to_string())
         } else {
@@ -383,16 +396,19 @@ impl Session {
         self.queries
             .start(&params.query_id, client.cancel_token())?;
 
-        match self.stream(client, params, &described).await {
-            Ok(outcome) => Ok(outcome),
+        let failure: tokio_postgres::Error = match self.stream(client, params, &described).await {
+            Ok(outcome) => return Ok(outcome),
             Err(err) if err.code() == Some(&SqlState::IN_FAILED_SQL_TRANSACTION) => {
                 match prepared {
-                    Err(prepared) => Err(statement_error(prepared)),
-                    Ok(_) => Err(statement_error(err)),
+                    Err(prepared) => prepared,
+                    Ok(_) => err,
                 }
             }
-            Err(err) => Err(statement_error(err)),
-        }
+            Err(err) => err,
+        };
+        let hint: String = hint(client, &failure).await;
+
+        Err(format!("{}{}", statement_error(failure), hint).into())
     }
 
     async fn stream(
@@ -756,6 +772,47 @@ fn copies_to_client(statement: &str) -> bool {
     let upper: String = statement.to_ascii_uppercase();
 
     keyword(statement) == "COPY" && (upper.contains("STDIN") || upper.contains("STDOUT"))
+}
+
+async fn hint(client: &Client, err: &tokio_postgres::Error) -> String {
+    let message: &str = match err.as_db_error() {
+        Some(db) if db.code() == &SqlState::UNDEFINED_TABLE => db.message(),
+        _ => return String::new(),
+    };
+    let quoted: &str = match message
+        .split_once('"')
+        .and_then(|(_, rest)| rest.rsplit_once('"'))
+    {
+        Some((quoted, _)) => quoted,
+        None => return String::new(),
+    };
+    let (schema, name) = match quoted.split_once('.') {
+        Some((schema, name)) => (Some(schema), name),
+        None => (None, quoted),
+    };
+
+    let rows: Vec<Row> = match client.query(SIMILAR_SQL, &[&name, &schema]).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            log::debug!("Could not look for similar names: {}", err);
+
+            return String::new();
+        }
+    };
+    let (schema, name): (String, String) = match rows.as_slice() {
+        [row] => (row.get(0), row.get(1)),
+        _ => return String::new(),
+    };
+    let target: String = if schema == DEFAULT_SCHEMA {
+        quote(&name)
+    } else {
+        format!("{}.{}", quote(&schema), quote(&name))
+    };
+
+    format!(
+        " Did you mean {}? Postgres lowercases names that aren't in double quotes.",
+        target
+    )
 }
 
 fn statement_error(err: tokio_postgres::Error) -> Error {
