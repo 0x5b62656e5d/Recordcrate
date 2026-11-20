@@ -208,6 +208,13 @@ struct Grid: NSViewRepresentable {
             let rows = table.selectedRowIndexes.contains(row) ? table.selectedRowIndexes : [row]
             let index = column > 0 && column < table.numberOfColumns ? Int(table.tableColumns[column].identifier.rawValue) : nil
 
+            if let tab, !tab.isKeys, let index, row < self.rows.count {
+                let column = columns[index]
+                let value = self.rows[row][index]
+                menu.addItem(Action.item("Filter by This Value") { tab.addFilter(Formats.condition(column, value, equal: true)) })
+                menu.addItem(Action.item("Exclude This Value") { tab.addFilter(Formats.condition(column, value, equal: false)) })
+                menu.addItem(.separator())
+            }
             if let tab, tab.isEditable {
                 let live = rows.filter { tab.status($0) != .deleted }
                 if let index, !live.isEmpty {
@@ -218,7 +225,7 @@ struct Grid: NSViewRepresentable {
                         menu.addItem(Action.item("Set DEFAULT") { live.forEach { tab.stage(.default, row: $0, column: index) } })
                     }
                 }
-                if menu.numberOfItems > 0 { menu.addItem(.separator()) }
+                if menu.items.last?.isSeparatorItem == false { menu.addItem(.separator()) }
                 menu.addItem(Action.item("Duplicate Row", key: "d", modifiers: .command) { tab.duplicate(rows) })
                 menu.addItem(Action.item("Delete Row", key: "\u{8}") { tab.delete(rows) })
                 let revert = Action.item("Revert Row") { tab.revert(rows) }

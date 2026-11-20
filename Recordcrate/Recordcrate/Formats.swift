@@ -22,6 +22,11 @@ enum Formats {
         "\"" + name.replacingOccurrences(of: "\"", with: "\"\"") + "\""
     }
 
+    static func condition(_ column: Page.Column, _ value: String?, equal: Bool) -> String {
+        guard let value else { return identifier(column.name) + (equal ? " IS NULL" : " IS NOT NULL") }
+        return identifier(column.name) + (equal ? " = " : " <> ") + literal(value, kind: column.kind)
+    }
+
     static func literal(_ value: String, kind: Page.Column.Kind) -> String {
         let isNumber = [.integer, .float, .decimal].contains(kind) && value.wholeMatch(of: #/-?\d+(\.\d+)?([eE][+-]?\d+)?/#) != nil
         let isBoolean = kind == .boolean && (value == "true" || value == "false")

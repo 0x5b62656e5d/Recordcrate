@@ -27,8 +27,10 @@ struct TabArea: View {
     @ViewBuilder private func browse(_ tab: BrowseTab) -> some View {
         if tab.isKeys {
             filterField(tab)
-            Divider()
+        } else {
+            filterBar(tab)
         }
+        Divider()
         content(tab)
             .sheet(isPresented: Binding { tab.preview != nil } set: { if !$0 { tab.preview = nil } }) {
                 preview(tab)
@@ -54,6 +56,28 @@ struct TabArea: View {
                 .textFieldStyle(.plain)
                 .font(.system(size: 12, design: .monospaced))
                 .onSubmit { tab.reload() }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 30)
+    }
+
+    private func filterBar(_ tab: BrowseTab) -> some View {
+        @Bindable var tab = tab
+
+        return HStack {
+            Image(systemName: "line.3.horizontal.decrease")
+                .foregroundStyle(tab.filter.isEmpty ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tint))
+            TextField("Filter", text: $tab.filterText, prompt: Text("WHERE …"))
+                .textFieldStyle(.plain)
+                .font(.system(size: 12, design: .monospaced))
+                .onSubmit { tab.reload(filter: tab.filterText) }
+                .onExitCommand { tab.clearFilter() }
+            if !tab.filter.isEmpty || !tab.filterText.isEmpty {
+                Button("Clear Filter", systemImage: "xmark.circle.fill") { tab.clearFilter() }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+            }
         }
         .padding(.horizontal, 10)
         .frame(height: 30)

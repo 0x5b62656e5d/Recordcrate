@@ -66,6 +66,7 @@ enum Tab: Identifiable {
     var pages: [(token: String?, offset: Int)] = [(nil, 0)]
     var sort: Sort?
     var filter = ""
+    var filterText = ""
     var mode = Mode.data
     var isLoading = false
     var error: String?
@@ -342,12 +343,25 @@ enum Tab: Identifiable {
         }
     }
 
-    func reload() {
+    func reload(filter: String? = nil) {
         guard !isLoading else { return }
         leave { [self] in
+            if let filter {
+                self.filter = filter
+                filterText = filter
+            }
             pages = [(nil, 0)]
             Task { await load() }
         }
+    }
+
+    func addFilter(_ condition: String) {
+        let current = filter.contains(/(?i)\bor\b/) ? "(\(filter))" : filter
+        reload(filter: filter.isEmpty ? condition : "\(current) AND \(condition)")
+    }
+
+    func clearFilter() {
+        if filter.isEmpty { filterText = "" } else { reload(filter: "") }
     }
 
     func refetch() {
