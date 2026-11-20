@@ -1,0 +1,391 @@
+use drivers::handler::{self, State};
+use redis::aio::MultiplexedConnection;
+use redis::{AsyncCommands, Client, ConnectionAddr, ConnectionInfo, IntoConnectionInfo};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::Arc;
+
+const PAGED_KEYS: usize = 23;
+
+struct Server {
+    database: i64,
+    host: String,
+    password: Option<String>,
+    port: u16,
+    url: String,
+    user: Option<String>,
+}
+
+fn server() -> Option<Server> {
+    dotenv::dotenv().ok();
+    let url: String = match std::env::var("REDIS_URL") {
+        Ok(url) => url,
+        Err(_) => {
+            println!("skipping: REDIS_URL is not set");
+
+            return None;
+        }
+    };
+
+    let info: ConnectionInfo = url
+        .as_str()
+        .into_connection_info()
+        .expect("REDIS_URL is not a valid URL");
+    let (host, port) = match info.addr() {
+        ConnectionAddr::Tcp(host, port) => (host.clone(), *port),
+        _ => panic!("REDIS_URL needs a plain TCP address"),
+    };
+    assert!(
+        host != "localhost" && !host.starts_with("127.") && host != "::1",
+        "refusing to test against a local server"
+    );
+
+    Some(Server {
+        database: info.redis_settings().db(),
+        host,
+        password: info.redis_settings().password().map(str::to_string),
+        port,
+        user: info.redis_settings().username().map(str::to_string),
+        url,
+    })
+}
+
+fn connect_params(server: &Server, mode: &str) -> Value {
+    json!({
+        "engine": "redis",
+        "host": server.host,
+        "port": server.port,
+        "user": server.user,
+        "password": server.password,
+        "database": format!("db{}", server.database),
+        "path": null,
+        "tls": { "mode": mode, "ca_file": null, "cert_file": null, "key_file": null },
+    })
+}
+
+async fn call(state: &State, method: &str, params: Value) -> Result<Value, String> {
+    match handler::handle(Arc::clone(state), method.to_string(), Some(params)).await {
+        Some(Ok(value)) => Ok(value),
+        Some(Err(err)) => Err(err.to_string()),
+        None => panic!("unknown method {}", method),
+    }
+}
+
+fn browse(database: &str, filter: Option<&str>, limit: usize, page: Value) -> Value {
+    json!({
+        "database": database,
+        "schema": null,
+        "object": null,
+        "sort": [],
+        "filter": filter,
+        "limit": limit,
+        "page": page,
+    })
+}
+
+async fn cleanup(connection: &mut MultiplexedConnection, prefix: &str) {
+    let pattern: String = format!("{}*", prefix);
+    let mut cursor: u64 = 0;
+    loop {
+        let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
+            .arg(cursor)
+            .arg("MATCH")
+            .arg(&pattern)
+            .arg("COUNT")
+            .arg(1000)
+            .query_async(connection)
+            .await
+            .expect("scan for cleanup");
+        if !keys.is_empty() {
+            let _: () = connection.del(keys).await.expect("delete test keys");
+        }
+        cursor = next;
+        if cursor == 0 {
+            break;
+        }
+    }
+}
+
+async fn with_keys<F, Fut>(server: Server, body: F)
+where
+    F: FnOnce(Arc<Server>, String) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let prefix: String = format!(
+        "recordcrate-test:{:016x}:",
+        RandomState::new().build_hasher().finish()
+    );
+    let client: Client = Client::open(server.url.as_str()).expect("client");
+    let mut connection: MultiplexedConnection = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("setup connection");
+
+    let outcome = tokio::spawn({
+        let mut connection: MultiplexedConnection = connection.clone();
+        let prefix: String = prefix.clone();
+        let server: Arc<Server> = Arc::new(server);
+        async move {
+            let mut pipe = redis::pipe();
+            pipe.set(format!("{prefix}string"), "hello")
+                .set(format!("{prefix}long"), "x".repeat(500))
+                .rpush(format!("{prefix}list"), (1..=10).collect::<Vec<i32>>())
+                .hset_multiple(format!("{prefix}hash"), &[("a", "1")])
+                .sadd(format!("{prefix}set"), "only")
+                .zadd(format!("{prefix}zset"), "low", 1)
+                .zadd(format!("{prefix}zset"), "high", 2.5)
+                .set_ex(format!("{prefix}expiring"), "soon", 1000)
+                .cmd("XADD")
+                .arg(format!("{prefix}stream"))
+                .arg("*")
+                .arg("field")
+                .arg("value");
+            for index in 0..PAGED_KEYS {
+                pipe.set(format!("{prefix}page:{index:02}"), index);
+            }
+            let _: () = pipe.query_async(&mut connection).await.expect("setup keys");
+
+            body(server, prefix).await
+        }
+    })
+    .await;
+
+    cleanup(&mut connection, &prefix).await;
+    if let Err(err) = outcome {
+        std::panic::resume_unwind(err.into_panic());
+    }
+}
+
+#[tokio::test]
+async fn not_connected() {
+    let state: State = State::default();
+    let err: String = call(&state, "browse", browse("db0", None, 10, Value::Null))
+        .await
+        .unwrap_err();
+    assert_eq!(err, "Not connected");
+}
+
+#[tokio::test]
+async fn catalog() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_keys(server, |server, _prefix| async move {
+        let state: State = State::default();
+        let result: Value = call(&state, "connect", connect_params(&server, "disable"))
+            .await
+            .expect("connect");
+        assert!(result["server"].as_str().unwrap().starts_with("Redis "));
+        assert_eq!(result["database"], format!("db{}", server.database));
+
+        let databases: Value = call(&state, "databases", json!({})).await.unwrap();
+        let databases: &Vec<Value> = databases.as_array().unwrap();
+        assert_eq!(databases[0], json!({ "name": "db0" }));
+        assert!(databases.contains(&json!({ "name": format!("db{}", server.database) })));
+
+        let objects: Value = call(
+            &state,
+            "objects",
+            json!({ "database": "db0", "schema": null }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(objects, json!([]));
+
+        let err: String = call(&state, "schemas", json!({ "database": "db0" }))
+            .await
+            .unwrap_err();
+        assert_eq!(err, "Redis has no schemas");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn paging() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_keys(server, |server, prefix| async move {
+        let state: State = State::default();
+        call(&state, "connect", connect_params(&server, "disable"))
+            .await
+            .expect("connect");
+        let database: String = format!("db{}", server.database);
+        let filter: String = format!("{prefix}page:*");
+
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut page: Value = Value::Null;
+        let mut pages: usize = 0;
+        loop {
+            let result: Value = call(&state, "browse", browse(&database, Some(&filter), 5, page))
+                .await
+                .unwrap();
+            let rows: &Vec<Value> = result["rows"].as_array().unwrap();
+            assert!(rows.len() <= 5, "page has {} rows", rows.len());
+            assert_eq!(result["total"], Value::Null);
+            for row in rows {
+                assert!(
+                    seen.insert(row[0].as_str().unwrap().to_string()),
+                    "duplicate key"
+                );
+                assert_eq!(row[1], "string");
+            }
+            pages += 1;
+            assert!(pages < 100, "paging never ended");
+            page = result["next_page"].clone();
+            if page.is_null() {
+                break;
+            }
+        }
+        assert_eq!(seen.len(), PAGED_KEYS);
+        assert!(pages >= 5);
+
+        let unfiltered: Value = call(&state, "browse", browse(&database, None, 1, Value::Null))
+            .await
+            .unwrap();
+        assert!(unfiltered["rows"].as_array().unwrap().len() <= 1);
+        assert_eq!(unfiltered["total"]["exact"], true);
+        assert!(unfiltered["total"]["count"].as_i64().unwrap() >= 31);
+
+        let err: String = call(
+            &state,
+            "browse",
+            json!({
+                "database": database,
+                "schema": null,
+                "object": null,
+                "sort": [{ "column": "key", "descending": false }],
+                "filter": null,
+                "limit": 10,
+                "page": null,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Redis keys can't be sorted");
+
+        let err: String = call(&state, "browse", browse(&database, None, 10, json!("nope")))
+            .await
+            .unwrap_err();
+        assert_eq!(err, "Invalid page: nope");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn previews() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_keys(server, |server, prefix| async move {
+        let state: State = State::default();
+        call(&state, "connect", connect_params(&server, "disable"))
+            .await
+            .expect("connect");
+        let database: String = format!("db{}", server.database);
+        let filter: String = format!("{prefix}*");
+
+        let mut rows: Vec<Value> = Vec::new();
+        let mut page: Value = Value::Null;
+        loop {
+            let result: Value = call(
+                &state,
+                "browse",
+                browse(&database, Some(&filter), 100, page),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                result["columns"],
+                json!([
+                    { "name": "key", "type": "text", "kind": "text" },
+                    { "name": "type", "type": "text", "kind": "text" },
+                    { "name": "ttl", "type": "integer", "kind": "integer" },
+                    { "name": "value", "type": "text", "kind": "text" },
+                ])
+            );
+            rows.extend(result["rows"].as_array().unwrap().iter().cloned());
+            page = result["next_page"].clone();
+            if page.is_null() {
+                break;
+            }
+        }
+        assert_eq!(rows.len(), PAGED_KEYS + 8);
+
+        let row = |name: &str| -> Value {
+            rows.iter()
+                .find(|row| row[0] == format!("{prefix}{name}"))
+                .unwrap_or_else(|| panic!("missing {}", name))
+                .clone()
+        };
+        assert_eq!(
+            row("string"),
+            json!([format!("{prefix}string"), "string", null, "hello"])
+        );
+        let long: Value = row("long");
+        assert_eq!(long[3], format!("{}…", "x".repeat(200)));
+        assert_eq!(row("list")[3], "1, 2, 3, 4, 5, …");
+        assert_eq!(row("hash")[3], "a=1");
+        assert_eq!(row("set")[3], "only");
+        assert_eq!(row("zset")[3], "low (1), high (2.5)");
+        assert_eq!(row("stream")[1], "stream");
+        assert_eq!(row("stream")[3], "stream");
+        let ttl: i64 = row("expiring")[2].as_str().unwrap().parse().unwrap();
+        assert!(ttl > 900 && ttl <= 1000);
+
+        let other: Value = call(
+            &state,
+            "browse",
+            browse("db1", Some(&filter), 10, Value::Null),
+        )
+        .await
+        .unwrap();
+        assert_eq!(other["rows"], json!([]));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn tls_modes() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    let state: State = State::default();
+    let preferred: Result<Value, String> =
+        call(&state, "connect", connect_params(&server, "prefer")).await;
+    assert!(preferred.is_ok(), "prefer failed: {:?}", preferred);
+
+    let required: Result<Value, String> =
+        call(&state, "connect", connect_params(&server, "require")).await;
+    println!(
+        "require: {:?}",
+        required.map(|result| result["server"].clone())
+    );
+}
+
+#[tokio::test]
+async fn bad_password() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    let mut params: Value = connect_params(&server, "disable");
+    params["password"] = json!("definitely wrong");
+    let err: String = call(&State::default(), "connect", params)
+        .await
+        .unwrap_err();
+    println!("bad password: {}", err);
+    assert!(err.starts_with("Password authentication failed"), "{}", err);
+    assert!(!err.contains("AuthenticationFailed"), "{}", err);
+}
