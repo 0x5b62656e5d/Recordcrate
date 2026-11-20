@@ -1,4 +1,5 @@
 pub mod postgres;
+pub mod redis;
 pub mod sqlite;
 
 use crate::Error;
@@ -9,6 +10,7 @@ pub const MAX_LIMIT: u32 = 10_000;
 
 pub enum Session {
     Postgres(postgres::Session),
+    Redis(redis::Session),
     Sqlite(sqlite::Session),
 }
 
@@ -67,6 +69,13 @@ impl Session {
 
                 Ok((Session::Postgres(session), connected))
             }
+            "redis" => {
+                let (session, connected) = redis::Session::connect(params)
+                    .await
+                    .map_err(redis::clean)?;
+
+                Ok((Session::Redis(session), connected))
+            }
             "sqlite" => {
                 let (session, connected) = sqlite::Session::connect(params).await?;
 
@@ -79,6 +88,7 @@ impl Session {
     pub async fn databases(&self) -> Result<Vec<Named>, Error> {
         match self {
             Session::Postgres(session) => session.databases().await,
+            Session::Redis(session) => session.databases().await.map_err(redis::clean),
             Session::Sqlite(session) => Ok(session.databases()),
         }
     }
@@ -86,6 +96,7 @@ impl Session {
     pub async fn schemas(&self, params: Schemas) -> Result<Vec<Named>, Error> {
         match self {
             Session::Postgres(session) => session.schemas(&params.database).await,
+            Session::Redis(_) => Err("Redis has no schemas".into()),
             Session::Sqlite(_) => Err("SQLite has no schemas".into()),
         }
     }
@@ -93,6 +104,7 @@ impl Session {
     pub async fn objects(&self, params: Objects) -> Result<Vec<Object>, Error> {
         match self {
             Session::Postgres(session) => session.objects(params).await,
+            Session::Redis(_) => Ok(Vec::new()),
             Session::Sqlite(session) => session.objects().await,
         }
     }
@@ -104,6 +116,7 @@ impl Session {
 
         match self {
             Session::Postgres(session) => session.browse(params).await,
+            Session::Redis(session) => session.browse(params).await.map_err(redis::clean),
             Session::Sqlite(session) => session.browse(params).await,
         }
     }

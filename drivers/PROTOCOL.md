@@ -155,3 +155,5 @@ Result:
 - `total` is null when counting would be expensive; `exact: false` marks an estimate.
 
 Key-value browse returns the columns `key`, `type`, `ttl` (seconds, null when the key never expires) and `value` (a short preview).
+
+Key-value databases are named `db0`, `db1`, and so on. Keys can't be sorted, so `sort` must be empty.
