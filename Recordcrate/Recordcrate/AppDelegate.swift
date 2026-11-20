@@ -20,4 +20,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updater.start()
         Task { await workspace.start() }
     }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let count = workspace.tabs.count { if case .browse(let tab) = $0 { tab.changeCount > 0 } else { false } }
+        guard count > 0 else { return .terminateNow }
+
+        let alert = NSAlert()
+        alert.messageText = "You have unsaved changes in \(plural(count, "tab"))."
+        alert.informativeText = "Quitting discards them."
+        alert.addButton(withTitle: "Quit Anyway")
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
+    }
 }
