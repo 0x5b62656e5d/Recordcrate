@@ -100,7 +100,7 @@ struct Editing: Identifiable {
 
         expanded.insert(node)
         switch node {
-        case .connection(let id) where processes[id] == nil && !loading.contains(node):
+        case .connection(let id) where processes[id] == nil:
             open(id)
         case .database where schemas[node] == nil && objects[node] == nil:
             Task { await load(node) }
@@ -110,13 +110,16 @@ struct Editing: Identifiable {
     }
 
     func open(_ id: UUID, password: String? = nil) {
-        guard let connection = connection(id) else { return }
+        let node = Node.connection(id)
+        guard let connection = connection(id), !loading.contains(node) else { return }
         guard password != nil || connection.passwordPolicy == .keychain else {
             askingPassword = connection
             return
         }
 
-        expanded.insert(.connection(id))
+        expanded.insert(node)
+        errors[node] = nil
+        loading.insert(node)
         Task { await connect(connection, password: password ?? Keychain.password(for: id)) }
     }
 
@@ -238,8 +241,6 @@ struct Editing: Identifiable {
     private func connect(_ connection: SavedConnection, password: String?) async {
         let id = connection.id
         let node = Node.connection(id)
-        errors[node] = nil
-        loading.insert(node)
         defer { loading.remove(node) }
 
         let process: DriverProcess
