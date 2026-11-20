@@ -22,7 +22,7 @@ Errors use JSON-RPC error objects:
 ### `ping`
 
 ```json
-{ "name": "recordcrate-drivers", "version": "0.1.0", "protocol": 2 }
+{ "name": "recordcrate-drivers", "version": "0.1.0", "protocol": 3 }
 ```
 
 ### `describe`
@@ -61,11 +61,14 @@ Opens the connection. Must succeed before any method below; until then they fail
   "password": "secret",
   "database": "omnivault",
   "path": null,
-  "tls": { "mode": "require", "ca_file": null, "cert_file": null, "key_file": null }
+  "tls": { "mode": "require", "ca_file": null, "cert_file": null, "key_file": null },
+  "read_only": false
 }
 ```
 
 Fields an engine doesn't use are ignored. `tls` may be omitted, which means `disable`.
+
+`read_only: true` makes the driver refuse every write, enforced as close to the server as the engine allows, so it holds for query tabs too. `apply` fails with `"This connection is read-only"`.
 
 TLS modes:
 
@@ -130,7 +133,7 @@ One page of rows from a table, a view, or a key-value database.
 ```
 
 - `object` is null for key-value engines, which browse the whole database.
-- `filter` is a key pattern for key-value engines (`sessions:*`) and ignored by others for now.
+- `filter` is a key pattern for key-value engines (`sessions:*`). For other engines it is a SQL boolean expression applied as the `WHERE` clause, such as `download AND created_at > now() - interval '1 day'`. It is the user's own SQL and runs as written; the driver only makes sure it can't end the statement and start another.
 - `page` is null for the first page, then the `next_page` of the previous result. It is opaque to the app.
 - `sort` columns must be columns of the object; anything else is an error.
 
@@ -153,6 +156,53 @@ Result:
 - A cell is a string or null. Values are rendered the way the engine prints them, with two fixed rules: booleans are `"true"` / `"false"`, and bytes are lowercase hex prefixed with `\x`.
 - `next_page` is null on the last page.
 - `total` is null when counting would be expensive; `exact: false` marks an estimate.
+
+Table columns in a `browse` result also carry what editing needs. Query results from `execute` don't.
+
+```json
+{
+  "name": "owner_id",
+  "type": "integer",
+  "kind": "integer",
+  "nullable": false,
+  "default": "nextval('file_urls_id_seq'::regclass)",
+  "values": null,
+  "references": { "schema": "public", "table": "account", "column": "id" }
+}
+```
+
+- `nullable` is whether the column accepts NULL.
+- `default` is the default expression as the engine prints it, or null.
+- `values` lists the allowed values of an enum type, or null.
+- `references` names the column a single-column foreign key points to, or null.
+
+The result also has `"primary_key": ["id"]`, the primary key's columns in order, or an empty list when the object has none or is a view.
+
+### `apply`
+
+Saves edited rows in one transaction. Either every change lands or none do.
+
+```json
+{
+  "database": "omnivault",
+  "schema": "public",
+  "object": "file_urls",
+  "preview": false,
+  "changes": [
+    { "op": "update", "match": { "id": "fu_1" }, "values": { "download": "true", "expires_at": null }, "defaults": [] },
+    { "op": "insert", "match": null, "values": { "id": "fu_9", "file_key": "a.pdf" }, "defaults": ["created_at"] },
+    { "op": "delete", "match": { "id": "fu_2" }, "values": {}, "defaults": [] }
+  ]
+}
+```
+
+- `match` identifies the row: its primary key values, or every column's value when there is no primary key. A null in `match` means the column `IS NULL`.
+- `values` maps columns to new values, written as text the same way cells are read (`"true"`, `\x` hex for bytes). Null sets NULL.
+- `defaults` lists columns to set to their default.
+- An update or delete must hit exactly one row. If one hits none or several, everything rolls back and the error names the change, e.g. `"Change 3 matched 2 rows"`.
+- Values are always sent to the server as parameters, never pasted into SQL.
+
+Result: `{ "statements": ["UPDATE …", "INSERT …", "DELETE …"], "affected": 3 }`. With `"preview": true`, nothing runs, `affected` is null, and `statements` shows the SQL with the values written in as literals so the user can read what will happen.
 
 Key-value browse returns the columns `key`, `type`, `ttl` (seconds, null when the key never expires) and `value` (a short preview).
 
