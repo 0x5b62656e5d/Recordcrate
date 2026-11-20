@@ -43,6 +43,19 @@ public nonisolated struct SQLLexer: Sendable {
         return segments[index].statement ?? segments[..<index].last { $0.statement != nil }?.statement
     }
 
+    public func isWrite(_ statement: String) -> Bool {
+        let words = tokens(in: statement).filter { $0.kind != .comment }.map { (statement as NSString).substring(with: $0.range).uppercased() }
+        guard let first = words.first else { return false }
+        guard dialect != .redis else { return !Self.redisReads.contains(first) }
+
+        switch first {
+        case "SELECT", "SHOW", "VALUES", "TABLE": return false
+        case "EXPLAIN": return words.contains("ANALYZE")
+        case "WITH": return words.contains { ["INSERT", "UPDATE", "DELETE", "MERGE"].contains($0) }
+        default: return true
+        }
+    }
+
     private struct Segment {
         let end: Int
         let statement: NSRange?
@@ -320,6 +333,12 @@ public nonisolated struct SQLLexer: Sendable {
         STRICT TABLE TEMP TEMPORARY TEXT THEN TIES TIME TIMESTAMP TIMESTAMPTZ TO TRANSACTION TRIGGER TRUE TRUNCATE TYPE UNBOUNDED UNION \
         UNIQUE UNLOGGED UPDATE USER USING UUID VACUUM VALUES VARCHAR VARYING VIEW VIRTUAL WHEN WHERE WINDOW WITH WITHOUT ZONE
         """.split(separator: " ")
+
+    private static let redisReads: Set = [
+        "GET", "MGET", "HGET", "HGETALL", "HMGET", "HKEYS", "HVALS", "HLEN", "LRANGE", "LLEN", "LINDEX", "SMEMBERS", "SISMEMBER", "SCARD",
+        "ZRANGE", "ZRANGEBYSCORE", "ZSCORE", "ZCARD", "SCAN", "HSCAN", "SSCAN", "ZSCAN", "KEYS", "EXISTS", "TYPE", "TTL", "PTTL", "STRLEN",
+        "DBSIZE", "INFO", "PING", "TIME",
+    ]
 
     private static let longestKeyword = keywords.map(\.count).max() ?? 0
 

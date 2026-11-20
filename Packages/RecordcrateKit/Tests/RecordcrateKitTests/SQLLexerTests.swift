@@ -13,6 +13,42 @@ struct SQLLexerTests {
         #expect(Dialect(engine: "redis") == .redis)
     }
 
+    @Test func classifiesReads() {
+        #expect(!postgres.isWrite("SELECT 1"))
+        #expect(!postgres.isWrite("-- latest\n  select * from t"))
+        #expect(!sqlite.isWrite("/* c */ SELECT 1"))
+        #expect(!postgres.isWrite("show search_path"))
+        #expect(!postgres.isWrite("EXPLAIN SELECT * FROM t"))
+        #expect(!postgres.isWrite("VALUES (1), (2)"))
+        #expect(!postgres.isWrite("TABLE t"))
+        #expect(!postgres.isWrite("WITH a AS (SELECT 1) SELECT * FROM a"))
+        #expect(!postgres.isWrite("WITH a AS (SELECT 'DELETE' AS \"update\") SELECT * FROM a"))
+        #expect(!postgres.isWrite(""))
+    }
+
+    @Test func classifiesWrites() {
+        #expect(postgres.isWrite("INSERT INTO t VALUES (1)"))
+        #expect(postgres.isWrite("update t set a = 1"))
+        #expect(postgres.isWrite("DELETE FROM t"))
+        #expect(postgres.isWrite("CREATE TABLE t (a int)"))
+        #expect(postgres.isWrite("BEGIN"))
+        #expect(postgres.isWrite("EXPLAIN ANALYZE DELETE FROM t"))
+        #expect(postgres.isWrite("explain (analyze) delete from t"))
+        #expect(postgres.isWrite("WITH a AS (DELETE FROM t RETURNING *) SELECT * FROM a"))
+        #expect(postgres.isWrite("with a as (select 1) merge into t using a on true when matched then delete"))
+        #expect(sqlite.isWrite("PRAGMA foreign_keys = on"))
+    }
+
+    @Test func classifiesRedisCommands() {
+        #expect(!redis.isWrite("GET a"))
+        #expect(!redis.isWrite("hgetall user:1"))
+        #expect(!redis.isWrite("  SCAN 0 MATCH sessions:*"))
+        #expect(redis.isWrite("SET a 1"))
+        #expect(redis.isWrite("del a"))
+        #expect(redis.isWrite("FLUSHALL"))
+        #expect(redis.isWrite("EVAL \"return 1\" 0"))
+    }
+
     @Test func lexesBasicStatement() {
         #expect(lex(postgres, "SELECT id, name FROM users WHERE age >= 18;") == [
             .keyword("SELECT"), .identifier("id"), .punctuation(","), .identifier("name"), .keyword("FROM"), .identifier("users"),
