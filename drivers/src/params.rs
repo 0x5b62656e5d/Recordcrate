@@ -51,6 +51,25 @@ pub struct Sort {
     pub descending: bool,
 }
 
+#[derive(Deserialize)]
+pub struct Execute {
+    pub database: String,
+    pub limit: u32,
+    pub query_id: String,
+    pub session: Option<String>,
+    pub statement: String,
+}
+
+#[derive(Deserialize)]
+pub struct Cancel {
+    pub query_id: String,
+}
+
+#[derive(Deserialize)]
+pub struct EndSession {
+    pub session: String,
+}
+
 pub fn parse<T: DeserializeOwned>(params: Option<Value>) -> Result<T, Error> {
     let value: Value = params.unwrap_or(Value::Null);
 

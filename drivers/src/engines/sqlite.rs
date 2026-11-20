@@ -1,10 +1,11 @@
 use crate::Error;
+use crate::engines::queries::Queries;
 use crate::engines::{
     Column, Connected, Named, Object, Page, Total, hex, offset, order_by, quote, required,
 };
 use crate::params::{Browse, Connect};
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OpenFlags, Row, params};
+use rusqlite::{Connection, InterruptHandle, OpenFlags, Row, params};
 use std::sync::{Arc, Mutex};
 
 const DATABASE: &str = "main";
@@ -20,6 +21,8 @@ const COLUMNS_SQL: &str = "SELECT name, type FROM pragma_table_xinfo(?1) WHERE h
 
 pub struct Session {
     pub connection: Arc<Mutex<Connection>>,
+    pub interrupt: Arc<InterruptHandle>,
+    pub queries: Arc<Queries<Arc<InterruptHandle>>>,
 }
 
 impl Session {
@@ -30,7 +33,9 @@ impl Session {
         log::info!("Opened {}", server);
 
         let session: Session = Session {
+            interrupt: Arc::new(connection.get_interrupt_handle()),
             connection: Arc::new(Mutex::new(connection)),
+            queries: Arc::new(Queries::default()),
         };
 
         Ok((
@@ -54,6 +59,11 @@ impl Session {
 
     pub async fn browse(&self, params: Browse) -> Result<Page, Error> {
         self.run(move |connection| browse(connection, params)).await
+    }
+
+    pub fn cancel(&self, query_id: &str) {
+        self.queries
+            .cancel(query_id, |interrupt| interrupt.interrupt());
     }
 
     async fn run<T, F>(&self, work: F) -> Result<T, Error>

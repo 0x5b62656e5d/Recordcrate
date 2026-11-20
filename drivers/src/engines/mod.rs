@@ -1,9 +1,10 @@
 pub mod postgres;
+pub mod queries;
 pub mod redis;
 pub mod sqlite;
 
 use crate::Error;
-use crate::params::{Browse, Connect, Objects, Schemas, Sort, Tls};
+use crate::params::{Browse, Cancel, Connect, EndSession, Objects, Schemas, Sort, Tls};
 use serde::Serialize;
 
 pub const MAX_LIMIT: u32 = 10_000;
@@ -118,6 +119,25 @@ impl Session {
             Session::Postgres(session) => session.browse(params).await,
             Session::Redis(session) => session.browse(params).await.map_err(redis::clean),
             Session::Sqlite(session) => session.browse(params).await,
+        }
+    }
+
+    pub async fn cancel(&self, params: Cancel) -> Result<(), Error> {
+        match self {
+            Session::Postgres(session) => session.cancel(&params.query_id).await,
+            Session::Redis(_) => Err("Redis can't cancel commands".into()),
+            Session::Sqlite(session) => {
+                session.cancel(&params.query_id);
+
+                Ok(())
+            }
+        }
+    }
+
+    pub async fn end_session(&self, params: EndSession) {
+        match self {
+            Session::Postgres(session) => session.end_session(&params.session).await,
+            Session::Redis(_) | Session::Sqlite(_) => {}
         }
     }
 }

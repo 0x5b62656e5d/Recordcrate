@@ -1,11 +1,11 @@
 use crate::Error;
 use crate::engines::{Session, postgres, redis};
-use crate::params::{self, Browse, Connect, Objects, Schemas};
+use crate::params::{self, Browse, Cancel, Connect, EndSession, Objects, Schemas};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-const PROTOCOL_VERSION: u32 = 1;
+const PROTOCOL_VERSION: u32 = 2;
 
 pub type State = Arc<Mutex<Option<Arc<Session>>>>;
 
@@ -22,6 +22,8 @@ pub async fn handle(
         "schemas" => schemas(&state, params).await,
         "objects" => objects(&state, params).await,
         "browse" => browse(&state, params).await,
+        "cancel" => cancel(&state, params).await,
+        "end_session" => end_session(&state, params).await,
         _ => return None,
     };
 
@@ -100,6 +102,22 @@ async fn browse(state: &State, params: Option<Value>) -> Result<Value, Error> {
     let params: Browse = params::parse(params)?;
 
     Ok(serde_json::to_value(session.browse(params).await?)?)
+}
+
+async fn cancel(state: &State, params: Option<Value>) -> Result<Value, Error> {
+    let session: Arc<Session> = current(state).await?;
+    let params: Cancel = params::parse(params)?;
+    session.cancel(params).await?;
+
+    Ok(json!({}))
+}
+
+async fn end_session(state: &State, params: Option<Value>) -> Result<Value, Error> {
+    let session: Arc<Session> = current(state).await?;
+    let params: EndSession = params::parse(params)?;
+    session.end_session(params).await;
+
+    Ok(json!({}))
 }
 
 async fn current(state: &State) -> Result<Arc<Session>, Error> {

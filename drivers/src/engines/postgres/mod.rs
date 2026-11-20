@@ -1,6 +1,7 @@
 pub mod tls;
 
 use crate::Error;
+use crate::engines::queries::Queries;
 use crate::engines::{
     Column, Connected, Named, Object, Page, Total, offset, order_by, quote, required, tls_mode,
 };
@@ -10,7 +11,7 @@ use std::error::Error as _;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
-use tokio_postgres::{Client, Config, Row};
+use tokio_postgres::{CancelToken, Client, Config, Row};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 const APPLICATION_NAME: &str = "Recordcrate";
@@ -43,11 +44,19 @@ const COLUMNS_SQL: &str = "SELECT a.attname, format_type(a.atttypid, a.atttypmod
     WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped \
     ORDER BY a.attnum";
 
+type Key = (String, Option<String>);
+
 pub struct Session {
-    pub clients: Mutex<HashMap<String, Arc<Client>>>,
     pub config: Config,
     pub connector: MakeRustlsConnect,
     pub database: String,
+    pub links: Mutex<HashMap<Key, Arc<Link>>>,
+    pub queries: Queries<CancelToken>,
+}
+
+pub struct Link {
+    pub client: Client,
+    pub turn: Mutex<()>,
 }
 
 impl Session {
@@ -85,36 +94,50 @@ impl Session {
         };
         log::info!("Connected to {} on {}", database, server);
 
-        let clients: HashMap<String, Arc<Client>> =
-            HashMap::from([(database.clone(), Arc::new(client))]);
+        let link: Link = Link {
+            client,
+            turn: Mutex::new(()),
+        };
+        let links: HashMap<Key, Arc<Link>> =
+            HashMap::from([((database.clone(), None), Arc::new(link))]);
         let session: Session = Session {
-            clients: Mutex::new(clients),
             config,
             connector,
             database: database.clone(),
+            links: Mutex::new(links),
+            queries: Queries::default(),
         };
 
         Ok((session, Connected { database, server }))
     }
 
     pub async fn databases(&self) -> Result<Vec<Named>, Error> {
-        let client: Arc<Client> = self.client(&self.database).await?;
-        let rows: Vec<Row> = client.query(DATABASES_SQL, &[]).await.map_err(db_error)?;
+        let link: Arc<Link> = self.link(&self.database, None).await?;
+        let rows: Vec<Row> = link
+            .client
+            .query(DATABASES_SQL, &[])
+            .await
+            .map_err(db_error)?;
 
         Ok(rows.iter().map(|row| Named { name: row.get(0) }).collect())
     }
 
     pub async fn schemas(&self, database: &str) -> Result<Vec<Named>, Error> {
-        let client: Arc<Client> = self.client(database).await?;
-        let rows: Vec<Row> = client.query(SCHEMAS_SQL, &[]).await.map_err(db_error)?;
+        let link: Arc<Link> = self.link(database, None).await?;
+        let rows: Vec<Row> = link
+            .client
+            .query(SCHEMAS_SQL, &[])
+            .await
+            .map_err(db_error)?;
 
         Ok(rows.iter().map(|row| Named { name: row.get(0) }).collect())
     }
 
     pub async fn objects(&self, params: Objects) -> Result<Vec<Object>, Error> {
         let schema: &str = required(&params.schema, "schema")?;
-        let client: Arc<Client> = self.client(&params.database).await?;
-        let rows: Vec<Row> = client
+        let link: Arc<Link> = self.link(&params.database, None).await?;
+        let rows: Vec<Row> = link
+            .client
             .query(OBJECTS_SQL, &[&schema])
             .await
             .map_err(db_error)?;
@@ -131,7 +154,8 @@ impl Session {
     pub async fn browse(&self, params: Browse) -> Result<Page, Error> {
         let schema: &str = required(&params.schema, "schema")?;
         let object: &str = required(&params.object, "object")?;
-        let client: Arc<Client> = self.client(&params.database).await?;
+        let link: Arc<Link> = self.link(&params.database, None).await?;
+        let client: &Client = &link.client;
 
         let relation: Row = client
             .query_opt(RELATION_SQL, &[&schema, &object])
@@ -211,20 +235,56 @@ impl Session {
         })
     }
 
-    async fn client(&self, database: &str) -> Result<Arc<Client>, Error> {
-        let mut clients = self.clients.lock().await;
-        match clients.get(database) {
-            Some(client) if !client.is_closed() => return Ok(Arc::clone(client)),
+    pub async fn cancel(&self, query_id: &str) -> Result<(), Error> {
+        let token: CancelToken = match self.queries.cancel(query_id, CancelToken::clone) {
+            Some(token) => token,
+            None => return Ok(()),
+        };
+        token
+            .cancel_query(self.connector.clone())
+            .await
+            .map_err(db_error)?;
+        log::info!("Cancelled query {}", query_id);
+
+        Ok(())
+    }
+
+    pub async fn end_session(&self, session: &str) {
+        let mut links = self.links.lock().await;
+        let before: usize = links.len();
+        links.retain(|(_, key), _| key.as_deref() != Some(session));
+        log::info!(
+            "Ended session {}, closing {} connections",
+            session,
+            before - links.len()
+        );
+    }
+
+    async fn link(&self, database: &str, session: Option<&str>) -> Result<Arc<Link>, Error> {
+        let key: Key = (database.to_string(), session.map(str::to_string));
+        let mut links = self.links.lock().await;
+        match links.get(&key) {
+            Some(link) if !link.client.is_closed() => return Ok(Arc::clone(link)),
             _ => {}
         }
 
         let mut config: Config = self.config.clone();
         config.dbname(database);
-        let client: Arc<Client> = Arc::new(open(&config, &self.connector).await?);
-        clients.insert(database.to_string(), Arc::clone(&client));
-        log::info!("Opened connection to database {}", database);
+        let link: Arc<Link> = Arc::new(Link {
+            client: open(&config, &self.connector).await?,
+            turn: Mutex::new(()),
+        });
+        links.insert(key, Arc::clone(&link));
+        match session {
+            Some(session) => log::info!(
+                "Opened connection to database {} for session {}",
+                database,
+                session
+            ),
+            None => log::info!("Opened connection to database {}", database),
+        }
 
-        Ok(client)
+        Ok(link)
     }
 }
 

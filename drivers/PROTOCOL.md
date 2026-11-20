@@ -196,8 +196,8 @@ A key-value reply becomes rows: a list is one row per item in a `value` column, 
 
 ### `cancel`
 
-Params `{ "query_id": "9F2D…" }`. Stops that `execute` if it is still running; its response is then the error `"Query cancelled"`. Cancelling something that already finished does nothing. Engines that can't cancel return an error.
+Params `{ "query_id": "9F2D…" }`, result `{}`. Stops that `execute` if it is still running; its response is then the error `"Query cancelled"`. Cancelling something that already finished does nothing. Engines that can't cancel return an error.
 
 ### `end_session`
 
-Params `{ "session": "5E0B7C1A-…" }`. Closes the session's server connections, rolling back anything uncommitted. Sent when a query tab closes.
+Params `{ "session": "5E0B7C1A-…" }`, result `{}`. Closes the session's server connections, rolling back anything uncommitted. Sent when a query tab closes.
