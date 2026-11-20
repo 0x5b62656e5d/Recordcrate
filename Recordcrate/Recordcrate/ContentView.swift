@@ -13,6 +13,7 @@ struct ContentView: View {
             ObjectPlaceholder()
         }
         .frame(minWidth: 720, minHeight: 420)
+        .sheet(item: $workspace.editing) { ConnectionSheet(editing: $0) }
         .sheet(item: $workspace.askingPassword) { PasswordPrompt(connection: $0) }
         .confirmationDialog(
             "Delete “\(workspace.deleting?.name ?? "")”?",

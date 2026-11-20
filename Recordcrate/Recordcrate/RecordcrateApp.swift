@@ -14,6 +14,13 @@ import Truss
                 Button("Check for Updates…") { delegate.updater.checkForUpdates() }
             }
 
+            CommandGroup(after: .newItem) {
+                Button("Edit Connection…") {
+                    if let id = delegate.workspace.selection?.connection { delegate.workspace.edit(id) }
+                }
+                .keyboardShortcut("i")
+            }
+
             CommandGroup(replacing: .appSettings) {
                 Button("Settings…") { delegate.settingsWindow.show() }
                     .keyboardShortcut(",")
