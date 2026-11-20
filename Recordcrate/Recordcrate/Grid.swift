@@ -91,7 +91,7 @@ struct Grid: NSViewRepresentable {
                 field.alignment = .right
             } else if let index = Int(tableColumn.identifier.rawValue) {
                 let value = page.rows[row][index]
-                field.stringValue = value ?? "NULL"
+                field.stringValue = value?.components(separatedBy: .newlines).joined(separator: " ") ?? "NULL"
                 field.font = value == nil ? Self.nullFont : Self.font
                 field.textColor = value == nil ? .tertiaryLabelColor : .labelColor
                 field.alignment = [.integer, .float, .decimal].contains(page.columns[index].kind) ? .right : .left
