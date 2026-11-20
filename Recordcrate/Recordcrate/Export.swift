@@ -4,12 +4,10 @@ import RecordcrateKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-enum ExportFormat: String, CaseIterable, Identifiable {
+enum ExportFormat: String, CaseIterable {
     case csv = "CSV"
     case json = "JSON"
     case sql = "SQL INSERT"
-
-    var id: Self { self }
 
     var type: UTType {
         switch self {
@@ -23,9 +21,9 @@ enum ExportFormat: String, CaseIterable, Identifiable {
         let panel = NSSavePanel()
         panel.title = "Export \(name)"
         panel.nameFieldStringValue = name
-        panel.accessoryView = NSHostingView(rootView: FormatPicker(panel: panel, formats: formats))
+        let picker = FormatPicker(panel: panel, formats: formats)
         guard panel.runModal() == .OK, let url = panel.url else { return nil }
-        return (url, formats.first { $0.type == panel.allowedContentTypes.first } ?? .csv)
+        return (url, picker.format)
     }
 }
 
@@ -103,18 +101,31 @@ struct ExportProgress: View {
     }
 }
 
-private struct FormatPicker: View {
-    let panel: NSSavePanel
-    let formats: [ExportFormat]
+// AppKit rather than SwiftUI, because SwiftUI doesn't update an accessory view while a button action runs the panel modally.
+private final class FormatPicker: NSObject {
+    private let panel: NSSavePanel
+    private let formats: [ExportFormat]
+    private let popup = NSPopUpButton()
 
-    @State private var format = ExportFormat.csv
+    init(panel: NSSavePanel, formats: [ExportFormat]) {
+        self.panel = panel
+        self.formats = formats
+        super.init()
 
-    var body: some View {
-        Picker("Format", selection: $format) {
-            ForEach(formats) { Text($0.rawValue).tag($0) }
-        }
-        .fixedSize()
-        .padding()
-        .onChange(of: format, initial: true) { panel.allowedContentTypes = [format.type] }
+        popup.addItems(withTitles: formats.map(\.rawValue))
+        popup.target = self
+        popup.action = #selector(changed)
+        let stack = NSStackView(views: [NSTextField(labelWithString: "Format:"), popup])
+        stack.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
+        panel.accessoryView = stack
+        changed()
+    }
+
+    var format: ExportFormat {
+        formats[max(popup.indexOfSelectedItem, 0)]
+    }
+
+    @objc private func changed() {
+        panel.allowedContentTypes = [format.type]
     }
 }
