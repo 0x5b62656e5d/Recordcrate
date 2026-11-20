@@ -4,7 +4,7 @@ pub mod redis;
 pub mod sqlite;
 
 use crate::Error;
-use crate::params::{Browse, Cancel, Connect, EndSession, Objects, Schemas, Sort, Tls};
+use crate::params::{Browse, Cancel, Connect, EndSession, Execute, Objects, Schemas, Sort, Tls};
 use serde::Serialize;
 
 pub const MAX_LIMIT: u32 = 10_000;
@@ -127,6 +127,18 @@ impl Session {
             Session::Postgres(session) => session.browse(params).await,
             Session::Redis(session) => session.browse(params).await.map_err(redis::clean),
             Session::Sqlite(session) => session.browse(params).await,
+        }
+    }
+
+    pub async fn execute(&self, params: Execute) -> Result<Outcome, Error> {
+        if params.limit == 0 || params.limit > MAX_LIMIT {
+            return Err(format!("limit must be between 1 and {}", MAX_LIMIT).into());
+        }
+
+        match self {
+            Session::Postgres(session) => session.execute(params).await,
+            Session::Redis(session) => session.execute(params).await.map_err(redis::clean),
+            Session::Sqlite(session) => session.execute(params).await,
         }
     }
 

@@ -53,6 +53,6 @@ async fn describe() {
 
 #[tokio::test]
 async fn unknown_method() {
-    let result = handler::handle(State::default(), "execute".to_string(), None).await;
+    let result = handler::handle(State::default(), "explain".to_string(), None).await;
     assert!(result.is_none());
 }

@@ -1,6 +1,6 @@
 use crate::Error;
 use crate::engines::{Session, postgres, redis};
-use crate::params::{self, Browse, Cancel, Connect, EndSession, Objects, Schemas};
+use crate::params::{self, Browse, Cancel, Connect, EndSession, Execute, Objects, Schemas};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -22,6 +22,7 @@ pub async fn handle(
         "schemas" => schemas(&state, params).await,
         "objects" => objects(&state, params).await,
         "browse" => browse(&state, params).await,
+        "execute" => execute(&state, params).await,
         "cancel" => cancel(&state, params).await,
         "end_session" => end_session(&state, params).await,
         _ => return None,
@@ -102,6 +103,13 @@ async fn browse(state: &State, params: Option<Value>) -> Result<Value, Error> {
     let params: Browse = params::parse(params)?;
 
     Ok(serde_json::to_value(session.browse(params).await?)?)
+}
+
+async fn execute(state: &State, params: Option<Value>) -> Result<Value, Error> {
+    let session: Arc<Session> = current(state).await?;
+    let params: Execute = params::parse(params)?;
+
+    Ok(serde_json::to_value(session.execute(params).await?)?)
 }
 
 async fn cancel(state: &State, params: Option<Value>) -> Result<Value, Error> {
