@@ -1,13 +1,15 @@
 use crate::Error;
 use crate::engines::queries::Queries;
 use crate::engines::{
-    Column, Connected, Named, Object, Page, Total, hex, offset, order_by, quote, required,
+    Column, Connected, Named, Object, Outcome, Page, Total, hex, keyword, offset, order_by, quote,
+    required,
 };
-use crate::params::{Browse, Connect};
+use crate::params::{Browse, Connect, Execute};
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, InterruptHandle, OpenFlags, Row, params};
+use rusqlite::{Connection, InterruptHandle, OpenFlags, Row, Rows, Statement, params};
 use std::sync::{Arc, Mutex};
 
+const COUNTED_COMMANDS: [&str; 5] = ["DELETE", "INSERT", "REPLACE", "UPDATE", "WITH"];
 const DATABASE: &str = "main";
 
 const OBJECTS_SQL: &str = r"SELECT name, type FROM sqlite_schema
@@ -59,6 +61,25 @@ impl Session {
 
     pub async fn browse(&self, params: Browse) -> Result<Page, Error> {
         self.run(move |connection| browse(connection, params)).await
+    }
+
+    pub async fn execute(&self, params: Execute) -> Result<Outcome, Error> {
+        self.queries.register(&params.query_id)?;
+        let queries: Arc<Queries<Arc<InterruptHandle>>> = Arc::clone(&self.queries);
+        let interrupt: Arc<InterruptHandle> = Arc::clone(&self.interrupt);
+        let query_id: String = params.query_id.clone();
+
+        let outcome: Result<Outcome, Error> = self
+            .run(move |connection| {
+                let outcome: Result<Outcome, Error> = queries
+                    .start(&params.query_id, interrupt)
+                    .and_then(|()| execute(connection, &params));
+
+                queries.finish(&params.query_id, outcome)
+            })
+            .await;
+
+        self.queries.finish(&query_id, outcome)
     }
 
     pub fn cancel(&self, query_id: &str) {
@@ -163,6 +184,50 @@ fn browse(connection: &Connection, params: Browse) -> Result<Page, Error> {
         next_page,
         rows,
         total: Some(Total { count, exact: true }),
+    })
+}
+
+fn execute(connection: &Connection, params: &Execute) -> Result<Outcome, Error> {
+    let mut statement: Statement = connection.prepare(&params.statement)?;
+    let columns: Vec<Column> = statement
+        .columns()
+        .map(|column| {
+            let declared: &str = column.decl_type().unwrap_or_default();
+
+            Column {
+                kind: kind(declared).to_string(),
+                name: column.name().to_string(),
+                r#type: declared.to_string(),
+            }
+        })
+        .collect();
+
+    let limit: usize = params.limit as usize;
+    let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+    let mut truncated: bool = false;
+    let mut results: Rows = statement.query([])?;
+    while let Some(row) = results.next()? {
+        if rows.len() == limit {
+            truncated = true;
+
+            break;
+        }
+        rows.push(cells(row, &columns)?);
+    }
+    drop(results);
+
+    let affected: Option<u64> =
+        if columns.is_empty() && COUNTED_COMMANDS.contains(&keyword(&params.statement).as_str()) {
+            Some(connection.changes())
+        } else {
+            None
+        };
+
+    Ok(Outcome {
+        affected,
+        columns,
+        rows,
+        truncated,
     })
 }
 
