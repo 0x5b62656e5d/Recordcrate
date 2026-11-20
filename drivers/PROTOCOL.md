@@ -174,7 +174,7 @@ Runs one statement. The app splits scripts into statements and sends them one at
 
 - `session` keeps server-side state (transactions, temp tables, `SET`) apart between query tabs. Statements with the same `session` and `database` run on the same server connection, one at a time, in the order they arrive. A null `session` uses the connection that `browse` uses.
 - `query_id` names this run for `cancel`.
-- At most `limit` rows come back; the driver stops reading after that instead of buffering the rest.
+- At most `limit` rows come back; the driver discards the rest instead of buffering it.
 - For key-value engines, `statement` is one command line, such as `HGETALL user:1`. Arguments are split on spaces, with single or double quotes around arguments that contain them.
 
 Result:

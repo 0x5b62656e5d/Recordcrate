@@ -62,6 +62,14 @@ pub struct Page {
     pub total: Option<Total>,
 }
 
+#[derive(Serialize)]
+pub struct Outcome {
+    pub affected: Option<u64>,
+    pub columns: Vec<Column>,
+    pub rows: Vec<Vec<Option<String>>>,
+    pub truncated: bool,
+}
+
 impl Session {
     pub async fn connect(params: Connect) -> Result<(Session, Connected), Error> {
         match params.engine.as_str() {
@@ -201,6 +209,30 @@ pub fn offset(page: &Option<String>) -> Result<i64, Error> {
             .ok_or_else(|| format!("Invalid page: {}", page).into()),
         None => Ok(0),
     }
+}
+
+pub fn keyword(statement: &str) -> String {
+    let mut rest: &str = statement;
+    loop {
+        rest = rest.trim_start();
+        if let Some(comment) = rest.strip_prefix("--") {
+            rest = comment.split_once('\n').map_or("", |(_, tail)| tail);
+
+            continue;
+        }
+        if let Some(comment) = rest.strip_prefix("/*") {
+            rest = comment.split_once("*/").map_or("", |(_, tail)| tail);
+
+            continue;
+        }
+
+        break;
+    }
+
+    rest.chars()
+        .take_while(|character| character.is_ascii_alphabetic())
+        .collect::<String>()
+        .to_ascii_uppercase()
 }
 
 pub fn hex(bytes: &[u8]) -> String {

@@ -3,21 +3,31 @@ pub mod tls;
 use crate::Error;
 use crate::engines::queries::Queries;
 use crate::engines::{
-    Column, Connected, Named, Object, Page, Total, offset, order_by, quote, required, tls_mode,
+    Column, Connected, Named, Object, Outcome, Page, Total, keyword, offset, order_by, quote,
+    required, tls_mode,
 };
-use crate::params::{Browse, Connect, Objects};
+use crate::params::{Browse, Connect, Execute, Objects};
+use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::error::Error as _;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex;
-use tokio_postgres::{CancelToken, Client, Config, Row};
+use tokio::sync::{Mutex, MutexGuard};
+use tokio_postgres::error::{DbError, ErrorPosition, SqlState};
+use tokio_postgres::{
+    CancelToken, Client, Config, Row, SimpleColumn, SimpleQueryMessage, SimpleQueryRow,
+    SimpleQueryStream, Statement,
+};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 const APPLICATION_NAME: &str = "Recordcrate";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const COUNTED_COMMANDS: [&str; 6] = ["COPY", "DELETE", "INSERT", "MERGE", "UPDATE", "WITH"];
 pub const DEFAULT_PORT: u16 = 5432;
+const DRAIN_GRACE: Duration = Duration::from_millis(100);
 const EXACT_COUNT_THRESHOLD: f32 = 1_000_000.0;
+const UNKNOWN_TYPE: &str = "unknown";
 
 const DATABASES_SQL: &str =
     "SELECT datname FROM pg_database WHERE NOT datistemplate ORDER BY datname";
@@ -44,6 +54,13 @@ const COLUMNS_SQL: &str = "SELECT a.attname, format_type(a.atttypid, a.atttypmod
     WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped \
     ORDER BY a.attnum";
 
+const TYPES_SQL: &str = "SELECT pg_catalog.now() <> pg_catalog.statement_timestamp(), c.n, \
+    pg_catalog.format_type(t.oid, c.typmod), coalesce(b.typname, t.typname), \
+    coalesce(b.typcategory, t.typcategory)::text \
+    FROM (VALUES $values) AS c(n, oid, typmod) \
+    JOIN pg_catalog.pg_type t ON t.oid = c.oid \
+    LEFT JOIN pg_catalog.pg_type b ON b.oid = nullif(t.typbasetype, 0)";
+
 type Key = (String, Option<String>);
 
 pub struct Session {
@@ -57,6 +74,11 @@ pub struct Session {
 pub struct Link {
     pub client: Client,
     pub turn: Mutex<()>,
+}
+
+struct Described {
+    columns: Vec<Column>,
+    in_block: bool,
 }
 
 impl Session {
@@ -235,6 +257,19 @@ impl Session {
         })
     }
 
+    pub async fn execute(&self, params: Execute) -> Result<Outcome, Error> {
+        self.queries.register(&params.query_id)?;
+        let link: Arc<Link> = match self.link(&params.database, params.session.as_deref()).await {
+            Ok(link) => link,
+            Err(err) => return self.queries.finish(&params.query_id, Err(err)),
+        };
+
+        let _turn: MutexGuard<'_, ()> = link.turn.lock().await;
+        let outcome: Result<Outcome, Error> = self.run(&link.client, &params).await;
+
+        self.queries.finish(&params.query_id, outcome)
+    }
+
     pub async fn cancel(&self, query_id: &str) -> Result<(), Error> {
         let token: CancelToken = match self.queries.cancel(query_id, CancelToken::clone) {
             Some(token) => token,
@@ -258,6 +293,108 @@ impl Session {
             session,
             before - links.len()
         );
+    }
+
+    async fn run(&self, client: &Client, params: &Execute) -> Result<Outcome, Error> {
+        if copies_to_client(&params.statement) {
+            return Err("COPY to or from the client isn't supported".into());
+        }
+
+        let prepared: Result<Statement, tokio_postgres::Error> =
+            client.prepare(&params.statement).await;
+        let described: Option<Described> = match &prepared {
+            Ok(statement) => Some(describe(client, statement).await),
+            Err(err) => {
+                log::debug!("Running without column types: {}", err);
+                None
+            }
+        };
+        self.queries
+            .start(&params.query_id, client.cancel_token())?;
+
+        match self.stream(client, params, &described).await {
+            Ok(outcome) => Ok(outcome),
+            Err(err) if err.code() == Some(&SqlState::IN_FAILED_SQL_TRANSACTION) => {
+                match prepared {
+                    Err(prepared) => Err(statement_error(prepared)),
+                    Ok(_) => Err(statement_error(err)),
+                }
+            }
+            Err(err) => Err(statement_error(err)),
+        }
+    }
+
+    async fn stream(
+        &self,
+        client: &Client,
+        params: &Execute,
+        described: &Option<Described>,
+    ) -> Result<Outcome, tokio_postgres::Error> {
+        let limit: usize = params.limit as usize;
+        let counted: bool = COUNTED_COMMANDS.contains(&keyword(&params.statement).as_str());
+        let mut stream: Pin<&mut SimpleQueryStream> =
+            pin!(client.simple_query_raw(&params.statement).await?);
+        let mut columns: Option<Vec<Column>> = None;
+        let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+        let mut affected: Option<u64> = None;
+        let mut truncated: bool = false;
+
+        while let Some(message) = stream.next().await {
+            match message? {
+                SimpleQueryMessage::RowDescription(names) => {
+                    columns = Some(typed(&names, described));
+                    rows.clear();
+                    affected = None;
+                }
+                SimpleQueryMessage::Row(row) => {
+                    if rows.len() == limit {
+                        truncated = true;
+                        let in_block: bool = described
+                            .as_ref()
+                            .is_some_and(|described| described.in_block);
+                        self.stop(client, stream.as_mut(), in_block).await;
+
+                        break;
+                    }
+                    rows.push(cells(&row, columns.as_deref().unwrap_or_default()));
+                }
+                SimpleQueryMessage::CommandComplete(count) if counted && columns.is_none() => {
+                    affected = Some(count);
+                }
+                _ => {}
+            }
+        }
+
+        Ok(Outcome {
+            affected,
+            columns: columns.unwrap_or_default(),
+            rows,
+            truncated,
+        })
+    }
+
+    async fn stop(&self, client: &Client, mut stream: Pin<&mut SimpleQueryStream>, in_block: bool) {
+        if in_block {
+            drain(stream).await;
+
+            return;
+        }
+        if tokio::time::timeout(DRAIN_GRACE, drain(stream.as_mut()))
+            .await
+            .is_ok()
+        {
+            return;
+        }
+
+        match client
+            .cancel_token()
+            .cancel_query(self.connector.clone())
+            .await
+        {
+            Ok(()) => log::debug!("Cancelled the rest of a truncated result"),
+            Err(err) => log::warn!("Could not cancel the rest of a truncated result: {}", err),
+        }
+        drain(stream).await;
     }
 
     async fn link(&self, database: &str, session: Option<&str>) -> Result<Arc<Link>, Error> {
@@ -320,6 +457,140 @@ fn kind(name: &str, category: &str) -> &'static str {
             "E" | "S" => "text",
             _ => "other",
         },
+    }
+}
+
+async fn describe(client: &Client, statement: &Statement) -> Described {
+    let mut columns: Vec<Column> = statement
+        .columns()
+        .iter()
+        .map(|column| Column {
+            kind: kind(column.type_().name(), "").to_string(),
+            name: column.name().to_string(),
+            r#type: column.type_().name().to_string(),
+        })
+        .collect();
+    if columns.is_empty() {
+        return Described {
+            columns,
+            in_block: false,
+        };
+    }
+
+    let values: String = statement
+        .columns()
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            format!(
+                "({}, {}::oid, {})",
+                index,
+                column.type_().oid(),
+                column.type_modifier()
+            )
+        })
+        .collect::<Vec<String>>()
+        .join(", ");
+    let messages: Vec<SimpleQueryMessage> = match client
+        .simple_query(&TYPES_SQL.replace("$values", &values))
+        .await
+    {
+        Ok(messages) => messages,
+        Err(err) => {
+            log::warn!("Could not look up column types: {}", err);
+
+            return Described {
+                columns,
+                in_block: false,
+            };
+        }
+    };
+
+    let mut in_block: bool = false;
+    for message in &messages {
+        let row: &SimpleQueryRow = match message {
+            SimpleQueryMessage::Row(row) => row,
+            _ => continue,
+        };
+        in_block = text(row, 0) == "t";
+        let index: Option<usize> = text(row, 1).parse::<usize>().ok();
+        if let Some(column) = index.and_then(|index| columns.get_mut(index)) {
+            column.r#type = text(row, 2).to_string();
+            column.kind = kind(text(row, 3), text(row, 4)).to_string();
+        }
+    }
+
+    Described { columns, in_block }
+}
+
+fn typed(names: &[SimpleColumn], described: &Option<Described>) -> Vec<Column> {
+    match described {
+        Some(described) if described.columns.len() == names.len() => names
+            .iter()
+            .zip(&described.columns)
+            .map(|(name, column)| Column {
+                kind: column.kind.clone(),
+                name: name.name().to_string(),
+                r#type: column.r#type.clone(),
+            })
+            .collect(),
+        _ => names
+            .iter()
+            .map(|name| Column {
+                kind: "other".to_string(),
+                name: name.name().to_string(),
+                r#type: UNKNOWN_TYPE.to_string(),
+            })
+            .collect(),
+    }
+}
+
+fn cells(row: &SimpleQueryRow, columns: &[Column]) -> Vec<Option<String>> {
+    (0..row.len())
+        .map(|index| {
+            let value: &str = row.try_get(index).ok().flatten()?;
+            let is_boolean: bool = columns
+                .get(index)
+                .is_some_and(|column| column.kind == "boolean");
+
+            match (is_boolean, value) {
+                (true, "t") => Some("true".to_string()),
+                (true, "f") => Some("false".to_string()),
+                _ => Some(value.to_string()),
+            }
+        })
+        .collect()
+}
+
+fn text(row: &SimpleQueryRow, index: usize) -> &str {
+    row.try_get(index).ok().flatten().unwrap_or_default()
+}
+
+async fn drain(mut stream: Pin<&mut SimpleQueryStream>) {
+    while let Some(message) = stream.next().await {
+        if let Err(err) = message {
+            log::debug!("Discarded the rest of a truncated result: {}", err);
+        }
+    }
+}
+
+fn copies_to_client(statement: &str) -> bool {
+    let upper: String = statement.to_ascii_uppercase();
+
+    keyword(statement) == "COPY" && (upper.contains("STDIN") || upper.contains("STDOUT"))
+}
+
+fn statement_error(err: tokio_postgres::Error) -> Error {
+    let db: &DbError = match err.as_db_error() {
+        Some(db) => db,
+        None => return db_error(err),
+    };
+
+    match db.position() {
+        Some(ErrorPosition::Original(position)) => {
+            format!("{} (at character {})", db.message(), position).into()
+        }
+        _ => db.message().into(),
     }
 }
 
