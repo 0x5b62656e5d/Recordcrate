@@ -10,7 +10,7 @@ struct ContentView: View {
         NavigationSplitView {
             Sidebar()
         } detail: {
-            ObjectPlaceholder()
+            TabArea()
                 .toolbar {
                     ToolbarItem(placement: .navigation) { DatabaseSwitcher() }
                 }

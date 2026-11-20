@@ -1,0 +1,77 @@
+import RecordcrateKit
+import SwiftUI
+
+struct TabBar: View {
+    @Environment(Workspace.self) private var workspace
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var width: CGFloat = 0
+
+    var body: some View {
+        let count = CGFloat(workspace.tabs.count)
+
+        ScrollView(.horizontal) {
+            HStack(spacing: 0) {
+                ForEach(workspace.tabs) { tab in
+                    TabItem(tab: tab, width: min(230, max(140, (width - count) / count)))
+                    Divider()
+                }
+            }
+        }
+        .scrollIndicators(.never)
+        .frame(height: 38)
+        .background(Color(nsColor: .controlBackgroundColor).overlay(.black.opacity(colorScheme == .dark ? 0.3 : 0.08)))
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+    }
+}
+
+private struct TabItem: View {
+    let tab: Tab
+    let width: CGFloat
+
+    @Environment(Workspace.self) private var workspace
+    @State private var isHovering = false
+
+    var body: some View {
+        let isActive = workspace.active == tab.id
+
+        HStack(spacing: 6) {
+            Image(systemName: tab.isKeys ? "key" : tab.kind == .view ? "eye" : "tablecells")
+                .foregroundStyle(.secondary)
+            Text(tab.name)
+                .fontWeight(isActive ? .semibold : nil)
+                .foregroundStyle(isActive ? .primary : .secondary)
+                .lineLimit(1)
+            if let label {
+                Text(label)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(.quaternary, in: .rect(cornerRadius: 4))
+                    .fixedSize()
+            }
+            Spacer(minLength: 0)
+            Button("Close Tab", systemImage: "xmark") { workspace.close(tab.id) }
+                .labelStyle(.iconOnly)
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .opacity(isActive || isHovering ? 1 : 0)
+        }
+        .padding(.horizontal, 10)
+        .frame(width: width, height: 38)
+        .background(isActive ? Color(nsColor: .controlBackgroundColor) : .clear)
+        .overlay(alignment: .top) {
+            if isActive { Rectangle().fill(.tint).frame(height: 2) }
+        }
+        .contentShape(.rect)
+        .onTapGesture { workspace.selection = tab.id }
+        .onHover { isHovering = $0 }
+    }
+
+    private var label: String? {
+        guard let database = tab.id.database, let connection = workspace.connection(tab.id.connection) else { return nil }
+        guard workspace.current != DatabaseRef(connection: connection.id, database: database) else { return nil }
+        return tab.isKeys ? connection.name : "\(connection.name) · \(database)"
+    }
+}
