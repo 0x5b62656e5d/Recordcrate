@@ -1,0 +1,210 @@
+use crate::Error;
+use crate::engines::{
+    Column, Connected, Named, Object, Page, Total, hex, offset, order_by, quote, required,
+};
+use crate::params::{Browse, Connect};
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OpenFlags, Row, params};
+use std::sync::{Arc, Mutex};
+
+const DATABASE: &str = "main";
+
+const OBJECTS_SQL: &str = r"SELECT name, type FROM sqlite_schema
+    WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite\_%' ESCAPE '\'
+    ORDER BY name";
+
+const EXISTS_SQL: &str =
+    "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type IN ('table', 'view') AND name = ?1)";
+
+const COLUMNS_SQL: &str = "SELECT name, type FROM pragma_table_xinfo(?1) WHERE hidden <> 1";
+
+pub struct Session {
+    pub connection: Arc<Mutex<Connection>>,
+}
+
+impl Session {
+    pub async fn connect(params: Connect) -> Result<(Session, Connected), Error> {
+        let path: String = required(&params.path, "path")?.to_string();
+        let connection: Connection = tokio::task::spawn_blocking(move || open(&path)).await??;
+        let server: String = format!("SQLite {}", rusqlite::version());
+        log::info!("Opened {}", server);
+
+        let session: Session = Session {
+            connection: Arc::new(Mutex::new(connection)),
+        };
+
+        Ok((
+            session,
+            Connected {
+                database: DATABASE.to_string(),
+                server,
+            },
+        ))
+    }
+
+    pub fn databases(&self) -> Vec<Named> {
+        vec![Named {
+            name: DATABASE.to_string(),
+        }]
+    }
+
+    pub async fn objects(&self) -> Result<Vec<Object>, Error> {
+        self.run(objects).await
+    }
+
+    pub async fn browse(&self, params: Browse) -> Result<Page, Error> {
+        self.run(move |connection| browse(connection, params)).await
+    }
+
+    async fn run<T, F>(&self, work: F) -> Result<T, Error>
+    where
+        F: FnOnce(&Connection) -> Result<T, Error> + Send + 'static,
+        T: Send + 'static,
+    {
+        let connection: Arc<Mutex<Connection>> = Arc::clone(&self.connection);
+
+        tokio::task::spawn_blocking(move || {
+            let connection = connection
+                .lock()
+                .map_err(|_| "SQLite connection is unusable")?;
+            work(&connection)
+        })
+        .await?
+    }
+}
+
+fn open(path: &str) -> Result<Connection, Error> {
+    let flags: OpenFlags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let connection: Connection = Connection::open_with_flags(path, flags)?;
+    connection.query_row("SELECT count(*) FROM sqlite_schema", [], |row| {
+        row.get::<_, i64>(0)
+    })?;
+
+    Ok(connection)
+}
+
+fn objects(connection: &Connection) -> Result<Vec<Object>, Error> {
+    let mut statement = connection.prepare(OBJECTS_SQL)?;
+    let objects: Vec<Object> = statement
+        .query_map([], |row| {
+            Ok(Object {
+                kind: row.get(1)?,
+                name: row.get(0)?,
+            })
+        })?
+        .collect::<Result<Vec<Object>, rusqlite::Error>>()?;
+
+    Ok(objects)
+}
+
+fn browse(connection: &Connection, params: Browse) -> Result<Page, Error> {
+    let object: &str = required(&params.object, "object")?;
+    let exists: bool = connection.query_row(EXISTS_SQL, [object], |row| row.get(0))?;
+    if !exists {
+        return Err(format!("No such table: {}", object).into());
+    }
+
+    let mut statement = connection.prepare(COLUMNS_SQL)?;
+    let columns: Vec<Column> = statement
+        .query_map([object], |row| {
+            let declared: String = row.get(1)?;
+
+            Ok(Column {
+                kind: kind(&declared).to_string(),
+                name: row.get(0)?,
+                r#type: declared,
+            })
+        })?
+        .collect::<Result<Vec<Column>, rusqlite::Error>>()?;
+
+    let select: String = columns
+        .iter()
+        .map(|column| quote(&column.name))
+        .collect::<Vec<String>>()
+        .join(", ");
+    let sql: String = format!(
+        "SELECT {} FROM {}{} LIMIT ?1 OFFSET ?2",
+        select,
+        quote(object),
+        order_by(&params.sort, &columns, &quote(object))?
+    );
+    let offset: i64 = offset(&params.page)?;
+    let limit: i64 = i64::from(params.limit);
+
+    let mut statement = connection.prepare(&sql)?;
+    let mut rows: Vec<Vec<Option<String>>> = statement
+        .query_map(params![limit + 1, offset], |row| cells(row, &columns))?
+        .collect::<Result<Vec<Vec<Option<String>>>, rusqlite::Error>>()?;
+    let next_page: Option<String> = if rows.len() > params.limit as usize {
+        Some((offset + limit).to_string())
+    } else {
+        None
+    };
+    rows.truncate(params.limit as usize);
+
+    let count: i64 = connection.query_row(
+        &format!("SELECT count(*) FROM {}", quote(object)),
+        [],
+        |row| row.get(0),
+    )?;
+
+    Ok(Page {
+        columns,
+        next_page,
+        rows,
+        total: Some(Total { count, exact: true }),
+    })
+}
+
+fn cells(row: &Row, columns: &[Column]) -> Result<Vec<Option<String>>, rusqlite::Error> {
+    columns
+        .iter()
+        .enumerate()
+        .map(|(index, column)| Ok(render(row.get_ref(index)?, column.kind == "boolean")))
+        .collect()
+}
+
+fn render(value: ValueRef, is_boolean: bool) -> Option<String> {
+    match value {
+        ValueRef::Null => None,
+        ValueRef::Integer(number) if is_boolean => Some((number != 0).to_string()),
+        ValueRef::Integer(number) => Some(number.to_string()),
+        ValueRef::Real(number) if number.is_finite() && number.fract() == 0.0 => {
+            Some(format!("{:.1}", number))
+        }
+        ValueRef::Real(number) => Some(number.to_string()),
+        ValueRef::Text(text) => Some(String::from_utf8_lossy(text).into_owned()),
+        ValueRef::Blob(bytes) => Some(hex(bytes)),
+    }
+}
+
+fn kind(declared: &str) -> &'static str {
+    let name: String = declared.to_uppercase();
+    let has = |part: &str| name.contains(part);
+
+    if has("BOOL") {
+        "boolean"
+    } else if has("DATETIME") || has("TIMESTAMP") {
+        "timestamp"
+    } else if has("DATE") {
+        "date"
+    } else if has("TIME") {
+        "time"
+    } else if has("JSON") {
+        "json"
+    } else if has("UUID") {
+        "uuid"
+    } else if has("INT") {
+        "integer"
+    } else if has("CHAR") || has("CLOB") || has("TEXT") {
+        "text"
+    } else if has("BLOB") {
+        "bytes"
+    } else if has("REAL") || has("FLOA") || has("DOUB") {
+        "float"
+    } else if name.is_empty() {
+        "other"
+    } else {
+        "decimal"
+    }
+}

@@ -1,4 +1,5 @@
 pub mod postgres;
+pub mod sqlite;
 
 use crate::Error;
 use crate::params::{Browse, Connect, Objects, Schemas, Sort, Tls};
@@ -8,6 +9,7 @@ pub const MAX_LIMIT: u32 = 10_000;
 
 pub enum Session {
     Postgres(postgres::Session),
+    Sqlite(sqlite::Session),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -65,6 +67,11 @@ impl Session {
 
                 Ok((Session::Postgres(session), connected))
             }
+            "sqlite" => {
+                let (session, connected) = sqlite::Session::connect(params).await?;
+
+                Ok((Session::Sqlite(session), connected))
+            }
             engine => Err(format!("Unknown engine: {}", engine).into()),
         }
     }
@@ -72,18 +79,21 @@ impl Session {
     pub async fn databases(&self) -> Result<Vec<Named>, Error> {
         match self {
             Session::Postgres(session) => session.databases().await,
+            Session::Sqlite(session) => Ok(session.databases()),
         }
     }
 
     pub async fn schemas(&self, params: Schemas) -> Result<Vec<Named>, Error> {
         match self {
             Session::Postgres(session) => session.schemas(&params.database).await,
+            Session::Sqlite(_) => Err("SQLite has no schemas".into()),
         }
     }
 
     pub async fn objects(&self, params: Objects) -> Result<Vec<Object>, Error> {
         match self {
             Session::Postgres(session) => session.objects(params).await,
+            Session::Sqlite(session) => session.objects().await,
         }
     }
 
@@ -94,6 +104,7 @@ impl Session {
 
         match self {
             Session::Postgres(session) => session.browse(params).await,
+            Session::Sqlite(session) => session.browse(params).await,
         }
     }
 }
