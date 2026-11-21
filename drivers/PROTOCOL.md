@@ -22,7 +22,7 @@ Errors use JSON-RPC error objects:
 ### `ping`
 
 ```json
-{ "name": "recordcrate-drivers", "version": "0.1.0", "protocol": 4 }
+{ "name": "recordcrate-drivers", "version": "0.1.0", "protocol": 5 }
 ```
 
 ### `describe`
@@ -336,3 +336,39 @@ Changes a table's structure in one go, in the order given. With `"preview": true
 - A rebuild that fails as a whole, such as on the final foreign key check, names the table instead, e.g. `"Rebuilding file_urls: foreign key check failed: …"`.
 
 Result: `{ "statements": ["ALTER TABLE …", "…"] }`, the SQL that ran, or would run when previewing.
+
+### `graph`
+
+Params `{ "database": "omnivault", "schema": "public" }`. Every table and view with its columns, and every foreign key between them, for drawing the relationship graph. With `"schema": null` it covers all non-system schemas of the database; engines without schemas ignore it.
+
+```json
+{
+  "tables": [
+    {
+      "schema": "public",
+      "name": "file_urls",
+      "kind": "table",
+      "columns": [
+        { "name": "id", "type": "bigint", "primary_key": true, "nullable": false },
+        { "name": "owner_id", "type": "bigint", "primary_key": false, "nullable": false }
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "name": "file_urls_owner_fkey",
+      "from": { "schema": "public", "table": "file_urls", "columns": ["owner_id"] },
+      "to": { "schema": "public", "table": "account", "columns": ["id"] },
+      "nullable": false,
+      "unique": false,
+      "on_delete": "cascade"
+    }
+  ]
+}
+```
+
+- Columns are in table order. `type` is the full type, as in `structure`.
+- An edge goes from the table holding the foreign key to the table it references. With a `schema` given, edges that leave the schema are still listed, and the tables at their far end are included with an empty `columns` list so they can be drawn as stand-ins.
+- `nullable` is true when any of the key's columns accepts NULL, and `unique` when the key's columns are also covered by a unique index or the primary key. Together they give the cardinality: one-to-one when `unique`, many-to-one otherwise, and optional when `nullable`.
+- `on_delete` uses the same words as `structure`.
+- Key-value engines return an error.
