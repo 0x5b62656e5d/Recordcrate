@@ -77,7 +77,7 @@ struct ConnectionSheet: View {
                 Spacer()
                 Button("Cancel") { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                Button("Save", action: save)
+                Button(isNew ? "Connect" : "Save", action: save)
                     .keyboardShortcut(.defaultAction)
                     .disabled(draft.name.isEmpty)
             }
@@ -274,6 +274,7 @@ struct ConnectionSheet: View {
         do {
             try workspace.save(connection, password: engine?.connection == .file ? "" : password)
             dismiss()
+            if isNew { workspace.open(draft.id, password: password.isEmpty ? nil : password) }
         } catch {
             status = .failed(error.localizedDescription)
         }
