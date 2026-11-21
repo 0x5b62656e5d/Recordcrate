@@ -14,6 +14,10 @@ extension Shortcut {
     var modifierFlags: NSEvent.ModifierFlags {
         Self.flags.reduce(into: []) { if modifiers.contains($1.0) { $0.insert($1.2) } }
     }
+
+    init(_ key: String, flags: NSEvent.ModifierFlags) {
+        self.init(key, Self.flags.reduce(into: []) { if flags.contains($1.2) { $0.insert($1.0) } })
+    }
 }
 
 struct KeyboardSettings: View {
@@ -60,7 +64,7 @@ struct KeyboardSettings: View {
                         .buttonStyle(.borderless)
                         .help("Restore default: \(command.shortcut?.glyphs ?? "None")")
                 }
-                ShortcutField(shortcut: shortcuts[command])
+                ShortcutField(shortcut: shortcuts[command]) { shortcuts.set($0, for: command) }
             }
         } label: {
             Text(command.title)
@@ -78,14 +82,134 @@ struct KeyboardSettings: View {
 
 private struct ShortcutField: View {
     let shortcut: Shortcut?
+    let set: (Shortcut?) -> Void
+
+    @State private var isRecording = false
+    @State private var held: Shortcut.Modifiers = []
+    @State private var isRejected = false
+    @State private var rejections = 0
 
     var body: some View {
-        Text(shortcut?.glyphs ?? "None")
+        Text(label)
             .monospacedDigit()
-            .foregroundStyle(shortcut == nil ? .secondary : .primary)
+            .foregroundStyle(shortcut == nil || isRecording ? .secondary : .primary)
             .frame(width: 130, height: 22)
             .background(Color(nsColor: .controlBackgroundColor), in: .rect(cornerRadius: 5))
-            .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(Color(nsColor: .separatorColor)) }
+            .overlay {
+                RoundedRectangle(cornerRadius: 5)
+                    .strokeBorder(isRecording ? Color.accentColor : Color(nsColor: .separatorColor), lineWidth: isRecording ? 2 : 1)
+            }
+            .overlay {
+                Recorder(onRecording: { isRecording = $0; held = []; isRejected = false }, onModifiers: { held = $0 }, onKey: record)
+            }
+            .keyframeAnimator(initialValue: 0.0, trigger: rejections) { content, offset in
+                content.offset(x: offset)
+            } keyframes: { _ in
+                KeyframeTrack {
+                    LinearKeyframe(-5, duration: 0.05)
+                    LinearKeyframe(5, duration: 0.1)
+                    LinearKeyframe(-3, duration: 0.08)
+                    LinearKeyframe(0, duration: 0.05)
+                }
+            }
+    }
+
+    private var label: String {
+        guard isRecording else { return shortcut?.glyphs ?? "None" }
+        if !held.isEmpty { return Shortcut("", held).glyphs + "…" }
+        return isRejected ? "Add ⌘, ⌥ or ⌃" : "Type a shortcut…"
+    }
+
+    private func record(_ shortcut: Shortcut) -> Bool {
+        if shortcut.modifiers.isEmpty, ["\u{8}", "\u{F728}"].contains(shortcut.key) {
+            set(nil)
+        } else if shortcut.isAllowed {
+            set(shortcut)
+        } else {
+            held = []
+            isRejected = true
+            rejections += 1
+            return false
+        }
+        return true
+    }
+}
+
+private struct Recorder: NSViewRepresentable {
+    let onRecording: (Bool) -> Void
+    let onModifiers: (Shortcut.Modifiers) -> Void
+    let onKey: (Shortcut) -> Bool
+
+    func makeNSView(context: Context) -> RecorderView {
+        RecorderView()
+    }
+
+    func updateNSView(_ view: RecorderView, context: Context) {
+        view.onRecording = onRecording
+        view.onModifiers = onModifiers
+        view.onKey = onKey
+    }
+}
+
+private final class RecorderView: NSView {
+    var onRecording: (Bool) -> Void = { _ in }
+    var onModifiers: (Shortcut.Modifiers) -> Void = { _ in }
+    var onKey: (Shortcut) -> Bool = { _ in true }
+    private var monitor: Any?
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        // A local monitor sees key equivalents before the window and the menus do, so ⌘W or ⌘Q can be recorded.
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown]) { [weak self] event in
+            guard let self else { return event }
+            return handle(event)
+        }
+        onRecording(true)
+        return true
+    }
+
+    override func resignFirstResponder() -> Bool {
+        monitor.map(NSEvent.removeMonitor)
+        monitor = nil
+        onRecording(false)
+        return true
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        stop()
+        NotificationCenter.default.removeObserver(self)
+        if let newWindow { NotificationCenter.default.addObserver(self, selector: #selector(stop), name: NSWindow.didResignKeyNotification, object: newWindow) }
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 { return stop() }
+        let key = event.characters(byApplyingModifiers: []) ?? ""
+        if onKey(Shortcut(key == "\u{7F}" ? "\u{8}" : key, flags: event.modifierFlags)) { stop() }
+    }
+
+    override func flagsChanged(with event: NSEvent) {
+        onModifiers(Shortcut("", flags: event.modifierFlags).modifiers)
+    }
+
+    @objc private func stop() {
+        if window?.firstResponder === self { window?.makeFirstResponder(nil) }
+    }
+
+    private func handle(_ event: NSEvent) -> NSEvent? {
+        guard event.window === window else { return event }
+        switch event.type {
+        case .keyDown: keyDown(with: event)
+        case .flagsChanged: flagsChanged(with: event)
+        default:
+            if !bounds.contains(convert(event.locationInWindow, from: nil)) { stop() }
+            return event
+        }
+        return nil
     }
 }
 
