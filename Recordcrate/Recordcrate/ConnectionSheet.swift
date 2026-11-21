@@ -116,11 +116,12 @@ struct ConnectionSheet: View {
                         .frame(width: 18, height: 18)
                 }
                 .frame(height: 24)
+                .foregroundStyle(isNew ? .primary : .secondary)
             }
             .listStyle(.sidebar)
             .scrollContentBackground(.hidden)
-            .disabled(!isNew)
         }
+        .disabled(!isNew)
         .background(.black.opacity(0.1))
     }
 
