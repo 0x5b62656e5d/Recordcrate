@@ -1599,3 +1599,175 @@ async fn unquoted_name_hint() {
         std::panic::resume_unwind(err.into_panic());
     }
 }
+
+const SHAPES_SQL: &str = r#"
+CREATE TYPE mood AS ENUM ('calm', 'busy');
+CREATE TABLE parents (pa int, pb text, PRIMARY KEY (pa, pb));
+INSERT INTO parents VALUES (1, 'x'), (2, 'y');
+CREATE TABLE shapes (
+    a int,
+    b text,
+    label varchar(40) NOT NULL DEFAULT 'none',
+    size numeric(10, 2),
+    pa int,
+    pb text,
+    feel mood,
+    PRIMARY KEY (a, b),
+    CONSTRAINT shapes_size_check CHECK (size >= 0),
+    CONSTRAINT shapes_parent_fkey FOREIGN KEY (pa, pb) REFERENCES parents (pa, pb)
+        ON UPDATE NO ACTION ON DELETE CASCADE
+);
+INSERT INTO shapes VALUES (1, 'one', 'first', 1.5, 1, 'x', 'calm'), (2, 'two', 'second', NULL, 2, 'y', NULL);
+CREATE UNIQUE INDEX shapes_label_idx ON shapes (label) WHERE size > 0;
+CREATE INDEX shapes_lower_idx ON shapes (lower(label::text), a);
+CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+CREATE TRIGGER shapes_touch BEFORE INSERT OR UPDATE ON shapes
+    FOR EACH ROW EXECUTE FUNCTION touch();
+COMMENT ON TABLE shapes IS 'All the shapes';
+COMMENT ON COLUMN shapes.label IS 'What it''s called';
+CREATE VIEW shapes_view AS SELECT a, label FROM shapes;
+COMMENT ON VIEW shapes_view IS 'Labels';
+"#;
+
+async fn structure(state: &State, database: &str, schema: &str, object: &str) -> Value {
+    call(
+        state,
+        "structure",
+        json!({ "database": database, "schema": schema, "object": object }),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn structure_of_table_and_view() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_schema(server, |server, schema| async move {
+        let setup: Client = admin(&server, &server.database).await;
+        setup
+            .batch_execute(&format!("SET search_path TO {schema}; {SHAPES_SQL}"))
+            .await
+            .expect("setup shapes");
+        let state: State = connected(&server).await;
+        let db: &str = &server.database;
+
+        let shape: Value = structure(&state, db, &schema, "shapes").await;
+        assert_eq!(shape["kind"], "table");
+        assert_eq!(shape["comment"], "All the shapes");
+        assert_eq!(
+            shape["columns"],
+            json!([
+                { "name": "a", "type": "integer", "nullable": false, "default": null, "comment": null },
+                { "name": "b", "type": "text", "nullable": false, "default": null, "comment": null },
+                { "name": "label", "type": "character varying(40)", "nullable": false, "default": "'none'::character varying", "comment": "What it's called" },
+                { "name": "size", "type": "numeric(10,2)", "nullable": true, "default": null, "comment": null },
+                { "name": "pa", "type": "integer", "nullable": true, "default": null, "comment": null },
+                { "name": "pb", "type": "text", "nullable": true, "default": null, "comment": null },
+                { "name": "feel", "type": format!("{schema}.mood"), "nullable": true, "default": null, "comment": null },
+            ])
+        );
+        assert_eq!(shape["primary_key"], json!(["a", "b"]));
+        assert_eq!(
+            shape["indexes"],
+            json!([
+                { "name": "shapes_pkey", "columns": ["a", "b"], "unique": true, "primary": true, "method": "btree", "condition": null },
+                { "name": "shapes_label_idx", "columns": ["label"], "unique": true, "primary": false, "method": "btree", "condition": "size > 0::numeric" },
+                { "name": "shapes_lower_idx", "columns": ["lower(label::text)", "a"], "unique": false, "primary": false, "method": "btree", "condition": null },
+            ])
+        );
+        assert_eq!(
+            shape["foreign_keys"],
+            json!([{
+                "name": "shapes_parent_fkey",
+                "columns": ["pa", "pb"],
+                "references": { "schema": schema, "table": "parents", "columns": ["pa", "pb"] },
+                "on_update": "no action",
+                "on_delete": "cascade",
+            }])
+        );
+        assert_eq!(
+            shape["checks"],
+            json!([{ "name": "shapes_size_check", "expression": "size >= 0::numeric" }])
+        );
+        let trigger: &Value = &shape["triggers"][0];
+        assert_eq!(shape["triggers"].as_array().unwrap().len(), 1);
+        assert_eq!(trigger["name"], "shapes_touch");
+        assert_eq!(trigger["timing"], "before");
+        assert_eq!(trigger["events"], json!(["insert", "update"]));
+        assert_eq!(trigger["enabled"], true);
+        assert!(trigger["definition"].as_str().unwrap().starts_with("CREATE TRIGGER shapes_touch BEFORE INSERT OR UPDATE"));
+
+        let ddl: &str = shape["ddl"].as_str().unwrap();
+        for part in [
+            &format!("CREATE TABLE \"{schema}\".\"shapes\" ("),
+            "\"label\" character varying(40) DEFAULT 'none'::character varying NOT NULL",
+            "CONSTRAINT \"shapes_pkey\" PRIMARY KEY (a, b)",
+            "CONSTRAINT \"shapes_size_check\" CHECK (size >= 0::numeric)",
+            "CONSTRAINT \"shapes_parent_fkey\" FOREIGN KEY (pa, pb) REFERENCES",
+            "ON DELETE CASCADE",
+            "CREATE UNIQUE INDEX shapes_label_idx ON",
+            "WHERE (size > (0)::numeric);",
+            "CREATE INDEX shapes_lower_idx ON",
+            "CREATE TRIGGER shapes_touch BEFORE INSERT OR UPDATE",
+            &format!("COMMENT ON TABLE \"{schema}\".\"shapes\" IS 'All the shapes';"),
+            &format!("COMMENT ON COLUMN \"{schema}\".\"shapes\".\"label\" IS 'What it''s called';"),
+        ] {
+            assert!(ddl.contains(part), "ddl is missing {}:\n{}", part, ddl);
+        }
+        assert!(!ddl.contains("CREATE UNIQUE INDEX shapes_pkey"), "{}", ddl);
+
+        let size: &Value = &shape["size"];
+        assert!(size["data"].as_i64().unwrap() > 0);
+        assert!(size["indexes"].as_i64().unwrap() > 0);
+        assert!(size["total"].as_i64().unwrap() >= size["data"].as_i64().unwrap() + size["indexes"].as_i64().unwrap());
+
+        let options: &Value = &shape["options"];
+        assert_eq!(options["comments"], true);
+        assert_eq!(
+            options["actions"],
+            json!(["no action", "restrict", "cascade", "set null", "set default"])
+        );
+        let methods: &Vec<Value> = options["index_methods"].as_array().unwrap();
+        for method in ["btree", "hash", "gin", "gist", "brin", "spgist"] {
+            assert!(methods.contains(&json!(method)), "{:?}", methods);
+        }
+        let types: &Vec<Value> = options["types"].as_array().unwrap();
+        for name in ["integer", "text", "timestamp with time zone", "jsonb"] {
+            assert!(types.contains(&json!(name)), "{:?}", types);
+        }
+        assert!(types.contains(&json!(format!("{schema}.mood"))), "{:?}", types);
+
+        let view: Value = structure(&state, db, &schema, "shapes_view").await;
+        assert_eq!(view["kind"], "view");
+        assert_eq!(view["comment"], "Labels");
+        assert_eq!(view["columns"][0]["name"], "a");
+        assert_eq!(view["columns"][1]["type"], "character varying(40)");
+        assert_eq!(view["primary_key"], json!([]));
+        assert_eq!(view["indexes"], json!([]));
+        assert_eq!(view["foreign_keys"], json!([]));
+        assert_eq!(view["checks"], json!([]));
+        assert_eq!(view["size"], Value::Null);
+        let ddl: &str = view["ddl"].as_str().unwrap();
+        assert!(ddl.starts_with(&format!("CREATE VIEW \"{schema}\".\"shapes_view\" AS\n")), "{}", ddl);
+        assert!(ddl.contains(&format!("FROM {schema}.shapes;")), "{}", ddl);
+        assert!(
+            ddl.contains(&format!("COMMENT ON VIEW \"{schema}\".\"shapes_view\" IS 'Labels';")),
+            "{}",
+            ddl
+        );
+
+        let err: String = call(
+            &state,
+            "structure",
+            json!({ "database": db, "schema": schema, "object": "nope" }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, format!("No such table: {schema}.nope"));
+    })
+    .await;
+}
