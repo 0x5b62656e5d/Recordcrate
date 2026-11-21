@@ -1022,6 +1022,10 @@ async fn structure_of_table_and_view() {
     );
     assert_eq!(shape["referenced_by"], json!([]));
 
+    let notes: Value = structure(&state, "notes").await;
+    assert_eq!(notes["columns"][0]["nullable"], false);
+    assert_eq!(notes["columns"][1]["nullable"], true);
+
     let view: Value = structure(&state, "shapes_view").await;
     assert_eq!(view["kind"], "view");
     assert_eq!(view["columns"][0]["name"], "a");
@@ -1543,7 +1547,7 @@ async fn graph_of_tables_and_views() {
                 { "name": "coupon_id", "type": "INTEGER", "primary_key": true, "nullable": false },
             ] },
             { "schema": null, "name": "accounts", "kind": "table", "columns": [
-                { "name": "id", "type": "INTEGER", "primary_key": true, "nullable": true },
+                { "name": "id", "type": "INTEGER", "primary_key": true, "nullable": false },
                 { "name": "email", "type": "TEXT", "primary_key": false, "nullable": false },
                 { "name": "region", "type": "TEXT", "primary_key": false, "nullable": true },
             ] },
@@ -1553,14 +1557,14 @@ async fn graph_of_tables_and_views() {
             ] },
             { "schema": null, "name": "broken", "kind": "view", "columns": [] },
             { "schema": null, "name": "coupons", "kind": "table", "columns": [
-                { "name": "id", "type": "INTEGER", "primary_key": true, "nullable": true },
+                { "name": "id", "type": "INTEGER", "primary_key": true, "nullable": false },
             ] },
             { "schema": null, "name": "employees", "kind": "table", "columns": [
-                { "name": "id", "type": "INTEGER", "primary_key": true, "nullable": true },
+                { "name": "id", "type": "INTEGER", "primary_key": true, "nullable": false },
                 { "name": "manager_id", "type": "INTEGER", "primary_key": false, "nullable": true },
             ] },
             { "schema": null, "name": "ghosts", "kind": "table", "columns": [
-                { "name": "id", "type": "INTEGER", "primary_key": true, "nullable": true },
+                { "name": "id", "type": "INTEGER", "primary_key": true, "nullable": false },
                 { "name": "haunt_id", "type": "INTEGER", "primary_key": false, "nullable": true },
             ] },
             { "schema": null, "name": "missing", "kind": "table", "columns": [] },
@@ -1570,12 +1574,12 @@ async fn graph_of_tables_and_views() {
                 { "name": "version", "type": "INTEGER", "primary_key": true, "nullable": false },
             ] },
             { "schema": null, "name": "orders", "kind": "table", "columns": [
-                { "name": "id", "type": "INTEGER", "primary_key": true, "nullable": true },
+                { "name": "id", "type": "INTEGER", "primary_key": true, "nullable": false },
                 { "name": "account_id", "type": "INTEGER", "primary_key": false, "nullable": false },
                 { "name": "coupon_id", "type": "INTEGER", "primary_key": false, "nullable": true },
             ] },
             { "schema": null, "name": "passports", "kind": "table", "columns": [
-                { "name": "id", "type": "INTEGER", "primary_key": true, "nullable": true },
+                { "name": "id", "type": "INTEGER", "primary_key": true, "nullable": false },
                 { "name": "account_id", "type": "INTEGER", "primary_key": false, "nullable": false },
             ] },
             { "schema": null, "name": "products", "kind": "table", "columns": [
@@ -1584,7 +1588,7 @@ async fn graph_of_tables_and_views() {
                 { "name": "title", "type": "VARCHAR(40)", "primary_key": false, "nullable": true },
             ] },
             { "schema": null, "name": "profiles", "kind": "table", "columns": [
-                { "name": "account_id", "type": "INTEGER", "primary_key": true, "nullable": true },
+                { "name": "account_id", "type": "INTEGER", "primary_key": true, "nullable": false },
                 { "name": "bio", "type": "TEXT", "primary_key": false, "nullable": true },
             ] },
             { "schema": null, "name": "regions", "kind": "table", "columns": [
@@ -1696,7 +1700,7 @@ async fn graph_of_tables_and_views() {
                 "fk_profiles_account_id",
                 ("profiles", vec!["account_id"]),
                 ("accounts", vec!["id"]),
-                true,
+                false,
                 true,
                 "cascade"
             ),

@@ -11,7 +11,10 @@ const TYPES: [&str; 9] = [
 const OBJECT_SQL: &str =
     "SELECT type, sql FROM sqlite_schema WHERE type IN ('table', 'view') AND name = ?1";
 
-pub const FIELDS_SQL: &str = "SELECT name, type, \"notnull\", dflt_value, pk, hidden \
+pub const FIELDS_SQL: &str = "SELECT name, type, \"notnull\" OR (pk = 1 AND upper(type) = 'INTEGER' \
+        AND (SELECT count(*) FROM pragma_table_info(?1) WHERE pk > 0) = 1 \
+        AND coalesce((SELECT NOT wr FROM pragma_table_list(?1) WHERE schema = 'main'), 0)), \
+    dflt_value, pk, hidden \
     FROM pragma_table_xinfo(?1) WHERE hidden <> 1 ORDER BY cid";
 
 const INDEXES_SQL: &str = "SELECT l.name, l.\"unique\", l.origin, s.sql \
