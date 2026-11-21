@@ -22,7 +22,7 @@ Errors use JSON-RPC error objects:
 ### `ping`
 
 ```json
-{ "name": "recordcrate-drivers", "version": "0.1.0", "protocol": 3 }
+{ "name": "recordcrate-drivers", "version": "0.1.0", "protocol": 4 }
 ```
 
 ### `describe`
@@ -253,3 +253,81 @@ Params `{ "query_id": "9F2D…" }`, result `{}`. Stops that `execute` if it is s
 ### `end_session`
 
 Params `{ "session": "5E0B7C1A-…" }`, result `{}`. Closes the session's server connections, rolling back anything uncommitted. Sent when a query tab closes.
+
+### `structure`
+
+Params `{ "database": "omnivault", "schema": "public", "object": "file_urls" }`. Everything the Structure tab shows for one table or view.
+
+```json
+{
+  "kind": "table",
+  "comment": null,
+  "columns": [
+    { "name": "id", "type": "text", "nullable": false, "default": null, "comment": null }
+  ],
+  "primary_key": ["id"],
+  "indexes": [
+    { "name": "file_urls_pkey", "columns": ["id"], "unique": true, "primary": true, "method": "btree", "condition": null }
+  ],
+  "foreign_keys": [
+    { "name": "file_urls_owner_fkey", "columns": ["owner_id"], "references": { "schema": "public", "table": "account", "columns": ["id"] }, "on_update": "no action", "on_delete": "cascade" }
+  ],
+  "checks": [{ "name": "file_urls_size_check", "expression": "size >= 0" }],
+  "triggers": [
+    { "name": "touch_updated_at", "timing": "before", "events": ["update"], "enabled": true, "definition": "CREATE TRIGGER …" }
+  ],
+  "ddl": "CREATE TABLE public.file_urls (…);",
+  "size": { "data": 16384, "indexes": 16384, "total": 32768 },
+  "options": {
+    "types": ["bigint", "boolean", "text", "timestamp with time zone", "…"],
+    "index_methods": ["btree", "hash", "gin", "gist", "brin"],
+    "actions": ["no action", "restrict", "cascade", "set null", "set default"],
+    "comments": true
+  }
+}
+```
+
+- Columns are in table order. `type` is the full type as the engine prints it, including length or precision.
+- `kind` is `"table"` or `"view"`. A view has no indexes, keys or checks, and its `ddl` is its definition.
+- `ddl` recreates the table with its constraints, indexes, triggers and comments, as one script.
+- `size` is in bytes, or null where the engine can't tell.
+- `options` drives the editor. `types` offers the engine's common types plus the database's own (enums, domains), and the field still accepts any type. `index_methods` is empty when the engine has only one kind of index. `comments` says whether columns and tables take comments.
+
+### `alter`
+
+Changes a table's structure in one go, in the order given. With `"preview": true`, nothing runs.
+
+```json
+{
+  "database": "omnivault",
+  "schema": "public",
+  "object": "file_urls",
+  "preview": false,
+  "changes": [
+    { "op": "add_column", "column": { "name": "size", "type": "bigint", "nullable": true, "default": "0", "comment": null } },
+    { "op": "alter_column", "name": "url", "rename": null, "type": "varchar(2048)", "nullable": false, "default": null, "comment": null },
+    { "op": "drop_column", "name": "download" },
+    { "op": "set_primary_key", "columns": ["id"] },
+    { "op": "add_index", "index": { "name": "file_urls_key_idx", "columns": ["file_key"], "unique": true, "method": "btree", "condition": null } },
+    { "op": "drop_index", "name": "old_idx" },
+    { "op": "add_foreign_key", "foreign_key": { "name": "file_urls_owner_fkey", "columns": ["owner_id"], "references": { "schema": "public", "table": "account", "columns": ["id"] }, "on_update": "no action", "on_delete": "cascade" } },
+    { "op": "drop_foreign_key", "name": "file_urls_owner_fkey" },
+    { "op": "add_check", "check": { "name": "size_positive", "expression": "size >= 0" } },
+    { "op": "drop_check", "name": "size_positive" },
+    { "op": "drop_trigger", "name": "touch_updated_at" },
+    { "op": "set_comment", "comment": "Uploaded files" }
+  ]
+}
+```
+
+- In `alter_column`, a null field means "leave as is". To drop a default, send `"default": ""`; to clear a comment, send `"comment": ""`.
+- `set_primary_key` with an empty list drops the primary key.
+- Three more ops act on the whole table and must be the only change in their request:
+  - `{ "op": "create_table", "columns": [ … ], "primary_key": ["id"] }` creates `object`.
+  - `{ "op": "drop_table" }`
+  - `{ "op": "truncate_table" }`
+- Identifiers are always quoted. Types, defaults, check expressions and index conditions are SQL the user wrote and go in as written. Types are checked against a plain pattern (words, digits, spaces, dots, quotes, brackets, parentheses and commas) so a type can't smuggle in another statement.
+- Postgres runs everything in one transaction. Engines whose `ALTER TABLE` can't make a change directly (SQLite, for most changes) rebuild the table: create a new one, copy the rows, swap it in, and recreate indexes and triggers, all in one transaction with foreign keys checked at the end.
+- An error rolls everything back and names the change, e.g. `"Change 2: column \"url\" contains null values"`.
+
+Result: `{ "statements": ["ALTER TABLE …", "…"] }`, the SQL that ran, or would run when previewing.
