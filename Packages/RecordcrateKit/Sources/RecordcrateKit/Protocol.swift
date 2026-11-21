@@ -184,6 +184,209 @@ public nonisolated struct QueryResult: Decodable, Sendable {
     public let truncated: Bool
 }
 
+public nonisolated struct Structure: Decodable, Sendable {
+    public struct Column: Codable, Hashable, Sendable {
+        public var name: String
+        public var type: String
+        public var nullable: Bool
+        public var `default`: String?
+        public var comment: String?
+
+        public init(name: String, type: String, nullable: Bool = true, default: String? = nil, comment: String? = nil) {
+            self.name = name
+            self.type = type
+            self.nullable = nullable
+            self.default = `default`
+            self.comment = comment
+        }
+    }
+
+    public struct Index: Codable, Hashable, Sendable {
+        public var name: String
+        public var columns: [String]
+        public var unique: Bool
+        public var primary = false
+        public var method: String?
+        public var condition: String?
+
+        public init(name: String, columns: [String] = [], unique: Bool = false, method: String? = nil, condition: String? = nil) {
+            self.name = name
+            self.columns = columns
+            self.unique = unique
+            self.method = method
+            self.condition = condition
+        }
+    }
+
+    public struct ForeignKey: Codable, Hashable, Sendable {
+        public struct Target: Codable, Hashable, Sendable {
+            public var schema: String?
+            public var table: String
+            public var columns: [String]
+
+            public init(schema: String? = nil, table: String = "", columns: [String] = []) {
+                self.schema = schema
+                self.table = table
+                self.columns = columns
+            }
+        }
+
+        public var name: String
+        public var columns: [String]
+        public var references: Target
+        public var onUpdate: String
+        public var onDelete: String
+
+        public init(name: String, columns: [String] = [], references: Target = Target(), onUpdate: String = "no action", onDelete: String = "no action") {
+            self.name = name
+            self.columns = columns
+            self.references = references
+            self.onUpdate = onUpdate
+            self.onDelete = onDelete
+        }
+    }
+
+    public struct Check: Codable, Hashable, Sendable {
+        public var name: String
+        public var expression: String
+
+        public init(name: String, expression: String = "") {
+            self.name = name
+            self.expression = expression
+        }
+    }
+
+    public struct Trigger: Decodable, Hashable, Sendable {
+        public let name: String
+        public let timing: String
+        public let events: [String]
+        public let enabled: Bool
+        public let definition: String
+    }
+
+    public struct Size: Decodable, Hashable, Sendable {
+        public let data: Int64
+        public let indexes: Int64
+        public let total: Int64
+    }
+
+    public struct Options: Decodable, Hashable, Sendable {
+        public let types: [String]
+        public let indexMethods: [String]
+        public let actions: [String]
+        public let comments: Bool
+    }
+
+    public let kind: DatabaseObject.Kind
+    public let comment: String?
+    public let columns: [Column]
+    public let primaryKey: [String]
+    public let indexes: [Index]
+    public let foreignKeys: [ForeignKey]
+    public let checks: [Check]
+    public let triggers: [Trigger]
+    public let ddl: String
+    public let size: Size?
+    public let options: Options
+}
+
+public nonisolated enum AlterChange: Encodable, Hashable, Sendable {
+    case addColumn(Structure.Column)
+    case alterColumn(name: String, rename: String? = nil, type: String? = nil, nullable: Bool? = nil, default: String? = nil, comment: String? = nil)
+    case dropColumn(String)
+    case setPrimaryKey([String])
+    case addIndex(Structure.Index)
+    case dropIndex(String)
+    case addForeignKey(Structure.ForeignKey)
+    case dropForeignKey(String)
+    case addCheck(Structure.Check)
+    case dropCheck(String)
+    case dropTrigger(String)
+    case setComment(String)
+    case createTable(columns: [Structure.Column], primaryKey: [String])
+    case dropTable
+    case truncateTable
+
+    private enum Keys: String, CodingKey {
+        case op, name, rename, type, nullable, `default`, comment, column, columns, index, foreignKey, check, primaryKey
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: Keys.self)
+        switch self {
+        case .addColumn(let column):
+            try container.encode("add_column", forKey: .op)
+            try container.encode(column, forKey: .column)
+        case .alterColumn(let name, let rename, let type, let nullable, let `default`, let comment):
+            try container.encode("alter_column", forKey: .op)
+            try container.encode(name, forKey: .name)
+            try container.encodeIfPresent(rename, forKey: .rename)
+            try container.encodeIfPresent(type, forKey: .type)
+            try container.encodeIfPresent(nullable, forKey: .nullable)
+            try container.encodeIfPresent(`default`, forKey: .default)
+            try container.encodeIfPresent(comment, forKey: .comment)
+        case .dropColumn(let name):
+            try container.encode("drop_column", forKey: .op)
+            try container.encode(name, forKey: .name)
+        case .setPrimaryKey(let columns):
+            try container.encode("set_primary_key", forKey: .op)
+            try container.encode(columns, forKey: .columns)
+        case .addIndex(let index):
+            try container.encode("add_index", forKey: .op)
+            try container.encode(index, forKey: .index)
+        case .dropIndex(let name):
+            try container.encode("drop_index", forKey: .op)
+            try container.encode(name, forKey: .name)
+        case .addForeignKey(let key):
+            try container.encode("add_foreign_key", forKey: .op)
+            try container.encode(key, forKey: .foreignKey)
+        case .dropForeignKey(let name):
+            try container.encode("drop_foreign_key", forKey: .op)
+            try container.encode(name, forKey: .name)
+        case .addCheck(let check):
+            try container.encode("add_check", forKey: .op)
+            try container.encode(check, forKey: .check)
+        case .dropCheck(let name):
+            try container.encode("drop_check", forKey: .op)
+            try container.encode(name, forKey: .name)
+        case .dropTrigger(let name):
+            try container.encode("drop_trigger", forKey: .op)
+            try container.encode(name, forKey: .name)
+        case .setComment(let comment):
+            try container.encode("set_comment", forKey: .op)
+            try container.encode(comment, forKey: .comment)
+        case .createTable(let columns, let primaryKey):
+            try container.encode("create_table", forKey: .op)
+            try container.encode(columns, forKey: .columns)
+            try container.encode(primaryKey, forKey: .primaryKey)
+        case .dropTable:
+            try container.encode("drop_table", forKey: .op)
+        case .truncateTable:
+            try container.encode("truncate_table", forKey: .op)
+        }
+    }
+}
+
+public nonisolated struct AlterRequest: Encodable, Sendable {
+    public var database: String
+    public var schema: String?
+    public var object: String
+    public var preview: Bool
+    public var changes: [AlterChange]
+
+    public init(database: String, schema: String?, object: String, preview: Bool, changes: [AlterChange]) {
+        self.database = database
+        self.schema = schema
+        self.object = object
+        self.preview = preview
+        self.changes = changes
+    }
+}
+
+public nonisolated struct Altered: Decodable, Sendable {
+    public let statements: [String]
+}
+
 public extension DriverProcess {
     nonisolated func describe() async throws -> [Engine] {
         let description: Description = try await request("describe")
@@ -220,6 +423,14 @@ public extension DriverProcess {
         try await request("execute", params: params)
     }
 
+    nonisolated func structure(database: String, schema: String?, object: String) async throws -> Structure {
+        try await request("structure", params: ObjectLocation(database: database, schema: schema, object: object))
+    }
+
+    nonisolated func alter(_ params: AlterRequest) async throws -> Altered {
+        try await request("alter", params: params)
+    }
+
     nonisolated func cancel(queryId: String) async throws {
         let _: Empty = try await request("cancel", params: ["query_id": queryId])
     }
@@ -242,4 +453,10 @@ private nonisolated struct Named: Decodable {
 private nonisolated struct Location: Encodable {
     let database: String
     let schema: String?
+}
+
+private nonisolated struct ObjectLocation: Encodable {
+    let database: String
+    let schema: String?
+    let object: String
 }

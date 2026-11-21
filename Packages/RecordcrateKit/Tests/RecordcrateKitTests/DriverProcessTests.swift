@@ -175,6 +175,51 @@ struct DriverProcessTests {
         try await driver.endSession("s1")
     }
 
+    @Test func decodesStructure() async throws {
+        let driver = try DriverProcess(executable: fakeDriver("""
+            read line
+            id=$(echo "$line" | sed -E 's/.*"id":([0-9]+).*/\\1/')
+            for part in '"method":"structure"' '"object":"files"' '"schema":"public"'; do
+                case "$line" in *"$part"*) ;; *) exit 1 ;; esac
+            done
+            echo '{"jsonrpc":"2.0","id":'$id',"result":{"kind":"table","comment":null,"columns":[{"name":"id","type":"text","nullable":false,"default":null,"comment":"Key"}],"primary_key":["id"],"indexes":[{"name":"files_pkey","columns":["id"],"unique":true,"primary":true,"method":"btree","condition":null}],"foreign_keys":[{"name":"files_owner_fkey","columns":["owner_id"],"references":{"schema":"public","table":"account","columns":["id"]},"on_update":"no action","on_delete":"cascade"}],"checks":[{"name":"files_size_check","expression":"size >= 0"}],"triggers":[{"name":"touch","timing":"before","events":["update"],"enabled":true,"definition":"CREATE TRIGGER touch"}],"ddl":"CREATE TABLE files ();","size":null,"options":{"types":["text"],"index_methods":[],"actions":["cascade"],"comments":false}}}'
+            """))
+
+        let structure = try await driver.structure(database: "main", schema: "public", object: "files")
+
+        #expect(structure.kind == .table)
+        #expect(structure.columns == [Structure.Column(name: "id", type: "text", nullable: false, comment: "Key")])
+        #expect(structure.indexes.first?.primary == true)
+        #expect(structure.foreignKeys.first?.references == Structure.ForeignKey.Target(schema: "public", table: "account", columns: ["id"]))
+        #expect(structure.foreignKeys.first?.onDelete == "cascade")
+        #expect(structure.checks.first?.expression == "size >= 0")
+        #expect(structure.triggers.first?.events == ["update"])
+        #expect(structure.size == nil)
+        #expect(structure.options.indexMethods.isEmpty)
+        #expect(!structure.options.comments)
+    }
+
+    @Test func sendsAlterAndDecodesTheResult() async throws {
+        let driver = try DriverProcess(executable: fakeDriver("""
+            read line
+            id=$(echo "$line" | sed -E 's/.*"id":([0-9]+).*/\\1/')
+            for part in '"method":"alter"' '"preview":true' '"op":"alter_column"' '"rename":"url"' '"default":""' '"op":"set_primary_key"' '"columns":["id"]' '"foreign_key":{' '"on_delete":"cascade"' '"op":"create_table"' '"primary_key":[]'; do
+                case "$line" in *"$part"*) ;; *) exit 1 ;; esac
+            done
+            case "$line" in *'"type"'*) exit 1 ;; esac
+            echo '{"jsonrpc":"2.0","id":'$id',"result":{"statements":["ALTER TABLE a"]}}'
+            """))
+
+        let altered = try await driver.alter(AlterRequest(database: "main", schema: nil, object: "files", preview: true, changes: [
+            .alterColumn(name: "link", rename: "url", default: ""),
+            .setPrimaryKey(["id"]),
+            .addForeignKey(Structure.ForeignKey(name: "fk", columns: ["owner_id"], references: .init(table: "account", columns: ["id"]), onDelete: "cascade")),
+            .createTable(columns: [], primaryKey: []),
+        ]))
+
+        #expect(altered.statements == ["ALTER TABLE a"])
+    }
+
     private func fakeDriver(_ script: String) throws -> URL {
         let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
