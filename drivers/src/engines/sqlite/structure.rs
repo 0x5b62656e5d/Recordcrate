@@ -1,6 +1,6 @@
 use crate::Error;
 use crate::engines::structure::{
-    self, Check, Definition, Field, ForeignKey, Index, Size, Target, Token, Trigger,
+    self, Check, Definition, Field, ForeignKey, Index, Reference, Size, Target, Token, Trigger,
 };
 use rusqlite::{Connection, OptionalExtension, Rows, Statement};
 
@@ -26,6 +26,10 @@ const FOREIGN_KEYS_SQL: &str = "SELECT id, \"table\", \"from\", \"to\", on_updat
     FROM pragma_foreign_key_list(?1) ORDER BY id DESC, seq";
 
 const PARENT_KEY_SQL: &str = "SELECT name FROM pragma_table_info(?1) WHERE pk > 0 ORDER BY pk";
+
+const TABLES_SQL: &str = r"SELECT name FROM sqlite_schema
+    WHERE type = 'table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\' AND name <> ?1 COLLATE NOCASE
+    ORDER BY name";
 
 const TRIGGERS_SQL: &str = "SELECT name, sql FROM sqlite_schema \
     WHERE type = 'trigger' AND tbl_name = ?1 ORDER BY name";
@@ -124,6 +128,7 @@ pub fn inspect(connection: &Connection, object: &str) -> Result<Inspected, Error
     }
 
     let foreign_keys: Vec<ForeignKey> = foreign_keys(connection, object)?;
+    let referenced_by: Vec<Reference> = referenced_by(connection, object)?;
 
     let parsed: Vec<(Option<String>, String)> = if kind == "table" {
         checks(&sql)
@@ -190,6 +195,7 @@ pub fn inspect(connection: &Connection, object: &str) -> Result<Inspected, Error
                 false,
             ),
             primary_key: keys.into_iter().map(|(_, name)| name).collect(),
+            referenced_by,
             size,
             triggers,
         },
@@ -256,6 +262,33 @@ fn foreign_keys(connection: &Connection, object: &str) -> Result<Vec<ForeignKey>
     }
 
     Ok(keys)
+}
+
+fn referenced_by(connection: &Connection, object: &str) -> Result<Vec<Reference>, Error> {
+    let mut statement: Statement = connection.prepare(TABLES_SQL)?;
+    let tables: Vec<String> = statement
+        .query_map([object], |row| row.get(0))?
+        .collect::<Result<Vec<String>, rusqlite::Error>>()?;
+
+    let mut found: Vec<Reference> = Vec::new();
+    for table in tables {
+        for key in foreign_keys(connection, &table)? {
+            if !key.references.table.eq_ignore_ascii_case(object) {
+                continue;
+            }
+            found.push(Reference {
+                columns: key.columns,
+                name: key.name,
+                on_delete: key.on_delete,
+                on_update: key.on_update,
+                references: key.references.columns,
+                schema: None,
+                table: table.clone(),
+            });
+        }
+    }
+
+    Ok(found)
 }
 
 fn size(connection: &Connection, object: &str) -> Option<Size> {

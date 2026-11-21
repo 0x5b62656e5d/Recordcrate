@@ -25,6 +25,7 @@ pub struct Definition {
     pub kind: String,
     pub options: Options,
     pub primary_key: Vec<String>,
+    pub referenced_by: Vec<Reference>,
     pub size: Option<Size>,
     pub triggers: Vec<Trigger>,
 }
@@ -61,6 +62,17 @@ pub struct ForeignKey {
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Target {
     pub columns: Vec<String>,
+    pub schema: Option<String>,
+    pub table: String,
+}
+
+#[derive(Serialize)]
+pub struct Reference {
+    pub columns: Vec<String>,
+    pub name: String,
+    pub on_delete: String,
+    pub on_update: String,
+    pub references: Vec<String>,
     pub schema: Option<String>,
     pub table: String,
 }

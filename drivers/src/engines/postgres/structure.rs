@@ -1,7 +1,7 @@
 use super::{db_error, primary_key};
 use crate::Error;
 use crate::engines::structure::{
-    self, Check, Definition, Field, ForeignKey, Index, Size, Target, Token, Trigger,
+    self, Check, Definition, Field, ForeignKey, Index, Reference, Size, Target, Token, Trigger,
 };
 use crate::engines::{quote, string_literal};
 use tokio_postgres::{Client, Row};
@@ -82,6 +82,18 @@ const FOREIGN_KEYS_SQL: &str = "SELECT c.conname, \
     JOIN pg_namespace rn ON rn.oid = rc.relnamespace \
     WHERE c.conrelid = $1 AND c.contype = 'f' \
     ORDER BY c.conname";
+
+const REFERENCED_BY_SQL: &str = "SELECT c.conname, tn.nspname, tc.relname, \
+    ARRAY(SELECT a.attname::text FROM unnest(c.conkey) WITH ORDINALITY k(attnum, n) \
+        JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum ORDER BY k.n), \
+    ARRAY(SELECT a.attname::text FROM unnest(c.confkey) WITH ORDINALITY k(attnum, n) \
+        JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.attnum ORDER BY k.n), \
+    c.confupdtype::text, c.confdeltype::text \
+    FROM pg_constraint c \
+    JOIN pg_class tc ON tc.oid = c.conrelid \
+    JOIN pg_namespace tn ON tn.oid = tc.relnamespace \
+    WHERE c.confrelid = $1 AND c.conrelid <> $1 AND c.contype = 'f' AND c.conparentid = 0 \
+    ORDER BY tn.nspname, tc.relname, c.conname";
 
 const CHECKS_SQL: &str = "SELECT conname, pg_get_constraintdef(oid, true) FROM pg_constraint \
     WHERE conrelid = $1 AND contype = 'c' ORDER BY conname";
@@ -199,6 +211,20 @@ pub async fn inspect(
                 schema: row.get(2),
                 table: row.get(3),
             },
+        })
+        .collect();
+
+    let referenced_by: Vec<Reference> = query(client, REFERENCED_BY_SQL, oid)
+        .await?
+        .iter()
+        .map(|row| Reference {
+            columns: row.get(3),
+            name: row.get(0),
+            on_delete: action(row.get(6)).to_string(),
+            on_update: action(row.get(5)).to_string(),
+            references: row.get(4),
+            schema: row.get(1),
+            table: row.get(2),
         })
         .collect();
 
@@ -323,6 +349,7 @@ pub async fn inspect(
             kind: kind.to_string(),
             options: structure::options(types, index_methods, true),
             primary_key: primary_key(client, oid).await?,
+            referenced_by,
             size,
             triggers,
         },
