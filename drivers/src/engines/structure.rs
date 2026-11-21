@@ -217,6 +217,26 @@ pub fn parenthesized<'a>(sql: &'a str, tokens: &[Token], open: usize) -> Option<
     Some((sql[tokens[open].end..tokens[close].start].trim(), close))
 }
 
+pub fn split(sql: &str) -> Vec<&str> {
+    let tokens: Vec<Token> = tokens(sql);
+    let mut parts: Vec<&str> = Vec::new();
+    let mut depth: usize = 0;
+    let mut start: usize = 0;
+    for token in &tokens {
+        if token.symbol(sql, '(') {
+            depth += 1;
+        } else if token.symbol(sql, ')') {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && token.symbol(sql, ',') {
+            parts.push(sql[start..token.start].trim());
+            start = token.end;
+        }
+    }
+    parts.push(sql[start..].trim());
+
+    parts.into_iter().filter(|part| !part.is_empty()).collect()
+}
+
 fn quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
     let mut index: usize = start + 1;
     while index < bytes.len() {

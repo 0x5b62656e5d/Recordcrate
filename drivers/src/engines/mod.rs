@@ -172,7 +172,7 @@ impl Session {
         match self {
             Session::Postgres(session) => session.structure(params).await,
             Session::Redis(_) => Err("Redis keys have no table structure".into()),
-            Session::Sqlite(_) => Err("SQLite table structure isn't supported yet".into()),
+            Session::Sqlite(session) => session.structure(params).await,
         }
     }
 
