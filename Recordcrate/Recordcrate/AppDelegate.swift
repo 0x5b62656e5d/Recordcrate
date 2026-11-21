@@ -32,4 +32,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: "Cancel")
         return alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
     }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        workspace.closeTunnels()
+    }
 }

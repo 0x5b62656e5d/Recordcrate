@@ -265,7 +265,7 @@ struct ConnectionSheet: View {
     private func test() async {
         status = .testing
         do {
-            let (server, duration) = try await workspace.test(connection, password: password)
+            let (server, duration) = try await workspace.test(connection, password: password, sshPassword: "")
             status = .connected("Connected · \(server) · \(duration.formatted(.units(allowed: [.milliseconds])))")
         } catch {
             status = .failed(error.localizedDescription)

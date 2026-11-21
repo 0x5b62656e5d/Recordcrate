@@ -40,6 +40,7 @@ struct Editing: Identifiable {
 
 @Observable final class Workspace {
     static let helper = Bundle.main.bundleURL.appending(path: "Contents/Helpers/recordcrate-drivers")
+    static let askpass = Bundle.main.url(forResource: "ssh-askpass", withExtension: nil)
 
     var engines: [Engine] = []
     var connections: [SavedConnection] = []
@@ -127,6 +128,7 @@ struct Editing: Identifiable {
     }
 
     private var processes: [UUID: DriverProcess] = [:]
+    private var tunnels: [UUID: SSHTunnel] = [:]
     @ObservationIgnored private let store = ConnectionStore()
     @ObservationIgnored private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Recordcrate", category: "workspace")
 
@@ -197,6 +199,7 @@ struct Editing: Identifiable {
     private func drop(_ id: UUID) {
         let process = processes.removeValue(forKey: id)
         Task { await process?.terminate() }
+        tunnels.removeValue(forKey: id)?.close()
 
         servers[id] = nil
         databases[id] = nil
@@ -282,11 +285,18 @@ struct Editing: Identifiable {
         }
     }
 
-    func test(_ connection: SavedConnection, password: String) async throws -> (server: String, duration: Duration) {
+    func test(_ connection: SavedConnection, password: String, sshPassword: String) async throws -> (server: String, duration: Duration) {
         let process = try DriverProcess(executable: Self.helper)
         let start = ContinuousClock.now
-        let connected = try await process.connect(connection.connectParams(password: password))
+        let tunnel = connection.ssh.enabled ? try await openTunnel(connection, password: sshPassword) { _ in } : nil
+        defer { tunnel?.close() }
+
+        let connected = try await process.connect(connection.connectParams(password: password, tunnelPort: tunnel?.port))
         return (connected.server, .now - start)
+    }
+
+    func closeTunnels() {
+        for tunnel in tunnels.values { tunnel.close() }
     }
 
     func newConnection() {
@@ -385,7 +395,16 @@ struct Editing: Identifiable {
         processes[id] = process
 
         do {
-            let connected = try await process.connect(connection.connectParams(password: password))
+            var tunnelPort: Int?
+            if connection.ssh.enabled {
+                let sshPassword = connection.ssh.auth == .password && connection.ssh.passwordPolicy == .keychain ? Keychain.password(for: id, ssh: true) : nil
+                let tunnel = try await openTunnel(connection, password: sshPassword) { [weak self] reason in self?.tunnelClosed(id, reason: reason) }
+                guard processes[id] === process else { return tunnel.close() }
+                tunnels[id] = tunnel
+                tunnelPort = tunnel.port
+            }
+
+            let connected = try await process.connect(connection.connectParams(password: password, tunnelPort: tunnelPort))
             servers[id] = connected.server
             current = DatabaseRef(connection: id, database: connected.database)
             databases[id] = try await process.databases()
@@ -540,6 +559,15 @@ struct Editing: Identifiable {
     private func kind(of node: Node) -> DatabaseObject.Kind? {
         guard case .object(let id, let database, let schema, let name) = node else { return nil }
         return objects[schema.map { .schema(id, database, $0) } ?? .database(id, database)]?.first { $0.name == name }?.kind
+    }
+
+    private func openTunnel(_ connection: SavedConnection, password: String?, onExit: @escaping (String) -> Void) async throws -> SSHTunnel {
+        try await SSHTunnel(connection, defaultPort: engine(connection.engine)?.defaultPort, askpass: Self.askpass, password: password, onExit: onExit)
+    }
+
+    private func tunnelClosed(_ id: UUID, reason: String) {
+        drop(id)
+        errors[.connection(id)] = "SSH tunnel closed: \(reason)"
     }
 
     private func exited(_ process: DriverProcess, connection id: UUID) {
