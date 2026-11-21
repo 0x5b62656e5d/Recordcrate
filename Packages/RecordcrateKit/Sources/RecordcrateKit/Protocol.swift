@@ -256,6 +256,16 @@ public nonisolated struct Structure: Decodable, Sendable {
         }
     }
 
+    public struct Reference: Decodable, Hashable, Sendable {
+        public let name: String
+        public let schema: String?
+        public let table: String
+        public let columns: [String]
+        public let references: [String]
+        public let onUpdate: String
+        public let onDelete: String
+    }
+
     public struct Trigger: Decodable, Hashable, Sendable {
         public let name: String
         public let timing: String
@@ -284,6 +294,7 @@ public nonisolated struct Structure: Decodable, Sendable {
     public let indexes: [Index]
     public let foreignKeys: [ForeignKey]
     public let checks: [Check]
+    public let referencedBy: [Reference]
     public let triggers: [Trigger]
     public let ddl: String
     public let size: Size?

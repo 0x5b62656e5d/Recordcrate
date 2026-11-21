@@ -182,7 +182,7 @@ struct DriverProcessTests {
             for part in '"method":"structure"' '"object":"files"' '"schema":"public"'; do
                 case "$line" in *"$part"*) ;; *) exit 1 ;; esac
             done
-            echo '{"jsonrpc":"2.0","id":'$id',"result":{"kind":"table","comment":null,"columns":[{"name":"id","type":"text","nullable":false,"default":null,"comment":"Key"}],"primary_key":["id"],"indexes":[{"name":"files_pkey","columns":["id"],"unique":true,"primary":true,"method":"btree","condition":null}],"foreign_keys":[{"name":"files_owner_fkey","columns":["owner_id"],"references":{"schema":"public","table":"account","columns":["id"]},"on_update":"no action","on_delete":"cascade"}],"checks":[{"name":"files_size_check","expression":"size >= 0"}],"triggers":[{"name":"touch","timing":"before","events":["update"],"enabled":true,"definition":"CREATE TRIGGER touch"}],"ddl":"CREATE TABLE files ();","size":null,"options":{"types":["text"],"index_methods":[],"actions":["cascade"],"comments":false}}}'
+            echo '{"jsonrpc":"2.0","id":'$id',"result":{"kind":"table","comment":null,"columns":[{"name":"id","type":"text","nullable":false,"default":null,"comment":"Key"}],"primary_key":["id"],"indexes":[{"name":"files_pkey","columns":["id"],"unique":true,"primary":true,"method":"btree","condition":null}],"foreign_keys":[{"name":"files_owner_fkey","columns":["owner_id"],"references":{"schema":"public","table":"account","columns":["id"]},"on_update":"no action","on_delete":"cascade"}],"checks":[{"name":"files_size_check","expression":"size >= 0"}],"referenced_by":[{"name":"uploads_file_fkey","schema":"public","table":"uploads","columns":["file_id"],"references":["id"],"on_update":"no action","on_delete":"cascade"}],"triggers":[{"name":"touch","timing":"before","events":["update"],"enabled":true,"definition":"CREATE TRIGGER touch"}],"ddl":"CREATE TABLE files ();","size":null,"options":{"types":["text"],"index_methods":[],"actions":["cascade"],"comments":false}}}'
             """))
 
         let structure = try await driver.structure(database: "main", schema: "public", object: "files")
@@ -193,6 +193,9 @@ struct DriverProcessTests {
         #expect(structure.foreignKeys.first?.references == Structure.ForeignKey.Target(schema: "public", table: "account", columns: ["id"]))
         #expect(structure.foreignKeys.first?.onDelete == "cascade")
         #expect(structure.checks.first?.expression == "size >= 0")
+        #expect(structure.referencedBy.first?.table == "uploads")
+        #expect(structure.referencedBy.first?.references == ["id"])
+        #expect(structure.referencedBy.first?.onDelete == "cascade")
         #expect(structure.triggers.first?.events == ["update"])
         #expect(structure.size == nil)
         #expect(structure.options.indexMethods.isEmpty)
