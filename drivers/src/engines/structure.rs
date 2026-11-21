@@ -1,5 +1,11 @@
+use crate::Error;
+use crate::engines::quote;
+use crate::params::Edit;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
+pub const WHOLE_TABLE_OPS: [&str; 3] = ["create_table", "drop_table", "truncate_table"];
 pub const ACTIONS: [&str; 5] = [
     "no action",
     "restrict",
@@ -89,6 +95,11 @@ pub struct Options {
     pub types: Vec<String>,
 }
 
+#[derive(Serialize)]
+pub struct Altered {
+    pub statements: Vec<String>,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
     Quoted,
@@ -141,6 +152,102 @@ pub fn options(types: Vec<String>, index_methods: Vec<String>, comments: bool) -
         index_methods,
         types,
     }
+}
+
+pub fn alone(changes: &[Edit]) -> Result<(), Error> {
+    if changes.is_empty() {
+        return Err("No changes".into());
+    }
+    let whole: Option<&Edit> = changes
+        .iter()
+        .find(|change| WHOLE_TABLE_OPS.contains(&change.op.as_str()));
+    match whole {
+        Some(change) if changes.len() > 1 => {
+            Err(format!("{} must be the only change", change.op).into())
+        }
+        _ => Ok(()),
+    }
+}
+
+pub fn numbered<T>(number: usize, result: Result<T, Error>) -> Result<T, Error> {
+    result.map_err(|err| format!("Change {}: {}", number, err).into())
+}
+
+pub fn need<'a, T>(value: &'a Option<T>, name: &str) -> Result<&'a T, Error> {
+    value
+        .as_ref()
+        .ok_or_else(|| format!("Missing {}", name).into())
+}
+
+pub fn named<'a>(value: &'a Option<String>, name: &str) -> Result<&'a str, Error> {
+    given(value.as_deref().unwrap_or_default(), name)
+}
+
+pub fn given<'a>(value: &'a str, name: &str) -> Result<&'a str, Error> {
+    if value.trim().is_empty() {
+        return Err(format!("Missing {}", name).into());
+    }
+
+    Ok(value)
+}
+
+pub fn list<T: DeserializeOwned>(value: &Option<Value>, name: &str) -> Result<Vec<T>, Error> {
+    let value: &Value = need(value, name)?;
+
+    serde_json::from_value(value.clone()).map_err(|err| format!("Invalid {}: {}", name, err).into())
+}
+
+pub fn check_type(r#type: &str) -> Result<(), Error> {
+    let allowed = |character: char| character.is_alphanumeric() || " _.\"[](),".contains(character);
+    if r#type.trim().is_empty() {
+        return Err("Missing type".into());
+    }
+    if !r#type.chars().all(allowed) {
+        return Err(format!("Invalid type: {}", r#type).into());
+    }
+
+    Ok(())
+}
+
+pub fn action(action: &str) -> Result<String, Error> {
+    let lower: String = action.trim().to_lowercase();
+    if !ACTIONS.contains(&lower.as_str()) {
+        return Err(format!("Invalid action: {}", action).into());
+    }
+
+    Ok(lower.to_uppercase())
+}
+
+pub fn columns(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|name| quote(name))
+        .collect::<Vec<String>>()
+        .join(", ")
+}
+
+pub fn filled(value: &Option<String>) -> Option<&str> {
+    value.as_deref().filter(|value| !value.trim().is_empty())
+}
+
+pub fn has(names: &[String], name: &str) -> bool {
+    names.iter().any(|candidate| candidate == name)
+}
+
+pub fn existing(names: &[String], name: &str, what: &str) -> Result<(), Error> {
+    if !has(names, name) {
+        return Err(format!("No such {}: {}", what, name).into());
+    }
+
+    Ok(())
+}
+
+pub fn unused(names: &[String], name: &str, what: &str) -> Result<(), Error> {
+    if has(names, name) {
+        return Err(format!("The {} {} already exists", what, name).into());
+    }
+
+    Ok(())
 }
 
 pub fn tokens(sql: &str) -> Vec<Token> {

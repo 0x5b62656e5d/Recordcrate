@@ -1,4 +1,5 @@
 use crate::Error;
+use crate::engines::structure::{Check, Field, ForeignKey, Index};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -98,6 +99,33 @@ pub struct Structure {
     pub database: String,
     pub object: Option<String>,
     pub schema: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct Alter {
+    pub changes: Vec<Edit>,
+    pub database: String,
+    pub object: Option<String>,
+    #[serde(default)]
+    pub preview: bool,
+    pub schema: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct Edit {
+    pub check: Option<Check>,
+    pub column: Option<Field>,
+    pub columns: Option<Value>,
+    pub comment: Option<String>,
+    pub default: Option<String>,
+    pub foreign_key: Option<ForeignKey>,
+    pub index: Option<Index>,
+    pub name: Option<String>,
+    pub nullable: Option<bool>,
+    pub op: String,
+    pub primary_key: Option<Vec<String>>,
+    pub rename: Option<String>,
+    pub r#type: Option<String>,
 }
 
 pub fn parse<T: DeserializeOwned>(params: Option<Value>) -> Result<T, Error> {

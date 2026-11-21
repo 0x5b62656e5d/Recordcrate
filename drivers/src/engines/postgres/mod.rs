@@ -1,15 +1,16 @@
+pub mod alter;
 pub mod structure;
 pub mod tls;
 
 use crate::Error;
 use crate::engines::changes::{self, Dialect, Write};
 use crate::engines::queries::Queries;
-use crate::engines::structure::Definition;
+use crate::engines::structure::{Altered, Definition};
 use crate::engines::{
     Applied, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, Reference, Total,
     keyword, offset, order_by, quote, required, string_literal, tls_mode, where_clause,
 };
-use crate::params::{Apply, Browse, Connect, Execute, Objects, Structure};
+use crate::params::{Alter, Apply, Browse, Connect, Execute, Objects, Structure};
 use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::error::Error as _;
@@ -355,6 +356,45 @@ impl Session {
             structure::inspect(client, oid, schema, object).await?;
 
         Ok(inspected.definition)
+    }
+
+    pub async fn alter(&self, params: Alter) -> Result<Altered, Error> {
+        if self.read_only && !params.preview {
+            return Err(READ_ONLY.into());
+        }
+
+        let schema: &str = required(&params.schema, "schema")?;
+        let object: &str = required(&params.object, "object")?;
+        let link: Arc<Link> = self.link(&params.database, None).await?;
+        let _turn: MutexGuard<'_, ()> = link.turn.lock().await;
+        let client: &Client = &link.client;
+
+        let creating: bool = params
+            .changes
+            .first()
+            .is_some_and(|change| change.op == "create_table");
+        let current: Option<structure::Inspected> = if creating {
+            None
+        } else {
+            let oid: u32 = relation(client, schema, object).await?.get(0);
+            Some(structure::inspect(client, oid, schema, object).await?)
+        };
+        let steps: Vec<alter::Step> =
+            alter::plan(schema, object, current.as_ref(), &params.changes)?;
+        let statements: Vec<String> = steps.iter().map(|step| step.sql.clone()).collect();
+        if params.preview {
+            return Ok(Altered { statements });
+        }
+
+        alter::run(client, &steps).await?;
+        log::info!(
+            "Altered {}.{} with {} statements",
+            schema,
+            object,
+            steps.len()
+        );
+
+        Ok(Altered { statements })
     }
 
     pub async fn execute(&self, params: Execute) -> Result<Outcome, Error> {
