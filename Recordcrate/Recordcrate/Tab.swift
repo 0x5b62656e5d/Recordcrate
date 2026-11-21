@@ -6,12 +6,14 @@ enum Tab: Identifiable {
     case browse(BrowseTab)
     case query(QueryTab)
     case create(StructureEditor)
+    case graph(GraphTab)
 
     var id: Node {
         switch self {
         case .browse(let tab): tab.id
         case .query(let tab): tab.id
         case .create(let editor): editor.id
+        case .graph(let tab): tab.id
         }
     }
 
@@ -20,6 +22,7 @@ enum Tab: Identifiable {
         case .browse(let tab): tab.name
         case .query(let tab): tab.name
         case .create(let editor): editor.title
+        case .graph: "Relationships"
         }
     }
 
@@ -27,7 +30,7 @@ enum Tab: Identifiable {
         switch self {
         case .browse(let tab): tab.changeCount + tab.structure.changeCount
         case .create(let editor): editor.changeCount
-        case .query: 0
+        case .query, .graph: 0
         }
     }
 
@@ -36,6 +39,7 @@ enum Tab: Identifiable {
         case .browse(let tab): tab.id.database.map { DatabaseRef(connection: tab.id.connection, database: $0) }
         case .query(let tab): tab.ref
         case .create(let editor): DatabaseRef(connection: editor.id.connection, database: editor.database)
+        case .graph(let tab): DatabaseRef(connection: tab.id.connection, database: tab.database)
         }
     }
 }

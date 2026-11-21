@@ -79,7 +79,12 @@ struct StructureCards: View {
     private var relations: some View {
         let incoming = editor.original?.referencedBy ?? []
 
-        return card("Relations") {
+        return card("Relations", accessory: {
+            Button("Show in Graph", systemImage: "point.3.connected.trianglepath.dotted") { workspace.showGraph(editor.id) }
+                .labelStyle(.iconOnly)
+                .buttonStyle(.borderless)
+                .help("Show in Graph")
+        }) {
             plus {
                 let name = editor.uniqueName("\(editor.name)_fkey", in: editor.draft.foreignKeys.map(\.value.name))
                 editor.add(\.foreignKeys, Structure.ForeignKey(name: name, references: .init(schema: editor.schema)), "Add Foreign Key")
@@ -252,11 +257,12 @@ struct StructureCards: View {
             .buttonStyle(.borderless)
     }
 
-    private func card(_ title: String, @ViewBuilder trailing: () -> some View, @ViewBuilder content: () -> some View) -> some View {
+    private func card(_ title: String, @ViewBuilder accessory: () -> some View = { EmptyView() }, @ViewBuilder trailing: () -> some View, @ViewBuilder content: () -> some View) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 SectionLabel(title)
                 Spacer()
+                accessory()
                 if editor.isEditable { trailing() }
             }
             .frame(height: 18)

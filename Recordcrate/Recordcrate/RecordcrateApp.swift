@@ -69,8 +69,20 @@ import Truss
             }
 
             CommandGroup(before: .toolbar) {
+                let graph = delegate.workspace.activeGraph
+
                 Button("Reload") { delegate.workspace.reloadCurrent() }
                     .keyboardShortcut("r")
+                Divider()
+                Button("Zoom In") { graph?.view?.zoom(by: 1.25) }
+                    .keyboardShortcut("=")
+                    .disabled(graph == nil)
+                Button("Zoom Out") { graph?.view?.zoom(by: 0.8) }
+                    .keyboardShortcut("-")
+                    .disabled(graph == nil)
+                Button("Zoom to Fit") { graph?.view?.fit() }
+                    .keyboardShortcut("0")
+                    .disabled(graph == nil)
                 Divider()
             }
 

@@ -22,6 +22,9 @@ struct TabArea: View {
                     }
                     .padding(.horizontal, 10)
                     .frame(height: 38)
+                case .graph(let tab):
+                    GraphTabView(tab: tab)
+                        .id(tab.id)
                 }
             }
             .navigationTitle(tab.name)
@@ -65,6 +68,7 @@ struct TabArea: View {
         case .browse(let tab): tab.schema ?? ""
         case .query(let tab): tab.database
         case .create(let editor): editor.schema ?? editor.database
+        case .graph(let tab): tab.subtitle
         }
     }
 

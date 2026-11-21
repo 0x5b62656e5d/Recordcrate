@@ -10,17 +10,18 @@ enum Node: Hashable {
     case object(UUID, String, String?, String)
     case query(UUID, UUID)
     case newTable(UUID, String, String?, UUID)
+    case graph(UUID, String)
 
     var connection: UUID {
         switch self {
-        case .connection(let id), .database(let id, _), .schema(let id, _, _), .object(let id, _, _, _), .query(let id, _), .newTable(let id, _, _, _): id
+        case .connection(let id), .database(let id, _), .schema(let id, _, _), .object(let id, _, _, _), .query(let id, _), .newTable(let id, _, _, _), .graph(let id, _): id
         }
     }
 
     var database: String? {
         switch self {
         case .connection, .query: nil
-        case .database(_, let database), .schema(_, let database, _), .object(_, let database, _, _), .newTable(_, let database, _, _): database
+        case .database(_, let database), .schema(_, let database, _), .object(_, let database, _, _), .newTable(_, let database, _, _), .graph(_, let database): database
         }
     }
 }
@@ -74,7 +75,7 @@ struct Editing: Identifiable {
             switch selection {
             case .object:
                 openTab(selection)
-            case .newTable:
+            case .newTable, .graph:
                 active = selection
             case .database(let id, _) where connection(id)?.engine == "redis":
                 openTab(selection)
@@ -94,6 +95,10 @@ struct Editing: Identifiable {
 
     var activeBrowse: BrowseTab? {
         if case .browse(let tab)? = activeTab { tab } else { nil }
+    }
+
+    var activeGraph: GraphTab? {
+        if case .graph(let tab)? = activeTab { tab } else { nil }
     }
 
     var activeResult: ResultSet? {
@@ -242,6 +247,8 @@ struct Editing: Identifiable {
             structure.leave { Task { await structure.load() } }
         } else if case .browse(let tab)? = activeTab {
             tab.refetch()
+        } else if let graph = activeGraph {
+            Task { await graph.load() }
         }
         if let current { refresh(.database(current.connection, current.database)) }
     }
@@ -267,7 +274,7 @@ struct Editing: Identifiable {
                 schemas[node] = names
             case .database(_, let database):
                 objects[node] = try await process.objects(database: database, schema: nil)
-            case .schema, .object, .query, .newTable:
+            case .schema, .object, .query, .newTable, .graph:
                 break
             }
         } catch {
@@ -418,6 +425,25 @@ struct Editing: Identifiable {
         selection = editor.id
     }
 
+    func showGraph(_ node: Node) {
+        guard let process = processes[node.connection], let database = node.database, let connection = connection(node.connection), connection.engine != "redis" else { return }
+        let hasSchemas = engine(connection.engine)?.schemas == true
+        let names = schemas[.database(node.connection, database)] ?? []
+        let (schema, focus): (String?, TableKey?) = switch node {
+        case .schema(_, _, let schema): (schema, nil)
+        case .object(_, _, let schema, let name): (schema, TableKey(schema: schema, name: name))
+        default: (hasSchemas ? (names.contains("public") || names.isEmpty ? "public" : names.first) : nil, nil)
+        }
+
+        let id = Node.graph(node.connection, database)
+        if case .graph(let tab)? = tabs.first(where: { $0.id == id }) {
+            tab.show(schema: schema, focus: focus)
+        } else {
+            tabs.append(.graph(GraphTab(id: id, schema: schema, focus: focus, hasSchemas: hasSchemas, process: process)))
+        }
+        selection = id
+    }
+
     func truncateTable(_ node: Node) {
         guard case .object(let id, let database, let schema, let name) = node, let process = processes[id] else { return }
         let alert = NSAlert()
@@ -492,7 +518,7 @@ struct Editing: Identifiable {
         switch tab {
         case .browse(let tab): tab.leave { tab.structure.leave { self.leave(rest, then: action) } }
         case .create(let editor): editor.leave { self.leave(rest, then: action) }
-        case .query: leave(rest, then: action)
+        case .query, .graph: leave(rest, then: action)
         }
     }
 

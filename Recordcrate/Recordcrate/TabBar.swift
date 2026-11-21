@@ -91,6 +91,7 @@ private struct TabItem: View {
         case .browse(let tab): tab.isKeys ? "key" : tab.kind == .view ? "eye" : "tablecells"
         case .create: "tablecells.badge.ellipsis"
         case .query: "apple.terminal"
+        case .graph: "point.3.connected.trianglepath.dotted"
         }
     }
 

@@ -109,6 +109,8 @@ struct Sidebar: View {
             .listItemTint(.monochrome)
             .contextMenu {
                 createTable(node)
+                Button("Show Relationships") { workspace.showGraph(node) }
+                    .disabled(!workspace.isOpen(node.connection))
             }
         }
         .tag(node)
@@ -120,7 +122,9 @@ struct Sidebar: View {
             Label(object.name, systemImage: object.kind == .table ? "tablecells" : "eye")
                 .listItemTint(.monochrome)
                 .contextMenu {
+                    Button("Show Relationships") { workspace.showGraph(node) }
                     if object.kind == .table, editsStructure(node.connection) {
+                        Divider()
                         Button("Truncate Table…") { workspace.truncateTable(node) }
                             .disabled(isReadOnly(node.connection))
                         Button("Drop Table…") { workspace.dropping = node }
@@ -160,6 +164,10 @@ struct Sidebar: View {
         let id = node.connection
         if case .database = node {
             createTable(node)
+            if workspace.connection(id)?.engine != "redis" {
+                Button("Show Relationships") { workspace.showGraph(node) }
+                    .disabled(!workspace.isOpen(id))
+            }
             Divider()
         }
         Button("Edit Connection…") { workspace.edit(id) }
