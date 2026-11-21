@@ -16,17 +16,24 @@ struct StructureView: View {
         @Bindable var editor = editor
 
         VStack(spacing: 0) {
-            Picker("Pane", selection: $editor.pane) {
-                Text("Definition").tag(StructureEditor.Pane.definition)
-                Text("Triggers").tag(StructureEditor.Pane.triggers)
-                Text("DDL").tag(StructureEditor.Pane.ddl)
+            if editor.isNew {
+                TextField("Name", text: $editor.name, prompt: Text("Table name"))
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: 320)
+                    .padding(.vertical, 8)
+            } else {
+                Picker("Pane", selection: $editor.pane) {
+                    Text("Definition").tag(StructureEditor.Pane.definition)
+                    Text("Triggers").tag(StructureEditor.Pane.triggers)
+                    Text("DDL").tag(StructureEditor.Pane.ddl)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                .padding(.vertical, 6)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .fixedSize()
-            .padding(.vertical, 6)
             Divider()
-            if editor.pane != .ddl {
+            if editor.pane != .ddl, !editor.isNew {
                 filterBar
                 Divider()
             }
@@ -55,7 +62,7 @@ struct StructureView: View {
                 }
         }
         .task(id: editor.id) {
-            if editor.original == nil { await editor.load() }
+            if editor.original == nil, !editor.isNew { await editor.load() }
         }
     }
 
@@ -145,9 +152,11 @@ struct StructureView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 columns
-                indexes
-                foreignKeys
-                checks
+                if !editor.isNew {
+                    indexes
+                    foreignKeys
+                    checks
+                }
             }
             .padding(12)
         }
@@ -353,7 +362,7 @@ struct StructureView: View {
     }
 
     private func tint<Value>(_ row: StructureEditor.Row<Value>, _ isEdited: Bool) -> Color? {
-        row.isRemoved ? .red : row.origin == nil ? .green : isEdited ? .accentColor : nil
+        row.isRemoved ? .red : row.origin == nil ? (editor.isNew ? nil : .green) : isEdited ? .accentColor : nil
     }
 
     private func check(_ isOn: Bool, tint: Color?, isEnabled: Bool, set: @escaping (Bool) -> Void) -> some View {
@@ -511,10 +520,10 @@ struct StructureInspector: View {
     var body: some View {
         Form {
             Section {
-                LabeledContent("Name", value: editor.name)
+                LabeledContent("Name", value: editor.title)
                 LabeledContent("Kind", value: editor.original?.kind == .view ? "View" : "Table")
             }
-            if editor.supportsComments {
+            if editor.supportsComments, !editor.isNew {
                 Section("Comment") {
                     let isEdited = editor.draft.comment != editor.original?.comment ?? ""
                     Cell(text: editor.draft.comment, prompt: "Optional", tint: isEdited ? .accentColor : nil, commit: editor.isEditable ? { editor.setComment($0) } : nil)

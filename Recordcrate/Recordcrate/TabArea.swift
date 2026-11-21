@@ -13,6 +13,15 @@ struct TabArea: View {
                     browse(tab)
                 case .query(let tab):
                     QueryView(tab: tab)
+                case .create(let editor):
+                    structure(editor)
+                    Divider()
+                    HStack {
+                        Spacer()
+                        pending(editor.changeCount, error: editor.saveError, isSaving: editor.isSaving, discard: editor.discard, preview: editor.showPreview) { editor.commit() }
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 38)
                 }
             }
             .navigationTitle(tab.name)
@@ -26,11 +35,7 @@ struct TabArea: View {
 
     @ViewBuilder private func browse(_ tab: BrowseTab) -> some View {
         if tab.mode == .structure {
-            StructureView(editor: tab.structure)
-                .id(tab.id)
-                .sheet(isPresented: Binding { tab.structure.preview != nil } set: { if !$0 { tab.structure.preview = nil } }) {
-                    preview(tab.structure.preview ?? "", dismiss: { tab.structure.preview = nil }) { tab.structure.commit(confirmed: true) }
-                }
+            structure(tab.structure)
         } else {
             if tab.isKeys {
                 filterField(tab)
@@ -47,10 +52,19 @@ struct TabArea: View {
         bottomBar(tab)
     }
 
+    private func structure(_ editor: StructureEditor) -> some View {
+        StructureView(editor: editor)
+            .id(editor.id)
+            .sheet(isPresented: Binding { editor.preview != nil } set: { if !$0 { editor.preview = nil } }) {
+                preview(editor.preview ?? "", dismiss: { editor.preview = nil }) { editor.commit(confirmed: true) }
+            }
+    }
+
     private func subtitle(_ tab: Tab) -> String {
         switch tab {
         case .browse(let tab): tab.schema ?? ""
         case .query(let tab): tab.database
+        case .create(let editor): editor.schema ?? editor.database
         }
     }
 

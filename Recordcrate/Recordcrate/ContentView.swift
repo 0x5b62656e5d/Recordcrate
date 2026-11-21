@@ -29,6 +29,11 @@ struct ContentView: View {
         .sheet(item: $workspace.editing) { ConnectionSheet(editing: $0) }
         .sheet(item: $workspace.askingPassword) { PasswordPrompt(connection: $0) }
         .sheet(item: $workspace.exporting) { ExportProgress(export: $0).interactiveDismissDisabled() }
+        .sheet(isPresented: Binding { workspace.dropping != nil } set: { if !$0 { workspace.dropping = nil } }) {
+            if case .object(_, _, _, let name)? = workspace.dropping, let node = workspace.dropping {
+                DropTableSheet(name: name) { workspace.dropTable(node) }
+            }
+        }
         .confirmationDialog(
             "Delete “\(workspace.deleting?.name ?? "")”?",
             isPresented: Binding { workspace.deleting != nil } set: { if !$0 { workspace.deleting = nil } },

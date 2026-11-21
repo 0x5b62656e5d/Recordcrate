@@ -89,6 +89,7 @@ private struct TabItem: View {
     private var icon: String {
         switch tab {
         case .browse(let tab): tab.isKeys ? "key" : tab.kind == .view ? "eye" : "tablecells"
+        case .create: "tablecells.badge.ellipsis"
         case .query: "apple.terminal"
         }
     }

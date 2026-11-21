@@ -107,15 +107,27 @@ struct Sidebar: View {
                 Image(systemName: "folder")
             }
             .listItemTint(.monochrome)
+            .contextMenu {
+                createTable(node)
+            }
         }
         .tag(node)
     }
 
     private func objectNodes(_ parent: Node, all: Bool) -> some View {
         ForEach((workspace.objects[parent] ?? []).filter { all || matches($0.name) }, id: \.self) { object in
+            let node = objectNode(parent, object.name)
             Label(object.name, systemImage: object.kind == .table ? "tablecells" : "eye")
                 .listItemTint(.monochrome)
-                .tag(objectNode(parent, object.name))
+                .contextMenu {
+                    if object.kind == .table, editsStructure(node.connection) {
+                        Button("Truncate Table…") { workspace.truncateTable(node) }
+                            .disabled(isReadOnly(node.connection))
+                        Button("Drop Table…") { workspace.dropping = node }
+                            .disabled(isReadOnly(node.connection))
+                    }
+                }
+                .tag(node)
         }
     }
 
@@ -146,6 +158,10 @@ struct Sidebar: View {
 
     @ViewBuilder private func connectionMenu(_ node: Node) -> some View {
         let id = node.connection
+        if case .database = node {
+            createTable(node)
+            Divider()
+        }
         Button("Edit Connection…") { workspace.edit(id) }
             .keyboardShortcut("i")
         Button("Duplicate") { workspace.duplicate(id) }
@@ -160,6 +176,21 @@ struct Sidebar: View {
         } label: {
             Text("Delete Connection…").foregroundStyle(.red)
         }
+    }
+
+    @ViewBuilder private func createTable(_ node: Node) -> some View {
+        if editsStructure(node.connection) {
+            Button("Create Table…") { workspace.createTable(in: node) }
+                .disabled(!workspace.isOpen(node.connection) || isReadOnly(node.connection))
+        }
+    }
+
+    private func editsStructure(_ id: UUID) -> Bool {
+        ["postgres", "sqlite"].contains(workspace.connection(id)?.engine ?? "")
+    }
+
+    private func isReadOnly(_ id: UUID) -> Bool {
+        workspace.connection(id)?.safeMode == .readOnly
     }
 
     private func expansion(_ node: Node) -> Binding<Bool> {
@@ -195,5 +226,38 @@ struct Sidebar: View {
         default:
             true
         }
+    }
+}
+
+struct DropTableSheet: View {
+    let name: String
+    let drop: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var typed = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Drop \(name)?")
+                .font(.headline)
+            Text("The table and all of its rows are deleted. This can't be undone. Type the table's name to confirm.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            TextField("Table name", text: $typed, prompt: Text(name))
+                .textFieldStyle(.roundedBorder)
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Drop Table", role: .destructive) {
+                    dismiss()
+                    drop()
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(typed != name)
+            }
+        }
+        .padding()
+        .frame(width: 380)
     }
 }

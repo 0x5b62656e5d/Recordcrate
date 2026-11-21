@@ -9,17 +9,18 @@ enum Node: Hashable {
     case schema(UUID, String, String)
     case object(UUID, String, String?, String)
     case query(UUID, UUID)
+    case newTable(UUID, String, String?, UUID)
 
     var connection: UUID {
         switch self {
-        case .connection(let id), .database(let id, _), .schema(let id, _, _), .object(let id, _, _, _), .query(let id, _): id
+        case .connection(let id), .database(let id, _), .schema(let id, _, _), .object(let id, _, _, _), .query(let id, _), .newTable(let id, _, _, _): id
         }
     }
 
     var database: String? {
         switch self {
         case .connection, .query: nil
-        case .database(_, let database), .schema(_, let database, _), .object(_, let database, _, _): database
+        case .database(_, let database), .schema(_, let database, _), .object(_, let database, _, _), .newTable(_, let database, _, _): database
         }
     }
 }
@@ -55,6 +56,7 @@ struct Editing: Identifiable {
     var editing: Editing?
     var askingPassword: SavedConnection?
     var deleting: SavedConnection?
+    var dropping: Node?
     var queries = 0
     var showsInspector = false
     var exporting: Export?
@@ -72,6 +74,8 @@ struct Editing: Identifiable {
             switch selection {
             case .object:
                 openTab(selection)
+            case .newTable:
+                active = selection
             case .database(let id, _) where connection(id)?.engine == "redis":
                 openTab(selection)
             default:
@@ -98,7 +102,11 @@ struct Editing: Identifiable {
     }
 
     var activeStructure: StructureEditor? {
-        if let tab = activeBrowse, tab.mode == .structure { tab.structure } else { nil }
+        switch activeTab {
+        case .browse(let tab) where tab.mode == .structure: tab.structure
+        case .create(let editor): editor
+        default: nil
+        }
     }
 
     var inspected: (any GridSource)? {
@@ -259,7 +267,7 @@ struct Editing: Identifiable {
                 schemas[node] = names
             case .database(_, let database):
                 objects[node] = try await process.objects(database: database, schema: nil)
-            case .schema, .object, .query:
+            case .schema, .object, .query, .newTable:
                 break
             }
         } catch {
@@ -394,28 +402,98 @@ struct Editing: Identifiable {
         selection = node
     }
 
+    func createTable(in node: Node) {
+        guard let process = processes[node.connection], let connection = connection(node.connection), let database = node.database else { return }
+        let schema: String? = switch node {
+        case .schema(_, _, let schema): schema
+        default: schemas[node].flatMap { $0.contains("public") ? "public" : $0.first }
+        }
+
+        let editor = StructureEditor(id: .newTable(node.connection, database, schema, UUID()), engine: connection.engine, safeMode: connection.safeMode, process: process)
+        editor.undoManager = undoManager
+        editor.saved = { [weak self, weak editor] in
+            if let editor { self?.created(editor) }
+        }
+        tabs.append(.create(editor))
+        selection = editor.id
+    }
+
+    func truncateTable(_ node: Node) {
+        guard case .object(let id, let database, let schema, let name) = node, let process = processes[id] else { return }
+        let alert = NSAlert()
+        alert.messageText = "Truncate \(name)?"
+        alert.informativeText = "Every row in the table is deleted. This can't be undone."
+        alert.addButton(withTitle: "Truncate").hasDestructiveAction = true
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        Task {
+            do {
+                _ = try await process.alter(AlterRequest(database: database, schema: schema, object: name, preview: false, changes: [.truncateTable]))
+                if case .browse(let tab)? = tabs.first(where: { $0.id == node }) { tab.refetch() }
+            } catch {
+                NSAlert(error: error).runModal()
+            }
+        }
+    }
+
+    func dropTable(_ node: Node) {
+        guard case .object(let id, let database, let schema, let name) = node, let process = processes[id] else { return }
+        Task {
+            do {
+                _ = try await process.alter(AlterRequest(database: database, schema: schema, object: name, preview: false, changes: [.dropTable]))
+                closeTabs { $0.id == node }
+                await load(.database(id, database))
+            } catch {
+                NSAlert(error: error).runModal()
+            }
+        }
+    }
+
+    private func created(_ editor: StructureEditor) {
+        guard case .newTable(let id, let database, let schema, _) = editor.id else { return }
+        let node = Node.object(id, database, schema, editor.name)
+        undoManager?.removeAllActions(withTarget: editor)
+
+        Task {
+            await load(.database(id, database))
+            guard let index = tabs.firstIndex(where: { $0.id == editor.id }), let tab = browseTab(node) else { return }
+            tabs[index] = .browse(tab)
+            selection = node
+        }
+    }
+
     private func openTab(_ node: Node, filter: String = "") {
         if !tabs.contains(where: { $0.id == node }) {
-            guard let process = processes[node.connection], let connection = connection(node.connection) else { return }
-            let tab = BrowseTab(id: node, kind: kind(of: node), engine: connection.engine, safeMode: connection.safeMode, process: process)
-            tab.filter = filter
-            tab.filterText = filter
-            tab.undoManager = undoManager
-            tab.structure.undoManager = undoManager
-            tab.structure.saved = { [weak self, weak tab] in
-                tab?.refetch()
-                self?.refresh(.database(node.connection, node.database ?? ""))
-            }
+            guard let tab = browseTab(node, filter: filter) else { return }
             tabs.append(.browse(tab))
-            Task { await tab.load() }
         }
         active = node
+    }
+
+    private func browseTab(_ node: Node, filter: String = "") -> BrowseTab? {
+        guard let process = processes[node.connection], let connection = connection(node.connection) else { return nil }
+        let tab = BrowseTab(id: node, kind: kind(of: node), engine: connection.engine, safeMode: connection.safeMode, process: process)
+        tab.filter = filter
+        tab.filterText = filter
+        tab.undoManager = undoManager
+        tab.structure.undoManager = undoManager
+        tab.structure.saved = { [weak self, weak tab] in
+            tab?.refetch()
+            self?.refresh(.database(node.connection, node.database ?? ""))
+        }
+        Task { await tab.load() }
+        return tab
     }
 
     private func leave(_ tabs: [Tab], then action: @escaping () -> Void) {
         guard let tab = tabs.first else { return action() }
         let rest = Array(tabs.dropFirst())
-        if case .browse(let tab) = tab { tab.leave { tab.structure.leave { self.leave(rest, then: action) } } } else { leave(rest, then: action) }
+        switch tab {
+        case .browse(let tab): tab.leave { tab.structure.leave { self.leave(rest, then: action) } }
+        case .create(let editor): editor.leave { self.leave(rest, then: action) }
+        case .query: leave(rest, then: action)
+        }
     }
 
     private func closeTabs(where shouldClose: (Tab) -> Bool) {
@@ -425,6 +503,7 @@ struct Editing: Identifiable {
             undoManager?.removeAllActions(withTarget: tab)
             undoManager?.removeAllActions(withTarget: tab.structure)
         }
+        for case .create(let editor) in tabs.filter(shouldClose) { undoManager?.removeAllActions(withTarget: editor) }
         tabs.removeAll(where: shouldClose)
         guard !tabs.contains(where: { $0.id == active }) else { return }
 
