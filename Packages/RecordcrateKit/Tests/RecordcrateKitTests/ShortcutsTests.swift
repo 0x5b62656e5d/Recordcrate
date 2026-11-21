@@ -3,6 +3,8 @@ import Testing
 @testable import RecordcrateKit
 
 struct ShortcutsTests {
+    private let suite = "recordcrate-tests-\(UUID().uuidString)"
+
     @Test func formatsGlyphsInMacOrder() {
         #expect(Shortcut("\r", [.shift, .command]).glyphs == "⇧⌘↩")
         #expect(Shortcut(".").glyphs == "⌘.")
@@ -10,6 +12,23 @@ struct ShortcutsTests {
         #expect(Shortcut("r", [.command, .option]).glyphs == "⌥⌘R")
         #expect(Shortcut("\u{F708}", [.command, .shift, .option, .control]).glyphs == "⌃⌥⇧⌘F5")
         #expect(Shortcut(" ", .control).glyphs == "⌃Space")
+    }
+
+    @Test func encodesAndDecodesShortcuts() {
+        let cases: [(Shortcut, String)] = [
+            (Shortcut("r", [.option, .command]), "opt+cmd+r"),
+            (Shortcut("\r", [.shift, .command]), "shift+cmd+return"),
+            (Shortcut("\u{8}", []), "delete"),
+            (Shortcut("\u{F70D}", .control), "ctrl+f10"),
+            (Shortcut("+"), "cmd++"),
+            (Shortcut("f"), "cmd+f"),
+        ]
+        for (shortcut, encoded) in cases {
+            #expect(shortcut.encoded == encoded)
+            #expect(Shortcut(encoded: encoded) == shortcut)
+        }
+        #expect(Shortcut(encoded: "cmd+nonsense") == nil)
+        #expect(Shortcut(encoded: "none") == nil)
     }
 
     @Test func allowsOnlyRealKeyEquivalents() {
@@ -26,7 +45,9 @@ struct ShortcutsTests {
     }
 
     @Test func startsFromTodaysShortcuts() {
-        let shortcuts = Shortcuts()
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let shortcuts = Shortcuts(defaults: defaults)
 
         #expect(shortcuts[.reload] == Shortcut("r"))
         #expect(shortcuts[.runAll] == Shortcut("\r", [.shift, .command]))
@@ -37,7 +58,9 @@ struct ShortcutsTests {
     }
 
     @Test func movesAConflictingShortcut() {
-        let shortcuts = Shortcuts()
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let shortcuts = Shortcuts(defaults: defaults)
         shortcuts.set(Shortcut("r"), for: .runStatement)
 
         #expect(shortcuts[.runStatement] == Shortcut("r"))
@@ -50,7 +73,9 @@ struct ShortcutsTests {
     }
 
     @Test func revertsOneOrAll() {
-        let shortcuts = Shortcuts()
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let shortcuts = Shortcuts(defaults: defaults)
         shortcuts.set(nil, for: .stop)
         shortcuts.set(Shortcut("k"), for: .reload)
         #expect(shortcuts[.stop] == nil)
@@ -67,5 +92,25 @@ struct ShortcutsTests {
         shortcuts.revertAll()
         #expect(AppCommand.allCases.allSatisfy(shortcuts.isDefault))
         #expect(shortcuts.moved.isEmpty)
+    }
+
+    @Test func storesOnlyChangedShortcuts() {
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let shortcuts = Shortcuts(defaults: defaults)
+        shortcuts.set(Shortcut("r", [.option, .command]), for: .reload)
+        shortcuts.set(nil, for: .stop)
+        shortcuts.set(Shortcut("t"), for: .newQueryTab)
+
+        #expect(defaults.dictionary(forKey: Shortcuts.defaultsKey) as? [String: String] == ["reload": "opt+cmd+r", "stop": "none"])
+
+        let reloaded = Shortcuts(defaults: defaults)
+        #expect(reloaded[.reload] == Shortcut("r", [.option, .command]))
+        #expect(reloaded[.stop] == nil)
+        #expect(!reloaded.isDefault(.stop))
+        #expect(reloaded.isDefault(.newQueryTab))
+
+        reloaded.revertAll()
+        #expect(defaults.object(forKey: Shortcuts.defaultsKey) == nil)
     }
 }

@@ -36,6 +36,29 @@ public nonisolated struct Shortcut: Hashable, Sendable {
         Self.modifiers.filter { modifiers.contains($0.modifier) }.map(\.glyph).joined() + (Self.specials[key]?.glyph ?? functionKey.map { "F\($0)" } ?? key.uppercased())
     }
 
+    public var encoded: String {
+        (Self.modifiers.filter { modifiers.contains($0.modifier) }.map(\.name) + [Self.specials[key]?.name ?? functionKey.map { "f\($0)" } ?? key]).joined(separator: "+")
+    }
+
+    public init?(encoded: String) {
+        var name = Substring(encoded)
+        var modifiers: Modifiers = []
+        for (modifier, _, prefix) in Self.modifiers where name.hasPrefix(prefix + "+") {
+            modifiers.insert(modifier)
+            name = name.dropFirst(prefix.count + 1)
+        }
+
+        if let special = Self.specials.first(where: { $0.value.name == name }) {
+            self.init(special.key, modifiers)
+        } else if name.count > 1, name.hasPrefix("f"), let number = Int(name.dropFirst()), (1...19).contains(number), let scalar = UnicodeScalar(0xF703 + number) {
+            self.init(String(scalar), modifiers)
+        } else if name.count == 1 {
+            self.init(String(name), modifiers)
+        } else {
+            return nil
+        }
+    }
+
     public var isAllowed: Bool {
         if functionKey != nil { return true }
         if Self.specials[key] != nil { return !modifiers.isEmpty }
@@ -90,10 +113,21 @@ public nonisolated enum AppCommand: String, CaseIterable, Sendable {
 }
 
 @Observable public final class Shortcuts {
+    public static let defaultsKey = "keyboardShortcuts"
+    private static let none = "none"
+
     public private(set) var overrides: [AppCommand: Shortcut?] = [:]
     public private(set) var moved: [AppCommand: AppCommand] = [:]
 
-    public init() {}
+    @ObservationIgnored private let defaults: UserDefaults
+
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        for (id, value) in defaults.dictionary(forKey: Self.defaultsKey) as? [String: String] ?? [:] {
+            guard let command = AppCommand(rawValue: id) else { continue }
+            if value == Self.none { overrides[command] = .some(nil) } else if let shortcut = Shortcut(encoded: value) { overrides[command] = shortcut }
+        }
+    }
 
     public subscript(command: AppCommand) -> Shortcut? {
         overrides[command] ?? command.shortcut
@@ -112,6 +146,7 @@ public nonisolated enum AppCommand: String, CaseIterable, Sendable {
         }
         store(shortcut, for: command)
         moved[command] = nil
+        save()
     }
 
     public func revert(_ command: AppCommand) {
@@ -121,9 +156,15 @@ public nonisolated enum AppCommand: String, CaseIterable, Sendable {
     public func revertAll() {
         overrides = [:]
         moved = [:]
+        save()
     }
 
     private func store(_ shortcut: Shortcut?, for command: AppCommand) {
         if shortcut == command.shortcut { overrides[command] = nil } else { overrides[command] = .some(shortcut) }
+    }
+
+    private func save() {
+        guard !overrides.isEmpty else { return defaults.removeObject(forKey: Self.defaultsKey) }
+        defaults.set(overrides.reduce(into: [String: String]()) { $0[$1.key.rawValue] = $1.value?.encoded ?? Self.none }, forKey: Self.defaultsKey)
     }
 }
