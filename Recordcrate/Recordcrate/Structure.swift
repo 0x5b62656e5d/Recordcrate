@@ -3,6 +3,10 @@ import Observation
 import RecordcrateKit
 
 @Observable final class StructureEditor {
+    enum Pane {
+        case definition, triggers, ddl
+    }
+
     struct Row<Value: Hashable>: Hashable, Identifiable {
         let id = UUID()
         let origin: Value?
@@ -26,6 +30,7 @@ import RecordcrateKit
         var indexes: [Row<Structure.Index>] = []
         var foreignKeys: [Row<Structure.ForeignKey>] = []
         var checks: [Row<Structure.Check>] = []
+        var triggers: [Row<Structure.Trigger>] = []
         var comment = ""
 
         init() {}
@@ -36,6 +41,7 @@ import RecordcrateKit
             indexes = structure.indexes.map { Row(origin: $0) }
             foreignKeys = structure.foreignKeys.map { Row(origin: $0) }
             checks = structure.checks.map { Row(origin: $0) }
+            triggers = structure.triggers.map { Row(origin: $0) }
             comment = structure.comment ?? ""
         }
 
@@ -57,6 +63,7 @@ import RecordcrateKit
     var name: String
     var original: Structure?
     var draft = Draft()
+    var pane = Pane.definition
     var filter = ""
     var isLoading = false
     var error: String?
@@ -109,7 +116,7 @@ import RecordcrateKit
 
     var changeCount: Int {
         guard let diff else { return 0 }
-        return diff.columns.count + diff.indexes.count + diff.foreignKeys.count + diff.checks.count + (diff.primaryKey ? 1 : 0) + (diff.comment ? 1 : 0)
+        return diff.columns.count + diff.indexes.count + diff.foreignKeys.count + diff.checks.count + droppedTriggers.count + (diff.primaryKey ? 1 : 0) + (diff.comment ? 1 : 0)
     }
 
     var changes: [AlterChange] {
@@ -130,6 +137,7 @@ import RecordcrateKit
         var changes: [AlterChange] = diff.foreignKeys.compactMap(\.origin).map { .dropForeignKey($0.name) }
         changes += diff.checks.compactMap(\.origin).map { .dropCheck($0.name) }
         changes += diff.indexes.compactMap(\.origin).map { .dropIndex($0.name) }
+        changes += droppedTriggers.map { .dropTrigger($0.name) }
         changes += diff.columns.filter(\.isRemoved).compactMap(\.origin).map { .dropColumn($0.name) }
         changes += diff.columns.filter { $0.origin == nil }.map { .addColumn($0.value) }
         changes += alters
@@ -139,6 +147,37 @@ import RecordcrateKit
         changes += diff.checks.filter { !$0.isRemoved }.map { .addCheck($0.value) }
         if diff.comment { changes.append(.setComment(draft.comment)) }
         return changes
+    }
+
+    var triggerTemplate: String {
+        let table = schema.map { Formats.identifier($0) + "." } ?? ""
+        let trigger = Formats.identifier("\(name)_trigger")
+        guard engine == "postgres" else {
+            return """
+                CREATE TRIGGER \(trigger)
+                AFTER INSERT ON \(Formats.identifier(name))
+                BEGIN
+                    SELECT 1;
+                END;
+                """
+        }
+
+        return """
+            CREATE FUNCTION \(table)\(trigger)() RETURNS trigger
+            LANGUAGE plpgsql AS $$
+            BEGIN
+                RETURN NEW;
+            END;
+            $$;
+
+            CREATE TRIGGER \(trigger)
+            BEFORE UPDATE ON \(table)\(Formats.identifier(name))
+            FOR EACH ROW EXECUTE FUNCTION \(table)\(trigger)();
+            """
+    }
+
+    private var droppedTriggers: [Structure.Trigger] {
+        draft.triggers.filter(\.isRemoved).compactMap(\.origin)
     }
 
     private var diff: (columns: [Row<Structure.Column>], indexes: [Row<Structure.Index>], foreignKeys: [Row<Structure.ForeignKey>], checks: [Row<Structure.Check>], primaryKey: Bool, comment: Bool)? {

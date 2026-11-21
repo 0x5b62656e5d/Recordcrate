@@ -50,6 +50,11 @@ final class Editor: NSObject, NSTextViewDelegate {
         highlight()
     }
 
+    func show(_ string: String) {
+        text.string = string
+        highlight()
+    }
+
     func select(_ range: NSRange) {
         text.setSelectedRange(range)
         text.scrollRangeToVisible(range)
@@ -91,4 +96,23 @@ struct EditorView: NSViewRepresentable {
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {}
+}
+
+struct SQLView: NSViewRepresentable {
+    let text: String
+    let dialect: Dialect
+
+    func makeCoordinator() -> Editor {
+        let editor = Editor(dialect: dialect)
+        editor.text.isEditable = false
+        return editor
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        context.coordinator.scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        if context.coordinator.text.string != text { context.coordinator.show(text) }
+    }
 }

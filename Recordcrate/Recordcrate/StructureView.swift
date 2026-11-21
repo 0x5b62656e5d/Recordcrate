@@ -10,13 +10,34 @@ struct StructureView: View {
     @State private var selectedIndexes: Set<UUID> = []
     @State private var selectedForeignKeys: Set<UUID> = []
     @State private var selectedChecks: Set<UUID> = []
+    @State private var selectedTrigger: UUID?
 
     var body: some View {
+        @Bindable var editor = editor
+
         VStack(spacing: 0) {
-            filterBar
+            Picker("Pane", selection: $editor.pane) {
+                Text("Definition").tag(StructureEditor.Pane.definition)
+                Text("Triggers").tag(StructureEditor.Pane.triggers)
+                Text("DDL").tag(StructureEditor.Pane.ddl)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+            .padding(.vertical, 6)
             Divider()
-            definition
-                .overlay {
+            if editor.pane != .ddl {
+                filterBar
+                Divider()
+            }
+            Group {
+                switch editor.pane {
+                case .definition: definition
+                case .triggers: triggers
+                case .ddl: ddl
+                }
+            }
+            .overlay {
                     if let error = editor.error {
                         VStack(spacing: 8) {
                             Text(error)
@@ -50,6 +71,74 @@ struct StructureView: View {
         }
         .padding(.horizontal, 10)
         .frame(height: 30)
+    }
+
+    private var ref: DatabaseRef {
+        DatabaseRef(connection: editor.id.connection, database: editor.database)
+    }
+
+    private var triggers: some View {
+        let rows = editor.draft.triggers.filter { editor.matches($0.value.name) }
+        let selected = rows.first { $0.id == selectedTrigger } ?? rows.first
+
+        return VStack(spacing: 0) {
+            VSplitView {
+                Group {
+                    if rows.isEmpty {
+                        Text("No Triggers")
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        Table(rows, selection: Binding { selected?.id } set: { selectedTrigger = $0 }) {
+                            TableColumn("Name") { Cell(text: $0.value.name, tint: tint($0, false), isStruck: $0.isRemoved) }
+                            TableColumn("Timing") { Cell(text: $0.value.timing.uppercased(), tint: tint($0, false), isStruck: $0.isRemoved) }
+                                .width(110)
+                            TableColumn("Events") { Cell(text: $0.value.events.map { $0.uppercased() }.joined(separator: ", "), tint: tint($0, false), isStruck: $0.isRemoved) }
+                            TableColumn("Enabled") { row in
+                                check(row.value.enabled, tint: tint(row, false), isEnabled: false) { _ in }
+                            }
+                            .width(60)
+                        }
+                        .tableStyle(.bordered(alternatesRowBackgrounds: true))
+                    }
+                }
+                .frame(minHeight: 100)
+                SQLView(text: selected?.value.definition ?? "", dialect: Dialect(engine: editor.engine))
+                    .frame(minHeight: 100)
+            }
+            Divider()
+            HStack {
+                if editor.isEditable {
+                    Button("Drop Trigger", systemImage: "minus") {
+                        if let selected { editor.remove(\.triggers, [selected.id], "Drop Trigger") }
+                    }
+                    .disabled(selected == nil)
+                    .help("Drop the selected trigger")
+                }
+                Spacer()
+                Button("New Trigger…") { workspace.newQuery(editor.triggerTemplate, on: ref) }
+                    .disabled(editor.original?.kind != .table)
+            }
+            .labelStyle(.iconOnly)
+            .padding(.horizontal, 10)
+            .frame(height: 38)
+        }
+    }
+
+    private var ddl: some View {
+        let ddl = editor.original?.ddl ?? ""
+
+        return VStack(spacing: 0) {
+            SQLView(text: ddl, dialect: Dialect(engine: editor.engine))
+            Divider()
+            HStack {
+                Spacer()
+                Button("Copy", systemImage: "doc.on.doc") { copyToPasteboard(ddl) }
+                Button("Open in Query Tab", systemImage: "apple.terminal") { workspace.newQuery(ddl, on: ref) }
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 38)
+        }
     }
 
     private var definition: some View {
