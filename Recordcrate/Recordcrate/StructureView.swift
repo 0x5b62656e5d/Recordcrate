@@ -583,37 +583,3 @@ private extension View {
             .frame(height: CGFloat(rows) * 29 + 30)
     }
 }
-
-struct StructureInspector: View {
-    let editor: StructureEditor
-
-    @Environment(Workspace.self) private var workspace
-
-    var body: some View {
-        Form {
-            Section {
-                LabeledContent("Name", value: editor.title)
-                LabeledContent("Kind", value: editor.original?.kind == .view ? "View" : "Table")
-            }
-            if editor.supportsComments, !editor.isNew {
-                Section("Comment") {
-                    let isEdited = editor.draft.comment != editor.original?.comment ?? ""
-                    Cell(text: editor.draft.comment, prompt: "Optional", tint: isEdited ? .accentColor : nil, commit: editor.isEditable ? { editor.setComment($0) } : nil)
-                }
-            }
-            Section("Size") {
-                LabeledContent("Data", value: size(\.data))
-                LabeledContent("Indexes", value: size(\.indexes))
-                LabeledContent("Total", value: size(\.total))
-            }
-            Section("Metadata") {
-                LabeledContent("Engine", value: workspace.engine(editor.engine)?.name ?? editor.engine)
-            }
-        }
-        .formStyle(.grouped)
-    }
-
-    private func size(_ keyPath: KeyPath<Structure.Size, Int64>) -> String {
-        editor.original?.size.map { ByteCountFormatter.string(fromByteCount: $0[keyPath: keyPath], countStyle: .file) } ?? "—"
-    }
-}

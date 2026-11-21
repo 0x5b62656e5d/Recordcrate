@@ -7,9 +7,7 @@ struct Inspector: View {
     @State private var mode = BrowseTab.Mode.data
 
     var body: some View {
-        if let editor = workspace.activeStructure {
-            StructureInspector(editor: editor)
-        } else if let source = workspace.inspected, let row = source.selection.first, row < source.rows.count + ((source as? BrowseTab)?.changes.inserted ?? 0) {
+        if let source = workspace.inspected, let row = source.selection.first, row < source.rows.count + ((source as? BrowseTab)?.changes.inserted ?? 0) {
             let tab = source as? BrowseTab
 
             VStack(spacing: 0) {

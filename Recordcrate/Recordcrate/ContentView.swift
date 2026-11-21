@@ -15,7 +15,7 @@ struct ContentView: View {
                 .toolbar {
                     ToolbarItem(placement: .navigation) { DatabaseSwitcher() }
                 }
-                .inspector(isPresented: $workspace.showsInspector) {
+                .inspector(isPresented: Binding { workspace.showsInspector && workspace.activeStructure == nil } set: { if workspace.activeStructure == nil { workspace.showsInspector = $0 } }) {
                     Inspector()
                         .inspectorColumnWidth(min: 240, ideal: 280, max: 420)
                         .toolbar {

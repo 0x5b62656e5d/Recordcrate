@@ -65,6 +65,7 @@ import Truss
             CommandGroup(after: .sidebar) {
                 Button("Toggle Inspector") { delegate.workspace.showsInspector.toggle() }
                     .keyboardShortcut("i", modifiers: [.command, .option])
+                    .disabled(delegate.workspace.activeStructure != nil)
             }
 
             CommandGroup(before: .toolbar) {
