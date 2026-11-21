@@ -22,6 +22,7 @@ struct ConnectionSheet: View {
     @State private var url: String
     @State private var tab = Tab.general
     @State private var status: Status?
+    @State private var search = ""
     @FocusState private var isEditingURL: Bool
 
     init(editing: Editing) {
@@ -36,35 +37,29 @@ struct ConnectionSheet: View {
     }
 
     var body: some View {
-        VStack(spacing: 16) {
-            HStack(spacing: 12) {
-                EngineIcon(engine: draft.engine)
-                    .frame(width: 28, height: 28)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(isNew ? "New Connection" : "Edit Connection")
-                        .font(.headline)
-                    Text("\(draft.name.isEmpty ? "Untitled" : draft.name) · \(engine?.name ?? draft.engine)")
-                        .foregroundStyle(.secondary)
-                }
+        VStack(spacing: 0) {
+            HStack {
+                Text(isNew ? "New Connection" : "Edit Connection")
+                    .font(.title3.weight(.semibold))
                 Spacer()
+                TextField("URL", text: $url, prompt: Text("Paste a connection URL to fill everything in"))
+                    .labelsHidden()
+                    .font(.body.monospaced())
+                    .focused($isEditingURL)
+                    .frame(width: 420)
+            }
+            .padding(16)
+
+            Divider()
+
+            HStack(spacing: 0) {
+                engineList
+                    .frame(width: 240)
+                Divider()
+                details
             }
 
-            Picker("Section", selection: $tab) {
-                Text("General").tag(Tab.general)
-                Text("SSL").tag(Tab.ssl)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .fixedSize()
-
-            Form {
-                switch tab {
-                case .general: general
-                case .ssl: ssl
-                }
-            }
-            .formStyle(.columns)
-            .frame(maxWidth: .infinity, minHeight: 260, alignment: .top)
+            Divider()
 
             HStack {
                 Button("Test Connection") { Task { await test() } }
@@ -76,9 +71,9 @@ struct ConnectionSheet: View {
                     .keyboardShortcut(.defaultAction)
                     .disabled(draft.name.isEmpty)
             }
+            .padding(16)
         }
-        .padding(20)
-        .frame(width: 560)
+        .frame(width: 960, height: 600)
         .onChange(of: draft) {
             if !isEditingURL { url = draft.url }
         }
@@ -90,20 +85,68 @@ struct ConnectionSheet: View {
             draft.apply(parsed)
             if let parsedPassword = parsed.password { password = parsedPassword }
         }
+        .onChange(of: draft.engine) {
+            if engine?.tls == false { tab = .general }
+        }
+    }
+
+    private var engineList: some View {
+        VStack(spacing: 8) {
+            TextField("Search", text: $search, prompt: Text("Search"))
+                .labelsHidden()
+                .textFieldStyle(.roundedBorder)
+                .padding([.horizontal, .top], 10)
+
+            List(workspace.engines.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }, selection: Binding { draft.engine } set: { if let id = $0 { select(id) } }) { engine in
+                Label {
+                    Text(engine.name)
+                } icon: {
+                    EngineIcon(engine: engine.id)
+                        .frame(width: 18, height: 18)
+                }
+                .frame(height: 24)
+            }
+            .listStyle(.sidebar)
+            .scrollContentBackground(.hidden)
+            .disabled(!isNew)
+        }
+        .background(.black.opacity(0.1))
+    }
+
+    private var details: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                EngineIcon(engine: draft.engine)
+                    .frame(width: 20, height: 20)
+                Text(engine?.name ?? draft.engine)
+                    .fontWeight(.semibold)
+                Spacer()
+                Picker("Section", selection: $tab) {
+                    Text("General").tag(Tab.general)
+                    Text("SSL").tag(Tab.ssl)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                .disabled(engine?.tls == false)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+
+            Form {
+                switch tab {
+                case .general: general
+                case .ssl: ssl
+                }
+            }
+            .formStyle(.columns)
+            .padding(20)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        }
     }
 
     @ViewBuilder private var general: some View {
         TextField("Name", text: $draft.name)
-
-        if isNew {
-            Picker("Engine", selection: Binding { draft.engine } set: {
-                draft.engine = $0
-                draft.tls.mode = SavedConnection(engine: $0).tls.mode
-            }) {
-                ForEach(workspace.engines) { Text($0.name).tag($0.id) }
-            }
-            .fixedSize()
-        }
 
         if engine?.connection == .file {
             pathRow("Path", $draft.path)
@@ -142,13 +185,6 @@ struct ConnectionSheet: View {
             }
         }
 
-        LabeledContent("URL") {
-            captioned("Paste a URL to fill the fields above. Editing the fields updates it.") {
-                TextField("URL", text: $url)
-                    .focused($isEditingURL)
-            }
-        }
-
         Picker("Safe mode", selection: $draft.safeMode) {
             ForEach(SavedConnection.SafeMode.allCases, id: \.self) { Text($0.title) }
         }
@@ -156,16 +192,13 @@ struct ConnectionSheet: View {
     }
 
     @ViewBuilder private var ssl: some View {
-        Group {
-            Picker("Mode", selection: $draft.tls.mode) {
-                ForEach(TLSMode.allCases, id: \.self) { Text($0.title) }
-            }
-            .fixedSize()
-            pathRow("CA file", $draft.tls.caFile.orEmpty)
-            pathRow("Client certificate", $draft.tls.certFile.orEmpty)
-            pathRow("Client key", $draft.tls.keyFile.orEmpty)
+        Picker("Mode", selection: $draft.tls.mode) {
+            ForEach(TLSMode.allCases, id: \.self) { Text($0.title) }
         }
-        .disabled(engine?.tls == false)
+        .fixedSize()
+        pathRow("CA file", $draft.tls.caFile.orEmpty)
+        pathRow("Client certificate", $draft.tls.certFile.orEmpty)
+        pathRow("Client key", $draft.tls.keyFile.orEmpty)
     }
 
     @ViewBuilder private var statusView: some View {
@@ -207,6 +240,11 @@ struct ConnectionSheet: View {
                 }
             }
         }
+    }
+
+    private func select(_ id: String) {
+        draft.engine = id
+        draft.tls.mode = SavedConnection(engine: id).tls.mode
     }
 
     private func test() async {
