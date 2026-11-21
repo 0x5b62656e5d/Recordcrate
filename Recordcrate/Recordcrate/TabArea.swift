@@ -25,16 +25,21 @@ struct TabArea: View {
     }
 
     @ViewBuilder private func browse(_ tab: BrowseTab) -> some View {
-        if tab.isKeys {
-            filterField(tab)
+        if tab.mode == .structure {
+            StructureView(editor: tab.structure)
+                .id(tab.id)
         } else {
-            filterBar(tab)
-        }
-        Divider()
-        content(tab)
-            .sheet(isPresented: Binding { tab.preview != nil } set: { if !$0 { tab.preview = nil } }) {
-                preview(tab)
+            if tab.isKeys {
+                filterField(tab)
+            } else {
+                filterBar(tab)
             }
+            Divider()
+            content(tab)
+                .sheet(isPresented: Binding { tab.preview != nil } set: { if !$0 { tab.preview = nil } }) {
+                    preview(tab)
+                }
+        }
         Divider()
         bottomBar(tab)
     }
@@ -112,69 +117,78 @@ struct TabArea: View {
         return HStack {
             Picker("View", selection: $tab.mode) {
                 Text("Data").tag(BrowseTab.Mode.data)
+                if tab.hasStructure { Text("Structure").tag(BrowseTab.Mode.structure) }
                 Text("JSON").tag(BrowseTab.Mode.json)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
             .fixedSize()
-            if tab.mode == .json, tab.page != nil {
-                Button("Copy", systemImage: "doc.on.doc") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(JSONView.json(columns: tab.columns, rows: tab.rows), forType: .string)
-                }
-                .labelStyle(.titleAndIcon)
+            if tab.mode == .structure {
+                Spacer()
+            } else {
+                dataBar(tab)
             }
-            Button("Export", systemImage: "square.and.arrow.up") { workspace.export() }
-                .disabled(tab.page == nil)
-                .help("Export (⇧⌘E)")
-            if tab.kind == .table {
-                Button("Row", systemImage: "plus") { tab.addRow() }
-                    .labelStyle(.titleAndIcon)
-                    .disabled(!tab.isEditable || tab.page == nil)
-                    .help("Add a row")
-                if tab.page != nil, tab.primaryKey.isEmpty {
-                    Text("No primary key: rows are matched on every column")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-            }
-            Spacer()
-            if let error = tab.saveError {
-                Text(error)
-                    .foregroundStyle(.red)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .help(error)
-            }
-            if tab.changeCount > 0 {
-                Text(plural(tab.changeCount, "change"))
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-                Group {
-                    Button("Discard") { tab.discard() }
-                    Button("Preview SQL") { tab.showPreview() }
-                    Button("Save") { tab.commit() }
-                        .buttonStyle(.borderedProminent)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(tab.isSaving)
-            }
-            if let page = tab.page, tab.error == nil {
-                Text(status(tab, page))
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-            }
-            Button("Previous Page", systemImage: "chevron.left") { tab.back() }
-                .disabled(tab.pages.count < 2 || tab.isLoading)
-            Button("Next Page", systemImage: "chevron.right") { tab.next() }
-                .disabled(tab.page?.nextPage == nil || tab.isLoading)
         }
         .labelStyle(.iconOnly)
         .buttonStyle(.borderless)
         .padding(.horizontal, 10)
         .frame(height: 38)
+    }
+
+    @ViewBuilder private func dataBar(_ tab: BrowseTab) -> some View {
+        if tab.mode == .json, tab.page != nil {
+            Button("Copy", systemImage: "doc.on.doc") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(JSONView.json(columns: tab.columns, rows: tab.rows), forType: .string)
+            }
+            .labelStyle(.titleAndIcon)
+        }
+        Button("Export", systemImage: "square.and.arrow.up") { workspace.export() }
+            .disabled(tab.page == nil)
+            .help("Export (⇧⌘E)")
+        if tab.kind == .table {
+            Button("Row", systemImage: "plus") { tab.addRow() }
+                .labelStyle(.titleAndIcon)
+                .disabled(!tab.isEditable || tab.page == nil)
+                .help("Add a row")
+            if tab.page != nil, tab.primaryKey.isEmpty {
+                Text("No primary key: rows are matched on every column")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        Spacer()
+        if let error = tab.saveError {
+            Text(error)
+                .foregroundStyle(.red)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(error)
+        }
+        if tab.changeCount > 0 {
+            Text(plural(tab.changeCount, "change"))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+            Group {
+                Button("Discard") { tab.discard() }
+                Button("Preview SQL") { tab.showPreview() }
+                Button("Save") { tab.commit() }
+                    .buttonStyle(.borderedProminent)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(tab.isSaving)
+        }
+        if let page = tab.page, tab.error == nil {
+            Text(status(tab, page))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+        }
+        Button("Previous Page", systemImage: "chevron.left") { tab.back() }
+            .disabled(tab.pages.count < 2 || tab.isLoading)
+        Button("Next Page", systemImage: "chevron.right") { tab.next() }
+            .disabled(tab.page?.nextPage == nil || tab.isLoading)
     }
 
     private func preview(_ tab: BrowseTab) -> some View {

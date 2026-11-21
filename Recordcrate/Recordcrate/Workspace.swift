@@ -97,6 +97,10 @@ struct Editing: Identifiable {
         return tab.results[index]
     }
 
+    var activeStructure: StructureEditor? {
+        if let tab = activeBrowse, tab.mode == .structure { tab.structure } else { nil }
+    }
+
     var inspected: (any GridSource)? {
         activeBrowse ?? activeResult
     }
@@ -388,8 +392,8 @@ struct Editing: Identifiable {
 
     private func openTab(_ node: Node, filter: String = "") {
         if !tabs.contains(where: { $0.id == node }) {
-            guard let process = processes[node.connection] else { return }
-            let tab = BrowseTab(id: node, kind: kind(of: node), safeMode: connection(node.connection)?.safeMode ?? .off, process: process)
+            guard let process = processes[node.connection], let connection = connection(node.connection) else { return }
+            let tab = BrowseTab(id: node, kind: kind(of: node), engine: connection.engine, safeMode: connection.safeMode, process: process)
             tab.filter = filter
             tab.filterText = filter
             tab.undoManager = undoManager

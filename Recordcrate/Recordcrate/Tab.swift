@@ -30,7 +30,7 @@ enum Tab: Identifiable {
 
 @Observable final class BrowseTab: Identifiable, GridSource {
     enum Mode {
-        case data, json
+        case data, structure, json
     }
 
     enum Edit: Hashable {
@@ -62,7 +62,9 @@ enum Tab: Identifiable {
 
     let id: Node
     let kind: DatabaseObject.Kind?
+    let engine: String
     let safeMode: SavedConnection.SafeMode
+    let structure: StructureEditor
     var page: Page?
     var pages: [(token: String?, offset: Int)] = [(nil, 0)]
     var sort: Sort?
@@ -83,11 +85,13 @@ enum Tab: Identifiable {
     @ObservationIgnored weak var undoManager: UndoManager?
     @ObservationIgnored private let process: DriverProcess
 
-    init(id: Node, kind: DatabaseObject.Kind?, safeMode: SavedConnection.SafeMode, process: DriverProcess) {
+    init(id: Node, kind: DatabaseObject.Kind?, engine: String, safeMode: SavedConnection.SafeMode, process: DriverProcess) {
         self.id = id
         self.kind = kind
+        self.engine = engine
         self.safeMode = safeMode
         self.process = process
+        structure = StructureEditor(id: id, engine: engine, safeMode: safeMode, process: process)
     }
 
     var name: String {
@@ -116,6 +120,10 @@ enum Tab: Identifiable {
 
     var isEditable: Bool {
         kind == .table && !isSaving && !isReadOnly
+    }
+
+    var hasStructure: Bool {
+        kind != nil && ["postgres", "sqlite"].contains(engine)
     }
 
     var isReadOnly: Bool {
