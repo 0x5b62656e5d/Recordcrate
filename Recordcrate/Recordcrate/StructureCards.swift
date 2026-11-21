@@ -77,14 +77,16 @@ struct StructureCards: View {
     }
 
     private var relations: some View {
-        card("Relations") {
+        let incoming = editor.original?.referencedBy ?? []
+
+        return card("Relations") {
             plus {
                 let name = editor.uniqueName("\(editor.name)_fkey", in: editor.draft.foreignKeys.map(\.value.name))
                 editor.add(\.foreignKeys, Structure.ForeignKey(name: name, references: .init(schema: editor.schema)), "Add Foreign Key")
                 expanded = editor.draft.foreignKeys.last?.id
             }
         } content: {
-            if editor.draft.foreignKeys.isEmpty { empty("No relations") }
+            if editor.draft.foreignKeys.isEmpty, incoming.isEmpty { empty("No relations") }
             ForEach(editor.draft.foreignKeys) { row in
                 let key = row.value
                 if expanded == row.id, isEditable(row) {
@@ -95,6 +97,15 @@ struct StructureCards: View {
                         if key.onDelete != "no action" { Tag("on delete \(key.onDelete)") }
                     }
                 }
+            }
+            ForEach(incoming, id: \.self) { reference in
+                let table = reference.schema == editor.schema ? reference.table : "\(reference.schema ?? "").\(reference.table)"
+                entry(tint: nil, detail: "\(reference.table).\(list(reference.columns)) → \(list(reference.references))") {
+                    Text("← \(table)").font(.system(size: 12, weight: .medium, design: .monospaced))
+                    Tag("points here")
+                }
+                .tappable(true) { workspace.selection = .object(editor.id.connection, editor.database, reference.schema, reference.table) }
+                .help("Open \(reference.table)")
             }
         }
     }
