@@ -18,6 +18,11 @@ public nonisolated struct Shortcut: Hashable, Sendable {
     static let modifiers: [(modifier: Modifiers, glyph: String, name: String)] = [
         (.control, "⌃", "ctrl"), (.option, "⌥", "opt"), (.shift, "⇧", "shift"), (.command, "⌘", "cmd"),
     ]
+    static let reserved: Set<Shortcut> = [
+        Shortcut("q"), Shortcut("h"), Shortcut("h", [.option, .command]), Shortcut("m"), Shortcut(","), Shortcut("`"),
+        Shortcut("\t"), Shortcut(" "), Shortcut(" ", [.control, .command]), Shortcut("q", [.control, .command]),
+        Shortcut("f", [.control, .command]), Shortcut("3", [.shift, .command]), Shortcut("4", [.shift, .command]), Shortcut("5", [.shift, .command]),
+    ]
     static let specials: [String: (glyph: String, name: String)] = [
         "\r": ("↩", "return"), "\u{8}": ("⌫", "delete"), "\u{F728}": ("⌦", "forwardDelete"), "\t": ("⇥", "tab"), " ": ("Space", "space"),
         "\u{F700}": ("↑", "up"), "\u{F701}": ("↓", "down"), "\u{F702}": ("←", "left"), "\u{F703}": ("→", "right"),
@@ -64,6 +69,10 @@ public nonisolated struct Shortcut: Hashable, Sendable {
         if Self.specials[key] != nil { return !modifiers.isEmpty }
         let isPrintable = key.count == 1 && key.unicodeScalars.allSatisfy { ![.control, .privateUse, .spaceSeparator].contains($0.properties.generalCategory) }
         return isPrintable && !modifiers.isDisjoint(with: [.command, .option, .control])
+    }
+
+    public var isReserved: Bool {
+        Self.reserved.contains(self)
     }
 
     var functionKey: Int? {

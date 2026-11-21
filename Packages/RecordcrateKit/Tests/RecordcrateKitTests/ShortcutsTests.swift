@@ -42,6 +42,10 @@ struct ShortcutsTests {
         #expect(!Shortcut("\u{8}", []).isAllowed)
         #expect(!Shortcut("\r", []).isAllowed)
         #expect(!Shortcut("\u{1B}", .command).isAllowed)
+        #expect(Shortcut("q").isReserved)
+        #expect(Shortcut(",").isReserved)
+        #expect(Shortcut("4", [.shift, .command]).isReserved)
+        #expect(!Shortcut("r").isReserved)
     }
 
     @Test func startsFromTodaysShortcuts() {

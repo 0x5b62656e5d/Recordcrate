@@ -86,7 +86,7 @@ private struct ShortcutField: View {
 
     @State private var isRecording = false
     @State private var held: Shortcut.Modifiers = []
-    @State private var isRejected = false
+    @State private var rejection: String?
     @State private var rejections = 0
 
     var body: some View {
@@ -100,7 +100,7 @@ private struct ShortcutField: View {
                     .strokeBorder(isRecording ? Color.accentColor : Color(nsColor: .separatorColor), lineWidth: isRecording ? 2 : 1)
             }
             .overlay {
-                Recorder(onRecording: { isRecording = $0; held = []; isRejected = false }, onModifiers: { held = $0 }, onKey: record)
+                Recorder(onRecording: { isRecording = $0; held = []; rejection = nil }, onModifiers: { held = $0 }, onKey: record)
             }
             .keyframeAnimator(initialValue: 0.0, trigger: rejections) { content, offset in
                 content.offset(x: offset)
@@ -117,21 +117,27 @@ private struct ShortcutField: View {
     private var label: String {
         guard isRecording else { return shortcut?.glyphs ?? "None" }
         if !held.isEmpty { return Shortcut("", held).glyphs + "…" }
-        return isRejected ? "Add ⌘, ⌥ or ⌃" : "Type a shortcut…"
+        return rejection ?? "Type a shortcut…"
     }
 
     private func record(_ shortcut: Shortcut) -> Bool {
         if shortcut.modifiers.isEmpty, ["\u{8}", "\u{F728}"].contains(shortcut.key) {
             set(nil)
+        } else if shortcut.isReserved {
+            return reject("Reserved by macOS")
         } else if shortcut.isAllowed {
             set(shortcut)
         } else {
-            held = []
-            isRejected = true
-            rejections += 1
-            return false
+            return reject("Add ⌘, ⌥ or ⌃")
         }
         return true
+    }
+
+    private func reject(_ message: String) -> Bool {
+        held = []
+        rejection = message
+        rejections += 1
+        return false
     }
 }
 
