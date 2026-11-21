@@ -661,3 +661,38 @@ async fn read_only_scripts() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn no_structure() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_keys(server, |server, _prefix| async move {
+        let state: State = State::default();
+        call(&state, "connect", connect_params(&server, "disable"))
+            .await
+            .expect("connect");
+        let database: String = format!("db{}", server.database);
+
+        let err: String = call(
+            &state,
+            "structure",
+            json!({ "database": database, "schema": null, "object": "x" }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Redis keys have no table structure");
+
+        let err: String = call(
+            &state,
+            "alter",
+            json!({ "database": database, "schema": null, "object": "x", "preview": true, "changes": [{ "op": "drop_table" }] }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Redis keys have no table structure");
+    })
+    .await;
+}
