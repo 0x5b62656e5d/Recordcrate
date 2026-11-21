@@ -6,6 +6,7 @@ struct StructureView: View {
     var total: Page.Total?
 
     @Environment(Workspace.self) private var workspace
+    @State private var expanded: UUID?
     @State private var selectedTrigger: UUID?
     @State private var collapsed: Set<String> = []
     @State private var selectedIndexes: Set<UUID> = []
@@ -179,7 +180,7 @@ struct StructureView: View {
 
     private var definition: some View {
         VStack(alignment: .leading, spacing: 16) {
-            StructureColumns(editor: editor)
+            StructureColumns(editor: editor, expanded: $expanded)
             if !editor.isNew {
                 indexes
                 foreignKeys

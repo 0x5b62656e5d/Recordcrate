@@ -5,6 +5,7 @@ struct StructureColumns: View {
     typealias Row = StructureEditor.Row<Structure.Column>
 
     let editor: StructureEditor
+    @Binding var expanded: UUID?
 
     var body: some View {
         @Bindable var editor = editor
@@ -19,7 +20,11 @@ struct StructureColumns: View {
                     .onExitCommand { editor.filter = "" }
             }
             ForEach(editor.draft.columns.filter { editor.matches($0.value.name) }) { row in
-                line(row)
+                if expanded == row.id, editor.isEditable, !row.isRemoved {
+                    card(row)
+                } else {
+                    line(row)
+                }
             }
             if editor.isEditable {
                 Button(action: add) {
@@ -91,6 +96,75 @@ struct StructureColumns: View {
         .padding(.vertical, 8)
         .frame(minHeight: 52)
         .container(editor.tint(row, isEdited: isEdited))
+        .tappable(editor.isEditable && !row.isRemoved) {
+            endEditing()
+            expanded = row.id
+        }
+    }
+
+    private func card(_ row: Row) -> some View {
+        let column = row.value
+        let unique = uniqueIndex(column.name)
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Image(systemName: "chevron.left.forwardslash.chevron.right")
+                    .foregroundStyle(.secondary)
+                Text(column.name)
+                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                editor.status(row, isEdited: isEdited(row))
+                Spacer()
+                Button("Remove column") {
+                    expanded = nil
+                    editor.remove(\.columns, [row.id], "Remove Column")
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.red)
+                Button("Done") { expanded = nil }
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
+            }
+            HStack(alignment: .top, spacing: 12) {
+                Labeled("Name") {
+                    CommitField(text: column.name) { editor.renameColumn(row.id, to: $0) }
+                }
+                Labeled("Type") {
+                    CommitField(text: column.type, suggestions: editor.types) { type in
+                        editor.update(\.columns, row.id, "Change Type") { $0.type = type }
+                    }
+                }
+            }
+            HStack(alignment: .top, spacing: 12) {
+                Labeled("Default") {
+                    CommitField(text: column.default ?? "", prompt: "No default", suggestions: StructureEditor.defaults + ["No default"]) { value in
+                        editor.update(\.columns, row.id, "Change Default") { $0.default = value.isEmpty || value == "No default" ? nil : value }
+                    }
+                }
+                if editor.supportsComments {
+                    Labeled("Comment") {
+                        CommitField(text: column.comment ?? "") { comment in
+                            editor.update(\.columns, row.id, "Change Comment") { $0.comment = comment.isEmpty ? nil : comment }
+                        }
+                    }
+                } else {
+                    Color.clear.frame(maxWidth: .infinity, maxHeight: 0)
+                }
+            }
+            HStack(spacing: 20) {
+                Toggle("Required", isOn: Binding { !column.nullable } set: { isOn in
+                    editor.update(\.columns, row.id, "Change Required") { $0.nullable = !isOn }
+                })
+                Toggle("Primary key", isOn: Binding { editor.draft.primaryKey.contains(column.name) } set: { _ in
+                    editor.togglePrimaryKey(column.name)
+                })
+                if !editor.isNew {
+                    Toggle("Unique", isOn: Binding { unique.map { !$0.isRemoved } ?? false } set: { setUnique(column.name, $0) })
+                }
+            }
+            .toggleStyle(.checkbox)
+        }
+        .padding(14)
+        .editingCard()
     }
 
     private func isEdited(_ row: Row) -> Bool {
@@ -116,10 +190,26 @@ struct StructureColumns: View {
         uniqueIndex(name).map { !$0.isRemoved } ?? false
     }
 
+    private func setUnique(_ name: String, _ isOn: Bool) {
+        if let index = uniqueIndex(name) {
+            if index.isRemoved == isOn { editor.remove(\.indexes, [index.id], isOn ? "Add Unique" : "Remove Unique") }
+        } else if isOn {
+            let methods = editor.original?.options.indexMethods ?? []
+            let index = Structure.Index(
+                name: editor.uniqueName("\(editor.name)_\(name)_key", in: editor.draft.indexes.map(\.value.name)),
+                columns: [name],
+                unique: true,
+                method: methods.contains("btree") ? "btree" : methods.first
+            )
+            editor.add(\.indexes, index, "Add Unique")
+        }
+    }
+
     private func add() {
         let type = editor.engine == "sqlite" ? "TEXT" : "text"
         let name = editor.uniqueName("column", in: editor.draft.columns.map(\.value.name))
         editor.filter = ""
         editor.add(\.columns, Structure.Column(name: name, type: type), "Add Column")
+        expanded = editor.draft.columns.last?.id
     }
 }

@@ -77,6 +77,70 @@ struct Flow: Layout {
     }
 }
 
+struct CommitField: View {
+    let text: String
+    var prompt = ""
+    var suggestions: [String] = []
+    let commit: (String) -> Void
+
+    @State private var draft = ""
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        HStack(spacing: 2) {
+            TextField("Value", text: $draft, prompt: Text(prompt))
+                .labelsHidden()
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 12, design: .monospaced))
+                .focused($isFocused)
+                .onSubmit(save)
+                .onChange(of: isFocused) { if !isFocused { save() } }
+                .onChange(of: text, initial: true) { draft = text }
+                .onDisappear(perform: save)
+            if !suggestions.isEmpty {
+                Menu {
+                    ForEach(suggestions, id: \.self) { suggestion in
+                        Button(suggestion) {
+                            draft = suggestion
+                            commit(suggestion)
+                        }
+                    }
+                } label: {
+                    Image(systemName: "chevron.up.chevron.down")
+                }
+                .menuStyle(.button)
+                .menuIndicator(.hidden)
+                .buttonStyle(.borderless)
+                .fixedSize()
+            }
+        }
+    }
+
+    private func save() {
+        if draft != text { commit(draft) }
+    }
+}
+
+struct Labeled<Content: View>: View {
+    let title: String
+    @ViewBuilder let content: Content
+
+    init(_ title: String, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.content = content()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            content
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 extension View {
     func container(_ tint: Color?) -> some View {
         background((tint ?? .primary).opacity(tint == nil ? 0.03 : 0.08), in: .rect(cornerRadius: 8))
@@ -90,6 +154,11 @@ extension View {
         } else {
             self
         }
+    }
+
+    func editingCard() -> some View {
+        background(Color(nsColor: .controlBackgroundColor), in: .rect(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.accentColor))
     }
 }
 
