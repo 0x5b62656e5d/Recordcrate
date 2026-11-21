@@ -53,6 +53,7 @@ struct Sidebar: View {
                         .frame(width: 14, height: 14)
                 }
             }
+            .modifier(DoubleClickToggle(node: node))
         }
         .tag(node)
     }
@@ -87,7 +88,7 @@ struct Sidebar: View {
                     objectNodes(node, all: all)
                 }
             } label: {
-                label
+                label.modifier(DoubleClickToggle(node: node))
             }
             .tag(node)
         }
@@ -107,6 +108,7 @@ struct Sidebar: View {
                 Image(systemName: "folder")
             }
             .listItemTint(.monochrome)
+            .modifier(DoubleClickToggle(node: node))
             .contextMenu {
                 createTable(node)
                 Button("Show Relationships") { workspace.showGraph(node) }
@@ -234,6 +236,21 @@ struct Sidebar: View {
         default:
             true
         }
+    }
+}
+
+private struct DoubleClickToggle: ViewModifier {
+    let node: Node
+
+    @Environment(Workspace.self) private var workspace
+
+    func body(content: Content) -> some View {
+        content
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(.rect)
+            .simultaneousGesture(TapGesture(count: 2).onEnded {
+                workspace.setExpanded(node, !workspace.expanded.contains(node))
+            })
     }
 }
 
