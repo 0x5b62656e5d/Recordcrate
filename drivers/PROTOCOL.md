@@ -273,6 +273,9 @@ Params `{ "database": "omnivault", "schema": "public", "object": "file_urls" }`.
     { "name": "file_urls_owner_fkey", "columns": ["owner_id"], "references": { "schema": "public", "table": "account", "columns": ["id"] }, "on_update": "no action", "on_delete": "cascade" }
   ],
   "checks": [{ "name": "file_urls_size_check", "expression": "size >= 0" }],
+  "referenced_by": [
+    { "name": "multipart_uploads_file_fkey", "schema": "public", "table": "multipart_uploads", "columns": ["file_id"], "references": ["id"], "on_update": "no action", "on_delete": "cascade" }
+  ],
   "triggers": [
     { "name": "touch_updated_at", "timing": "before", "events": ["update"], "enabled": true, "definition": "CREATE TRIGGER …" }
   ],
@@ -291,6 +294,7 @@ Params `{ "database": "omnivault", "schema": "public", "object": "file_urls" }`.
 - `kind` is `"table"` or `"view"`. A view has no indexes, keys or checks, and its `ddl` is its definition.
 - `ddl` recreates the table with its constraints, indexes, triggers and comments, as one script.
 - `size` is in bytes, or null where the engine can't tell.
+- `referenced_by` lists the foreign keys in other tables of the same database that point at this one: their name, the table they live in, their columns, and the columns here they reference. It is read-only; those keys are changed from their own table.
 - `options` drives the editor. `types` offers the engine's common types plus the database's own (enums, domains), and the field still accepts any type. `index_methods` is empty when the engine has only one kind of index. `comments` says whether columns and tables take comments.
 
 ### `alter`
