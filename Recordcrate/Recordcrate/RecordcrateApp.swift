@@ -15,6 +15,9 @@ import Truss
             }
 
             CommandGroup(after: .newItem) {
+                Button("New Connection…") { delegate.workspace.newConnection() }
+                    .keyboardShortcut("n", modifiers: [.command, .shift])
+
                 Button("New Query Tab") { delegate.workspace.newQuery() }
                     .keyboardShortcut("t")
                     .disabled(delegate.workspace.target == nil)
