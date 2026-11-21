@@ -1771,3 +1771,382 @@ async fn structure_of_table_and_view() {
     })
     .await;
 }
+
+const GADGETS_SQL: &str = r#"
+CREATE TABLE owners (id int PRIMARY KEY, code text UNIQUE);
+INSERT INTO owners VALUES (1, 'a'), (2, 'b');
+CREATE TABLE gadgets (id int PRIMARY KEY, name text NOT NULL, amount text, note text, owner int);
+INSERT INTO gadgets VALUES (1, 'one', '10', NULL, 1), (2, 'two', '20', 'x', 2);
+CREATE FUNCTION gadget_touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+CREATE TRIGGER gadget_touch BEFORE UPDATE ON gadgets FOR EACH ROW EXECUTE FUNCTION gadget_touch();
+CREATE INDEX gadgets_name_idx ON gadgets (name);
+"#;
+
+async fn alter(
+    state: &State,
+    database: &str,
+    schema: &str,
+    object: &str,
+    changes: Value,
+    preview: bool,
+) -> Result<Value, String> {
+    call(
+        state,
+        "alter",
+        json!({
+            "database": database,
+            "schema": schema,
+            "object": object,
+            "preview": preview,
+            "changes": changes,
+        }),
+    )
+    .await
+}
+
+fn names(list: &Value) -> Vec<String> {
+    list.as_array()
+        .expect("list")
+        .iter()
+        .map(|item| item["name"].as_str().expect("name").to_string())
+        .collect()
+}
+
+async fn gadgets(server: &Server, schema: &str) {
+    admin(server, &server.database)
+        .await
+        .batch_execute(&format!("SET search_path TO {schema}; {GADGETS_SQL}"))
+        .await
+        .expect("setup gadgets");
+}
+
+#[tokio::test]
+async fn alter_every_op() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_schema(server, |server, schema| async move {
+        gadgets(&server, &schema).await;
+        let state: State = connected(&server).await;
+        let db: &str = &server.database;
+        let table: String = format!("\"{schema}\".\"gadgets\"");
+
+        let altered: Value = alter(
+            &state,
+            db,
+            &schema,
+            "gadgets",
+            json!([
+                { "op": "add_column", "column": { "name": "size", "type": "bigint", "nullable": true, "default": "0", "comment": "Bytes" } },
+                { "op": "alter_column", "name": "amount", "rename": "price", "type": "integer", "nullable": false, "default": "1", "comment": "Cost" },
+                { "op": "drop_column", "name": "note" },
+                { "op": "set_primary_key", "columns": ["id", "name"] },
+                { "op": "add_index", "index": { "name": "gadgets_price_idx", "columns": ["price"], "unique": true, "method": "btree", "condition": "price > 0" } },
+                { "op": "drop_index", "name": "gadgets_name_idx" },
+                { "op": "add_foreign_key", "foreign_key": { "name": "gadgets_owner_fkey", "columns": ["owner"], "references": { "schema": null, "table": "owners", "columns": ["id"] }, "on_update": "no action", "on_delete": "cascade" } },
+                { "op": "add_check", "check": { "name": "price_positive", "expression": "price >= 0" } },
+                { "op": "drop_trigger", "name": "gadget_touch" },
+                { "op": "set_comment", "comment": "Gadgets" },
+            ]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            altered["statements"],
+            json!([
+                format!("ALTER TABLE {table} ADD COLUMN \"size\" bigint DEFAULT 0"),
+                format!("COMMENT ON COLUMN {table}.\"size\" IS 'Bytes'"),
+                format!("ALTER TABLE {table} RENAME COLUMN \"amount\" TO \"price\""),
+                format!("ALTER TABLE {table} ALTER COLUMN \"price\" TYPE integer USING \"price\"::integer"),
+                format!("ALTER TABLE {table} ALTER COLUMN \"price\" SET NOT NULL"),
+                format!("ALTER TABLE {table} ALTER COLUMN \"price\" SET DEFAULT 1"),
+                format!("COMMENT ON COLUMN {table}.\"price\" IS 'Cost'"),
+                format!("ALTER TABLE {table} DROP COLUMN \"note\""),
+                format!("ALTER TABLE {table} DROP CONSTRAINT \"gadgets_pkey\""),
+                format!("ALTER TABLE {table} ADD PRIMARY KEY (\"id\", \"name\")"),
+                format!("CREATE UNIQUE INDEX \"gadgets_price_idx\" ON {table} USING btree (\"price\") WHERE (price > 0)"),
+                format!("DROP INDEX \"{schema}\".\"gadgets_name_idx\""),
+                format!("ALTER TABLE {table} ADD CONSTRAINT \"gadgets_owner_fkey\" FOREIGN KEY (\"owner\") REFERENCES \"{schema}\".\"owners\" (\"id\") ON UPDATE NO ACTION ON DELETE CASCADE"),
+                format!("ALTER TABLE {table} ADD CONSTRAINT \"price_positive\" CHECK (price >= 0)"),
+                format!("DROP TRIGGER \"gadget_touch\" ON {table}"),
+                format!("COMMENT ON TABLE {table} IS 'Gadgets'"),
+            ])
+        );
+
+        let shape: Value = structure(&state, db, &schema, "gadgets").await;
+        assert_eq!(names(&shape["columns"]), ["id", "name", "price", "owner", "size"]);
+        assert_eq!(
+            shape["columns"][2],
+            json!({ "name": "price", "type": "integer", "nullable": false, "default": "1", "comment": "Cost" })
+        );
+        assert_eq!(shape["columns"][4]["comment"], "Bytes");
+        assert_eq!(shape["primary_key"], json!(["id", "name"]));
+        assert_eq!(names(&shape["indexes"]), ["gadgets_pkey", "gadgets_price_idx"]);
+        assert_eq!(shape["indexes"][1]["condition"], "price > 0");
+        assert_eq!(shape["foreign_keys"][0]["on_delete"], "cascade");
+        assert_eq!(shape["checks"], json!([{ "name": "price_positive", "expression": "price >= 0" }]));
+        assert_eq!(shape["triggers"], json!([]));
+        assert_eq!(shape["comment"], "Gadgets");
+        let page: Value = rows(&state, db, &schema, "gadgets", "id").await;
+        assert_eq!(column(&page, 0, "price"), "10");
+        assert_eq!(column(&page, 1, "size"), "0");
+
+        let altered: Value = alter(
+            &state,
+            db,
+            &schema,
+            "gadgets",
+            json!([
+                { "op": "alter_column", "name": "price", "rename": null, "type": null, "nullable": true, "default": "", "comment": "" },
+                { "op": "drop_foreign_key", "name": "gadgets_owner_fkey" },
+                { "op": "drop_check", "name": "price_positive" },
+                { "op": "set_primary_key", "columns": [] },
+                { "op": "set_comment", "comment": "" },
+            ]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            altered["statements"],
+            json!([
+                format!("ALTER TABLE {table} ALTER COLUMN \"price\" DROP NOT NULL"),
+                format!("ALTER TABLE {table} ALTER COLUMN \"price\" DROP DEFAULT"),
+                format!("COMMENT ON COLUMN {table}.\"price\" IS NULL"),
+                format!("ALTER TABLE {table} DROP CONSTRAINT \"gadgets_owner_fkey\""),
+                format!("ALTER TABLE {table} DROP CONSTRAINT \"price_positive\""),
+                format!("ALTER TABLE {table} DROP CONSTRAINT \"gadgets_pkey\""),
+                format!("COMMENT ON TABLE {table} IS NULL"),
+            ])
+        );
+        let shape: Value = structure(&state, db, &schema, "gadgets").await;
+        assert_eq!(
+            shape["columns"][2],
+            json!({ "name": "price", "type": "integer", "nullable": true, "default": null, "comment": null })
+        );
+        assert_eq!(shape["primary_key"], json!([]));
+        assert_eq!(shape["foreign_keys"], json!([]));
+        assert_eq!(shape["checks"], json!([]));
+        assert_eq!(shape["comment"], Value::Null);
+
+        let altered: Value = alter(
+            &state,
+            db,
+            &schema,
+            "owners",
+            json!([{ "op": "drop_index", "name": "owners_code_key" }]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            altered["statements"],
+            json!([format!("ALTER TABLE \"{schema}\".\"owners\" DROP CONSTRAINT \"owners_code_key\"")])
+        );
+        let owners: Value = structure(&state, db, &schema, "owners").await;
+        assert_eq!(names(&owners["indexes"]), ["owners_pkey"]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn alter_rolls_back() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_schema(server, |server, schema| async move {
+        gadgets(&server, &schema).await;
+        let state: State = connected(&server).await;
+        let db: &str = &server.database;
+
+        let err: String = alter(
+            &state,
+            db,
+            &schema,
+            "gadgets",
+            json!([
+                { "op": "add_column", "column": { "name": "extra", "type": "text", "nullable": true, "default": null, "comment": null } },
+                { "op": "alter_column", "name": "note", "rename": null, "type": null, "nullable": false, "default": null, "comment": null },
+            ]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.starts_with("Change 2: "), "{}", err);
+        assert!(err.contains("contains null values"), "{}", err);
+        let shape: Value = structure(&state, db, &schema, "gadgets").await;
+        assert_eq!(names(&shape["columns"]), ["id", "name", "amount", "note", "owner"]);
+
+        let preview: Value = alter(
+            &state,
+            db,
+            &schema,
+            "gadgets",
+            json!([{ "op": "drop_column", "name": "note" }]),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            preview["statements"],
+            json!([format!("ALTER TABLE \"{schema}\".\"gadgets\" DROP COLUMN \"note\"")])
+        );
+        let shape: Value = structure(&state, db, &schema, "gadgets").await;
+        assert_eq!(names(&shape["columns"]), ["id", "name", "amount", "note", "owner"]);
+
+        let cases: [(Value, &str); 9] = [
+            (
+                json!([{ "op": "add_column", "column": { "name": "x", "type": "text; DROP TABLE owners", "nullable": true, "default": null, "comment": null } }]),
+                "Change 1: Invalid type: text; DROP TABLE owners",
+            ),
+            (
+                json!([{ "op": "alter_column", "name": "amount", "type": "int --", "rename": null, "nullable": null, "default": null, "comment": null }]),
+                "Change 1: Invalid type: int --",
+            ),
+            (
+                json!([
+                    { "op": "drop_column", "name": "note" },
+                    { "op": "drop_column", "name": "nope" },
+                ]),
+                "Change 2: No such column: nope",
+            ),
+            (
+                json!([{ "op": "add_index", "index": { "name": "i", "columns": ["name"], "unique": false, "method": "zigzag", "condition": null } }]),
+                "Change 1: Unknown index method: zigzag",
+            ),
+            (
+                json!([{ "op": "add_foreign_key", "foreign_key": { "name": "f", "columns": ["owner"], "references": { "schema": null, "table": "owners", "columns": ["id"] }, "on_update": "explode", "on_delete": "cascade" } }]),
+                "Change 1: Invalid action: explode",
+            ),
+            (
+                json!([{ "op": "drop_check", "name": "nope" }]),
+                "Change 1: No such check: nope",
+            ),
+            (
+                json!([{ "op": "add_index", "index": { "name": "gadgets_name_idx", "columns": ["name"], "unique": false, "method": null, "condition": null } }]),
+                "Change 1: The index gadgets_name_idx already exists",
+            ),
+            (
+                json!([{ "op": "drop_column", "name": "note" }, { "op": "truncate_table" }]),
+                "truncate_table must be the only change",
+            ),
+            (json!([{ "op": "explode" }]), "Change 1: Unknown op: explode"),
+        ];
+        for (changes, expected) in cases {
+            let err: String = alter(&state, db, &schema, "gadgets", changes, false)
+                .await
+                .unwrap_err();
+            assert_eq!(err, expected);
+        }
+        let shape: Value = structure(&state, db, &schema, "gadgets").await;
+        assert_eq!(names(&shape["columns"]), ["id", "name", "amount", "note", "owner"]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn alter_whole_tables() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_schema(server, |server, schema| async move {
+        let state: State = connected(&server).await;
+        let db: &str = &server.database;
+        let table: String = format!("\"{schema}\".\"fresh\"");
+
+        let altered: Value = alter(
+            &state,
+            db,
+            &schema,
+            "fresh",
+            json!([{
+                "op": "create_table",
+                "columns": [
+                    { "name": "id", "type": "integer", "nullable": false, "default": null, "comment": null },
+                    { "name": "label", "type": "varchar(20)", "nullable": true, "default": "'x'", "comment": "Label" },
+                ],
+                "primary_key": ["id"],
+            }]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            altered["statements"],
+            json!([
+                format!("CREATE TABLE {table} (\n    \"id\" integer NOT NULL,\n    \"label\" varchar(20) DEFAULT 'x',\n    PRIMARY KEY (\"id\")\n)"),
+                format!("COMMENT ON COLUMN {table}.\"label\" IS 'Label'"),
+            ])
+        );
+        let shape: Value = structure(&state, db, &schema, "fresh").await;
+        assert_eq!(shape["primary_key"], json!(["id"]));
+        assert_eq!(shape["columns"][1]["type"], "character varying(20)");
+        assert_eq!(shape["columns"][1]["comment"], "Label");
+
+        execute(&state, db, None, &format!("INSERT INTO {table} (id) VALUES (1), (2)"), 10)
+            .await
+            .unwrap();
+        let altered: Value = alter(&state, db, &schema, "fresh", json!([{ "op": "truncate_table" }]), false)
+            .await
+            .unwrap();
+        assert_eq!(altered["statements"], json!([format!("TRUNCATE TABLE {table}")]));
+        let page: Value = rows(&state, db, &schema, "fresh", "id").await;
+        assert_eq!(page["total"]["count"], 0);
+
+        let altered: Value = alter(&state, db, &schema, "fresh", json!([{ "op": "drop_table" }]), false)
+            .await
+            .unwrap();
+        assert_eq!(altered["statements"], json!([format!("DROP TABLE {table}")]));
+        let err: String = call(
+            &state,
+            "structure",
+            json!({ "database": db, "schema": schema, "object": "fresh" }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, format!("No such table: {schema}.fresh"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn alter_read_only() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_schema(server, |server, schema| async move {
+        let state: State = State::default();
+        let mut params: Value = connect_params(&server, &server.database, server.mode);
+        params["read_only"] = json!(true);
+        call(&state, "connect", params).await.expect("connect");
+        let db: &str = &server.database;
+        let changes: Value = json!([{ "op": "drop_column", "name": "name" }]);
+
+        let err: String = alter(&state, db, &schema, "items", changes.clone(), false)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "This connection is read-only");
+
+        let preview: Value = alter(&state, db, &schema, "items", changes, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            preview["statements"],
+            json!([format!(
+                "ALTER TABLE \"{schema}\".\"items\" DROP COLUMN \"name\""
+            )])
+        );
+        let shape: Value = structure(&state, db, &schema, "items").await;
+        assert_eq!(names(&shape["columns"]), ["id", "name"]);
+    })
+    .await;
+}
