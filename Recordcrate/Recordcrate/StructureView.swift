@@ -8,7 +8,6 @@ struct StructureView: View {
     @Environment(Workspace.self) private var workspace
     @State private var selectedTrigger: UUID?
     @State private var collapsed: Set<String> = []
-    @State private var selectedColumns: Set<UUID> = []
     @State private var selectedIndexes: Set<UUID> = []
     @State private var selectedForeignKeys: Set<UUID> = []
     @State private var selectedChecks: Set<UUID> = []
@@ -180,65 +179,12 @@ struct StructureView: View {
 
     private var definition: some View {
         VStack(alignment: .leading, spacing: 16) {
-            columns
+            StructureColumns(editor: editor)
             if !editor.isNew {
                 indexes
                 foreignKeys
                 checks
             }
-        }
-    }
-
-    private var columns: some View {
-        let rows = editor.draft.columns.filter { editor.matches($0.value.name) }
-
-        return section("Columns", count: rows.count, selection: $selectedColumns) {
-            let names = editor.draft.columns.map(\.value.name)
-            let type = editor.engine == "sqlite" ? "TEXT" : "text"
-            editor.add(\.columns, Structure.Column(name: editor.uniqueName("column", in: names), type: type), "Add Column")
-        } remove: {
-            editor.remove(\.columns, selectedColumns, "Remove Column")
-        } content: {
-            Table(rows, selection: $selectedColumns) {
-                TableColumn("#") { row in
-                    Text("\((editor.draft.columns.firstIndex { $0.id == row.id } ?? 0) + 1)")
-                        .foregroundStyle(.secondary)
-                }
-                .width(28)
-                TableColumn("Name") { row in
-                    Cell(text: row.value.name, tint: tint(row, edited(row, \.name)), isStruck: row.isRemoved, commit: commit(row) { editor.renameColumn(row.id, to: $0) })
-                }
-                TableColumn("Type") { row in
-                    Cell(text: row.value.type, tint: tint(row, edited(row, \.type)), isStruck: row.isRemoved, suggestions: editor.types, commit: commit(row) { type in
-                        editor.update(\.columns, row.id, "Change Type") { $0.type = type }
-                    })
-                }
-                TableColumn("Nullable") { row in
-                    check(row.value.nullable, tint: tint(row, edited(row, \.nullable)), isEnabled: isEditable(row)) { isOn in
-                        editor.update(\.columns, row.id, "Change Nullable") { $0.nullable = isOn }
-                    }
-                }
-                .width(60)
-                TableColumn("Default") { row in
-                    Cell(text: row.value.default ?? "", prompt: "No default", tint: tint(row, edited(row, \.default)), isStruck: row.isRemoved, suggestions: StructureEditor.defaults + ["No default"], commit: commit(row) { value in
-                        editor.update(\.columns, row.id, "Change Default") { $0.default = value.isEmpty || value == "No default" ? nil : value }
-                    })
-                }
-                TableColumn("Primary Key") { row in
-                    let isKey = editor.draft.primaryKey.contains(row.value.name)
-                    let wasKey = row.origin.map { editor.original?.primaryKey.contains($0.name) == true } ?? false
-                    check(isKey, tint: tint(row, isKey != wasKey), isEnabled: isEditable(row)) { _ in editor.togglePrimaryKey(row.value.name) }
-                }
-                .width(76)
-                if editor.supportsComments {
-                    TableColumn("Comment") { row in
-                        Cell(text: row.value.comment ?? "", tint: tint(row, edited(row, \.comment)), isStruck: row.isRemoved, commit: commit(row) { comment in
-                            editor.update(\.columns, row.id, "Change Comment") { $0.comment = comment.isEmpty ? nil : comment }
-                        })
-                    }
-                }
-            }
-            .structureTable(rows: rows.count)
         }
     }
 
