@@ -1,8 +1,10 @@
 pub mod alter;
+pub mod graph;
 pub mod structure;
 
 use crate::Error;
 use crate::engines::changes::{self, Dialect, Write};
+use crate::engines::graph::Diagram;
 use crate::engines::queries::Queries;
 use crate::engines::structure::{Altered, Definition};
 use crate::engines::{
@@ -122,6 +124,10 @@ impl Session {
 
         self.run(move |connection| alter::alter(connection, params))
             .await
+    }
+
+    pub async fn graph(&self) -> Result<Diagram, Error> {
+        self.run(graph::inspect).await
     }
 
     pub async fn execute(&self, params: Execute) -> Result<Outcome, Error> {

@@ -191,7 +191,7 @@ impl Session {
         match self {
             Session::Postgres(session) => session.graph(params).await,
             Session::Redis(_) => Err("Redis has no relationship graph".into()),
-            Session::Sqlite(_) => Err("SQLite graph isn't supported yet".into()),
+            Session::Sqlite(session) => session.graph().await,
         }
     }
 

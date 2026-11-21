@@ -11,7 +11,7 @@ const TYPES: [&str; 9] = [
 const OBJECT_SQL: &str =
     "SELECT type, sql FROM sqlite_schema WHERE type IN ('table', 'view') AND name = ?1";
 
-const FIELDS_SQL: &str = "SELECT name, type, \"notnull\", dflt_value, pk, hidden \
+pub const FIELDS_SQL: &str = "SELECT name, type, \"notnull\", dflt_value, pk, hidden \
     FROM pragma_table_xinfo(?1) WHERE hidden <> 1 ORDER BY cid";
 
 const INDEXES_SQL: &str = "SELECT l.name, l.\"unique\", l.origin, s.sql \
@@ -19,7 +19,7 @@ const INDEXES_SQL: &str = "SELECT l.name, l.\"unique\", l.origin, s.sql \
     LEFT JOIN sqlite_schema s ON s.type = 'index' AND s.name = l.name \
     ORDER BY l.origin = 'pk' DESC, l.name";
 
-const INDEX_COLUMNS_SQL: &str =
+pub const INDEX_COLUMNS_SQL: &str =
     "SELECT name FROM pragma_index_xinfo(?1) WHERE key = 1 ORDER BY seqno";
 
 const FOREIGN_KEYS_SQL: &str = "SELECT id, \"table\", \"from\", \"to\", on_update, on_delete \
@@ -205,7 +205,7 @@ pub fn inspect(connection: &Connection, object: &str) -> Result<Inspected, Error
     })
 }
 
-fn foreign_keys(connection: &Connection, object: &str) -> Result<Vec<ForeignKey>, Error> {
+pub fn foreign_keys(connection: &Connection, object: &str) -> Result<Vec<ForeignKey>, Error> {
     let mut grouped: Vec<(i64, ForeignKey, bool)> = Vec::new();
     let mut statement: Statement = connection.prepare(FOREIGN_KEYS_SQL)?;
     let mut rows: Rows = statement.query([object])?;
