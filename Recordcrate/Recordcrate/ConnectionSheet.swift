@@ -36,6 +36,16 @@ struct ConnectionSheet: View {
         workspace.engine(draft.engine)
     }
 
+    private var connection: SavedConnection {
+        var connection = draft
+        if engine?.connection == .file {
+            (connection.host, connection.port, connection.user, connection.database) = ("", nil, "", "")
+        } else {
+            connection.path = ""
+        }
+        return connection
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack {
@@ -86,6 +96,7 @@ struct ConnectionSheet: View {
             if let parsedPassword = parsed.password { password = parsedPassword }
         }
         .onChange(of: draft.engine) {
+            status = nil
             if engine?.tls == false { tab = .general }
         }
     }
@@ -243,6 +254,8 @@ struct ConnectionSheet: View {
     }
 
     private func select(_ id: String) {
+        guard let next = workspace.engine(id) else { return }
+        if let port = draft.port, port == engine?.defaultPort { draft.port = next.defaultPort }
         draft.engine = id
         draft.tls.mode = SavedConnection(engine: id).tls.mode
     }
@@ -250,7 +263,7 @@ struct ConnectionSheet: View {
     private func test() async {
         status = .testing
         do {
-            let (server, duration) = try await workspace.test(draft, password: password)
+            let (server, duration) = try await workspace.test(connection, password: password)
             status = .connected("Connected · \(server) · \(duration.formatted(.units(allowed: [.milliseconds])))")
         } catch {
             status = .failed(error.localizedDescription)
@@ -259,7 +272,7 @@ struct ConnectionSheet: View {
 
     private func save() {
         do {
-            try workspace.save(draft, password: password)
+            try workspace.save(connection, password: engine?.connection == .file ? "" : password)
             dismiss()
         } catch {
             status = .failed(error.localizedDescription)
