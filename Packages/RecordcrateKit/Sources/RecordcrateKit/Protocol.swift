@@ -398,6 +398,40 @@ public nonisolated struct Altered: Decodable, Sendable {
     public let statements: [String]
 }
 
+public nonisolated struct Graph: Decodable, Sendable {
+    public struct Column: Decodable, Hashable, Sendable {
+        public let name: String
+        public let type: String
+        public let primaryKey: Bool
+        public let nullable: Bool
+    }
+
+    public struct Table: Decodable, Hashable, Sendable {
+        public let schema: String?
+        public let name: String
+        public let kind: DatabaseObject.Kind
+        public let columns: [Column]
+    }
+
+    public struct End: Decodable, Hashable, Sendable {
+        public let schema: String?
+        public let table: String
+        public let columns: [String]
+    }
+
+    public struct Edge: Decodable, Hashable, Sendable {
+        public let name: String
+        public let from: End
+        public let to: End
+        public let nullable: Bool
+        public let unique: Bool
+        public let onDelete: String
+    }
+
+    public let tables: [Table]
+    public let edges: [Edge]
+}
+
 public extension DriverProcess {
     nonisolated func describe() async throws -> [Engine] {
         let description: Description = try await request("describe")
@@ -440,6 +474,10 @@ public extension DriverProcess {
 
     nonisolated func alter(_ params: AlterRequest) async throws -> Altered {
         try await request("alter", params: params)
+    }
+
+    nonisolated func graph(database: String, schema: String?) async throws -> Graph {
+        try await request("graph", params: Location(database: database, schema: schema))
     }
 
     nonisolated func cancel(queryId: String) async throws {

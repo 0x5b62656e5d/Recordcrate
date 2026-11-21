@@ -223,6 +223,26 @@ struct DriverProcessTests {
         #expect(altered.statements == ["ALTER TABLE a"])
     }
 
+    @Test func decodesGraph() async throws {
+        let driver = try DriverProcess(executable: fakeDriver("""
+            read line
+            id=$(echo "$line" | sed -E 's/.*"id":([0-9]+).*/\\1/')
+            for part in '"method":"graph"' '"database":"main"'; do
+                case "$line" in *"$part"*) ;; *) exit 1 ;; esac
+            done
+            echo '{"jsonrpc":"2.0","id":'$id',"result":{"tables":[{"schema":null,"name":"files","kind":"table","columns":[{"name":"owner_id","type":"bigint","primary_key":false,"nullable":true}]},{"schema":null,"name":"account","kind":"table","columns":[]}],"edges":[{"name":"files_owner_fkey","from":{"schema":null,"table":"files","columns":["owner_id"]},"to":{"schema":null,"table":"account","columns":["id"]},"nullable":true,"unique":false,"on_delete":"cascade"}]}}'
+            """))
+
+        let graph = try await driver.graph(database: "main", schema: nil)
+
+        #expect(graph.tables.map(\.name) == ["files", "account"])
+        #expect(graph.tables[0].columns.first?.primaryKey == false)
+        #expect(graph.tables[1].columns.isEmpty)
+        #expect(graph.edges.first?.to.columns == ["id"])
+        #expect(graph.edges.first?.nullable == true)
+        #expect(graph.edges.first?.onDelete == "cascade")
+    }
+
     private func fakeDriver(_ script: String) throws -> URL {
         let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
