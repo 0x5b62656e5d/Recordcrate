@@ -11,6 +11,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         SettingsPane("General", systemImage: "gearshape.fill") {
             SettingsDataSection()
         },
+        SettingsPane("Keyboard", systemImage: "keyboard") {
+            KeyboardSettings(shortcuts: shortcuts)
+        },
         .about(updater: updater),
     ])
 
