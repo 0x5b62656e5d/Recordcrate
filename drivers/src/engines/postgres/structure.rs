@@ -366,7 +366,7 @@ async fn query(client: &Client, sql: &str, oid: u32) -> Result<Vec<Row>, Error> 
     client.query(sql, &[&oid]).await.map_err(db_error)
 }
 
-fn action(code: &str) -> &'static str {
+pub fn action(code: &str) -> &'static str {
     match code {
         "r" => "restrict",
         "c" => "cascade",

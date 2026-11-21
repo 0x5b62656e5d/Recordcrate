@@ -102,6 +102,12 @@ pub struct Structure {
 }
 
 #[derive(Deserialize)]
+pub struct Graph {
+    pub database: String,
+    pub schema: Option<String>,
+}
+
+#[derive(Deserialize)]
 pub struct Alter {
     pub changes: Vec<Edit>,
     pub database: String,

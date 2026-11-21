@@ -1,4 +1,5 @@
 pub mod changes;
+pub mod graph;
 pub mod postgres;
 pub mod queries;
 pub mod redis;
@@ -6,10 +7,11 @@ pub mod sqlite;
 pub mod structure;
 
 use crate::Error;
+use crate::engines::graph::Diagram;
 use crate::engines::structure::{Altered, Definition};
 use crate::params::{
-    Alter, Apply, Browse, Cancel, Connect, EndSession, Execute, Objects, Schemas, Sort, Structure,
-    Tls,
+    Alter, Apply, Browse, Cancel, Connect, EndSession, Execute, Graph, Objects, Schemas, Sort,
+    Structure, Tls,
 };
 use serde::Serialize;
 
@@ -182,6 +184,14 @@ impl Session {
             Session::Postgres(session) => session.alter(params).await,
             Session::Redis(_) => Err("Redis keys have no table structure".into()),
             Session::Sqlite(session) => session.alter(params).await,
+        }
+    }
+
+    pub async fn graph(&self, params: Graph) -> Result<Diagram, Error> {
+        match self {
+            Session::Postgres(session) => session.graph(params).await,
+            Session::Redis(_) => Err("Redis has no relationship graph".into()),
+            Session::Sqlite(_) => Err("SQLite graph isn't supported yet".into()),
         }
     }
 

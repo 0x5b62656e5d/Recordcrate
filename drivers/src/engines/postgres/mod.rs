@@ -1,16 +1,18 @@
 pub mod alter;
+pub mod graph;
 pub mod structure;
 pub mod tls;
 
 use crate::Error;
 use crate::engines::changes::{self, Dialect, Write};
+use crate::engines::graph::Diagram;
 use crate::engines::queries::Queries;
 use crate::engines::structure::{Altered, Definition};
 use crate::engines::{
     Applied, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, Reference, Total,
     keyword, offset, order_by, quote, required, string_literal, tls_mode, where_clause,
 };
-use crate::params::{Alter, Apply, Browse, Connect, Execute, Objects, Structure};
+use crate::params::{Alter, Apply, Browse, Connect, Execute, Graph, Objects, Structure};
 use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::error::Error as _;
@@ -395,6 +397,13 @@ impl Session {
         );
 
         Ok(Altered { statements })
+    }
+
+    pub async fn graph(&self, params: Graph) -> Result<Diagram, Error> {
+        let link: Arc<Link> = self.link(&params.database, None).await?;
+        let _turn: MutexGuard<'_, ()> = link.turn.lock().await;
+
+        graph::inspect(&link.client, params.schema.as_deref()).await
     }
 
     pub async fn execute(&self, params: Execute) -> Result<Outcome, Error> {
