@@ -48,17 +48,10 @@ struct ConnectionSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text(isNew ? "New Connection" : "Edit Connection")
-                    .font(.title3.weight(.semibold))
-                Spacer()
-                TextField("URL", text: $url, prompt: Text("Paste a connection URL to fill everything in"))
-                    .labelsHidden()
-                    .font(.body.monospaced())
-                    .focused($isEditingURL)
-                    .frame(width: 420)
-            }
-            .padding(16)
+            Text(isNew ? "New Connection" : "Edit Connection")
+                .font(.title3.weight(.semibold))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(16)
 
             Divider()
 
@@ -194,6 +187,14 @@ struct ConnectionSheet: View {
                 captioned("Opens on this database. The sidebar switches to any other one.") {
                     TextField("Database", text: $draft.database)
                 }
+            }
+        }
+
+        LabeledContent("URL") {
+            captioned("Paste a connection URL to fill in everything above.") {
+                TextField("URL", text: $url)
+                    .font(.body.monospaced())
+                    .focused($isEditingURL)
             }
         }
 
