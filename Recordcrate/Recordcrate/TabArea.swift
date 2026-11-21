@@ -35,7 +35,7 @@ struct TabArea: View {
 
     @ViewBuilder private func browse(_ tab: BrowseTab) -> some View {
         if tab.mode == .structure {
-            structure(tab.structure)
+            structure(tab.structure, total: tab.page?.total)
         } else {
             if tab.isKeys {
                 filterField(tab)
@@ -52,8 +52,8 @@ struct TabArea: View {
         bottomBar(tab)
     }
 
-    private func structure(_ editor: StructureEditor) -> some View {
-        StructureView(editor: editor)
+    private func structure(_ editor: StructureEditor, total: Page.Total? = nil) -> some View {
+        StructureView(editor: editor, total: total)
             .id(editor.id)
             .sheet(isPresented: Binding { editor.preview != nil } set: { if !$0 { editor.preview = nil } }) {
                 preview(editor.preview ?? "", dialect: Dialect(engine: editor.engine), dismiss: { editor.preview = nil }) { editor.commit(confirmed: true) }

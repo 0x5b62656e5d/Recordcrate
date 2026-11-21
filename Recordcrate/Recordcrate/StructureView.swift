@@ -3,25 +3,89 @@ import SwiftUI
 
 struct StructureView: View {
     let editor: StructureEditor
+    var total: Page.Total?
 
     @Environment(Workspace.self) private var workspace
+    @State private var selectedTrigger: UUID?
     @State private var collapsed: Set<String> = []
     @State private var selectedColumns: Set<UUID> = []
     @State private var selectedIndexes: Set<UUID> = []
     @State private var selectedForeignKeys: Set<UUID> = []
     @State private var selectedChecks: Set<UUID> = []
-    @State private var selectedTrigger: UUID?
 
     var body: some View {
+        Group {
+            if editor.pane == .definition || editor.isNew {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 28) {
+                        header
+                        definition
+                    }
+                    .padding(30)
+                    .background {
+                        Color.clear
+                            .contentShape(.rect)
+                            .onTapGesture(perform: endEditing)
+                    }
+                }
+            } else {
+                VStack(spacing: 0) {
+                    header
+                        .padding([.horizontal, .top], 30)
+                        .padding(.bottom, 20)
+                    Divider()
+                    if editor.pane == .triggers { triggers } else { ddl }
+                }
+            }
+        }
+        .background(Color(nsColor: .textBackgroundColor))
+        .overlay {
+            if let error = editor.error {
+                VStack(spacing: 8) {
+                    Text(error)
+                        .foregroundStyle(.red)
+                        .multilineTextAlignment(.center)
+                        .textSelection(.enabled)
+                    Button("Retry") { Task { await editor.load() } }
+                }
+                .padding()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(nsColor: .controlBackgroundColor))
+            } else if editor.isLoading {
+                ProgressView()
+            }
+        }
+        .task(id: editor.id) {
+            if editor.original == nil, !editor.isNew { await editor.load() }
+        }
+    }
+
+    private var header: some View {
         @Bindable var editor = editor
 
-        VStack(spacing: 0) {
-            if editor.isNew {
-                TextField("Name", text: $editor.name, prompt: Text("Table name"))
-                    .textFieldStyle(.roundedBorder)
-                    .frame(maxWidth: 320)
-                    .padding(.vertical, 8)
-            } else {
+        return HStack(alignment: .top, spacing: 16) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    if editor.isNew {
+                        TextField("Name", text: $editor.name, prompt: Text("Table name"))
+                            .textFieldStyle(.roundedBorder)
+                            .frame(maxWidth: 320)
+                    } else {
+                        Text(editor.name)
+                            .textSelection(.enabled)
+                    }
+                    Tag(editor.original?.kind == .view ? "view" : "table")
+                }
+                .font(.system(size: 24, weight: .semibold))
+                if editor.supportsComments, editor.original?.kind == .table {
+                    CommentLine(editor: editor)
+                }
+                Text(summary)
+                    .foregroundStyle(.tertiary)
+                    .monospacedDigit()
+            }
+            Spacer()
+            if !editor.isNew {
                 Picker("Pane", selection: $editor.pane) {
                     Text("Definition").tag(StructureEditor.Pane.definition)
                     Text("Triggers").tag(StructureEditor.Pane.triggers)
@@ -30,54 +94,17 @@ struct StructureView: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .fixedSize()
-                .padding(.vertical, 6)
             }
-            Divider()
-            if editor.pane != .ddl, !editor.isNew {
-                filterBar
-                Divider()
-            }
-            Group {
-                switch editor.pane {
-                case .definition: definition
-                case .triggers: triggers
-                case .ddl: ddl
-                }
-            }
-            .overlay {
-                    if let error = editor.error {
-                        VStack(spacing: 8) {
-                            Text(error)
-                                .foregroundStyle(.red)
-                                .multilineTextAlignment(.center)
-                                .textSelection(.enabled)
-                            Button("Retry") { Task { await editor.load() } }
-                        }
-                        .padding()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color(nsColor: .controlBackgroundColor))
-                    } else if editor.isLoading {
-                        ProgressView()
-                    }
-                }
-        }
-        .task(id: editor.id) {
-            if editor.original == nil, !editor.isNew { await editor.load() }
         }
     }
 
-    private var filterBar: some View {
-        @Bindable var editor = editor
-
-        return HStack {
-            Image(systemName: "line.3.horizontal.decrease")
-                .foregroundStyle(.secondary)
-            TextField("Filter", text: $editor.filter, prompt: Text("Filter by name"))
-                .textFieldStyle(.plain)
-                .onExitCommand { editor.filter = "" }
-        }
-        .padding(.horizontal, 10)
-        .frame(height: 30)
+    private var summary: String {
+        let indexes = editor.draft.indexes.count { !$0.isRemoved }
+        var parts = [plural(editor.draft.columns.count { !$0.isRemoved }, "column")]
+        if editor.original?.kind == .table { parts.append("\(indexes.formatted()) index\(indexes == 1 ? "" : "es")") }
+        if let total { parts.append(total.exact ? plural(total.count, "row") : "~\(total.count.formatted(.number.notation(.compactName))) rows") }
+        if let size = editor.original?.size { parts.append(ByteCountFormatter.string(fromByteCount: size.total, countStyle: .file)) }
+        return parts.joined(separator: " · ")
     }
 
     private var ref: DatabaseRef {
@@ -85,7 +112,7 @@ struct StructureView: View {
     }
 
     private var triggers: some View {
-        let rows = editor.draft.triggers.filter { editor.matches($0.value.name) }
+        let rows = editor.draft.triggers
         let selected = rows.first { $0.id == selectedTrigger } ?? rows.first
 
         return VStack(spacing: 0) {
@@ -97,12 +124,15 @@ struct StructureView: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
                         Table(rows, selection: Binding { selected?.id } set: { selectedTrigger = $0 }) {
-                            TableColumn("Name") { Cell(text: $0.value.name, tint: tint($0, false), isStruck: $0.isRemoved) }
-                            TableColumn("Timing") { Cell(text: $0.value.timing.uppercased(), tint: tint($0, false), isStruck: $0.isRemoved) }
+                            TableColumn("Name") { cell($0.value.name, $0) }
+                            TableColumn("Timing") { cell($0.value.timing.uppercased(), $0) }
                                 .width(110)
-                            TableColumn("Events") { Cell(text: $0.value.events.map { $0.uppercased() }.joined(separator: ", "), tint: tint($0, false), isStruck: $0.isRemoved) }
+                            TableColumn("Events") { cell($0.value.events.map { $0.uppercased() }.joined(separator: ", "), $0) }
                             TableColumn("Enabled") { row in
-                                check(row.value.enabled, tint: tint(row, false), isEnabled: false) { _ in }
+                                Toggle("Enabled", isOn: .constant(row.value.enabled))
+                                    .labelsHidden()
+                                    .disabled(true)
+                                    .frame(maxWidth: .infinity)
                             }
                             .width(60)
                         }
@@ -149,18 +179,14 @@ struct StructureView: View {
     }
 
     private var definition: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                columns
-                if !editor.isNew {
-                    indexes
-                    foreignKeys
-                    checks
-                }
+        VStack(alignment: .leading, spacing: 16) {
+            columns
+            if !editor.isNew {
+                indexes
+                foreignKeys
+                checks
             }
-            .padding(12)
         }
-        .background(Color(nsColor: .textBackgroundColor))
     }
 
     private var columns: some View {
@@ -446,6 +472,52 @@ struct StructureView: View {
                 }
             }
         }
+    }
+    private func cell(_ text: String, _ row: StructureEditor.Row<Structure.Trigger>) -> some View {
+        Text(text)
+            .font(.system(size: 12, design: .monospaced))
+            .strikethrough(row.isRemoved)
+            .foregroundStyle(row.isRemoved ? .red : .primary)
+    }
+}
+
+private struct CommentLine: View {
+    let editor: StructureEditor
+
+    @State private var draft: String?
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        let comment = editor.draft.comment
+        let isEdited = comment != editor.original?.comment ?? ""
+
+        if let draft {
+            TextField("Comment", text: Binding { draft } set: { self.draft = $0 }, prompt: Text("Add a comment"))
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 14))
+                .frame(maxWidth: 520)
+                .focused($isFocused)
+                .onAppear { Task { isFocused = true } }
+                .onSubmit(commit)
+                .onExitCommand { self.draft = nil }
+                .onChange(of: isFocused) { if !isFocused { commit() } }
+        } else if !comment.isEmpty || editor.isEditable {
+            HStack(spacing: 6) {
+                Text(comment.isEmpty ? "Add a comment" : comment)
+                    .font(.system(size: 14))
+                    .foregroundStyle(comment.isEmpty ? .tertiary : .secondary)
+                    .padding(.horizontal, isEdited ? 4 : 0)
+                    .background(isEdited ? Color.accentColor.opacity(0.15) : .clear, in: .rect(cornerRadius: 4))
+                if isEdited { Tag("edited", tint: .accentColor) }
+            }
+            .tappable(editor.isEditable) { draft = comment }
+        }
+    }
+
+    private func commit() {
+        guard let draft else { return }
+        self.draft = nil
+        editor.setComment(draft)
     }
 }
 
