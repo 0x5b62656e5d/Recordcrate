@@ -72,3 +72,37 @@ struct SSHTunnelTests {
         #expect(tunnelled.connectParams(password: nil).host == "db.internal")
     }
 }
+
+struct SSHTunnelProcessTests {
+    @Test func picksAFreeLoopbackPort() throws {
+        let port = try SSHTunnel.freePort()
+
+        #expect((1024...65535).contains(port))
+        #expect(!SSHTunnel.accepts(port))
+    }
+
+    @Test func keepsTheMeaningfulLastLinesOfStderr() {
+        let output = """
+        Warning: Permanently added 'bastion' (ED25519) to the list of known hosts.
+        Load key "/Users/me/.ssh/id_rsa": bad permissions
+        deploy@bastion: Permission denied (publickey).
+
+        """
+
+        #expect(SSHTunnel.reason(from: output, status: 255) == #"Load key "/Users/me/.ssh/id_rsa": bad permissions deploy@bastion: Permission denied (publickey)."#)
+        #expect(SSHTunnel.reason(from: "ssh: connect to host bastion port 22: Connection refused\n", status: 255) == "connect to host bastion port 22: Connection refused")
+        #expect(SSHTunnel.reason(from: "", status: 255) == "ssh exited with status 255.")
+    }
+
+    @Test func reportsWhySSHExited() async throws {
+        var connection = SavedConnection(engine: "postgres")
+        connection.ssh.enabled = true
+        connection.ssh.host = "ssh.invalid"
+
+        let error = await #expect(throws: SSHTunnelError.self) {
+            _ = try await SSHTunnel(connection, defaultPort: 5432, askpass: nil, password: nil) { _ in }
+        }
+
+        #expect(error?.message.hasPrefix("SSH tunnel closed: Could not resolve hostname ssh.invalid") == true)
+    }
+}
