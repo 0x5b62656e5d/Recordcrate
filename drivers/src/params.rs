@@ -93,6 +93,13 @@ pub struct EndSession {
     pub session: String,
 }
 
+#[derive(Deserialize)]
+pub struct Structure {
+    pub database: String,
+    pub object: Option<String>,
+    pub schema: Option<String>,
+}
+
 pub fn parse<T: DeserializeOwned>(params: Option<Value>) -> Result<T, Error> {
     let value: Value = params.unwrap_or(Value::Null);
 

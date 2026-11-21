@@ -1,13 +1,15 @@
+pub mod structure;
 pub mod tls;
 
 use crate::Error;
 use crate::engines::changes::{self, Dialect, Write};
 use crate::engines::queries::Queries;
+use crate::engines::structure::Definition;
 use crate::engines::{
     Applied, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, Reference, Total,
     keyword, offset, order_by, quote, required, string_literal, tls_mode, where_clause,
 };
-use crate::params::{Apply, Browse, Connect, Execute, Objects};
+use crate::params::{Apply, Browse, Connect, Execute, Objects, Structure};
 use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::error::Error as _;
@@ -339,6 +341,20 @@ impl Session {
             affected: Some(affected),
             statements,
         })
+    }
+
+    pub async fn structure(&self, params: Structure) -> Result<Definition, Error> {
+        let schema: &str = required(&params.schema, "schema")?;
+        let object: &str = required(&params.object, "object")?;
+        let link: Arc<Link> = self.link(&params.database, None).await?;
+        let _turn: MutexGuard<'_, ()> = link.turn.lock().await;
+        let client: &Client = &link.client;
+
+        let oid: u32 = relation(client, schema, object).await?.get(0);
+        let inspected: structure::Inspected =
+            structure::inspect(client, oid, schema, object).await?;
+
+        Ok(inspected.definition)
     }
 
     pub async fn execute(&self, params: Execute) -> Result<Outcome, Error> {

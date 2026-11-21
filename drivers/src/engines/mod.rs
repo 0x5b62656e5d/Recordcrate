@@ -3,10 +3,12 @@ pub mod postgres;
 pub mod queries;
 pub mod redis;
 pub mod sqlite;
+pub mod structure;
 
 use crate::Error;
+use crate::engines::structure::Definition;
 use crate::params::{
-    Apply, Browse, Cancel, Connect, EndSession, Execute, Objects, Schemas, Sort, Tls,
+    Apply, Browse, Cancel, Connect, EndSession, Execute, Objects, Schemas, Sort, Structure, Tls,
 };
 use serde::Serialize;
 
@@ -163,6 +165,14 @@ impl Session {
             Session::Postgres(session) => session.apply(params).await,
             Session::Redis(_) => Err("Redis key editing isn't supported yet".into()),
             Session::Sqlite(session) => session.apply(params).await,
+        }
+    }
+
+    pub async fn structure(&self, params: Structure) -> Result<Definition, Error> {
+        match self {
+            Session::Postgres(session) => session.structure(params).await,
+            Session::Redis(_) => Err("Redis keys have no table structure".into()),
+            Session::Sqlite(_) => Err("SQLite table structure isn't supported yet".into()),
         }
     }
 

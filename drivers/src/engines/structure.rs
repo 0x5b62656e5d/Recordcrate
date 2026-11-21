@@ -1,0 +1,240 @@
+use serde::{Deserialize, Serialize};
+
+pub const ACTIONS: [&str; 5] = [
+    "no action",
+    "restrict",
+    "cascade",
+    "set null",
+    "set default",
+];
+
+#[derive(Serialize)]
+pub struct Definition {
+    pub checks: Vec<Check>,
+    pub columns: Vec<Field>,
+    pub comment: Option<String>,
+    pub ddl: String,
+    pub foreign_keys: Vec<ForeignKey>,
+    pub indexes: Vec<Index>,
+    pub kind: String,
+    pub options: Options,
+    pub primary_key: Vec<String>,
+    pub size: Option<Size>,
+    pub triggers: Vec<Trigger>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Field {
+    pub comment: Option<String>,
+    pub default: Option<String>,
+    pub name: String,
+    pub nullable: bool,
+    pub r#type: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Index {
+    pub columns: Vec<String>,
+    pub condition: Option<String>,
+    pub method: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub primary: bool,
+    pub unique: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct ForeignKey {
+    pub columns: Vec<String>,
+    pub name: String,
+    pub on_delete: String,
+    pub on_update: String,
+    pub references: Target,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Target {
+    pub columns: Vec<String>,
+    pub schema: Option<String>,
+    pub table: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Check {
+    pub expression: String,
+    pub name: String,
+}
+
+#[derive(Serialize)]
+pub struct Trigger {
+    pub definition: String,
+    pub enabled: bool,
+    pub events: Vec<String>,
+    pub name: String,
+    pub timing: String,
+}
+
+#[derive(Serialize)]
+pub struct Size {
+    pub data: i64,
+    pub indexes: i64,
+    pub total: i64,
+}
+
+#[derive(Serialize)]
+pub struct Options {
+    pub actions: Vec<String>,
+    pub comments: bool,
+    pub index_methods: Vec<String>,
+    pub types: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    Quoted,
+    Symbol,
+    Text,
+    Word,
+}
+
+#[derive(Clone, Copy)]
+pub struct Token {
+    pub end: usize,
+    pub kind: Kind,
+    pub start: usize,
+}
+
+impl Token {
+    pub fn text<'a>(&self, sql: &'a str) -> &'a str {
+        &sql[self.start..self.end]
+    }
+
+    pub fn is(&self, sql: &str, word: &str) -> bool {
+        self.kind == Kind::Word && self.text(sql).eq_ignore_ascii_case(word)
+    }
+
+    pub fn symbol(&self, sql: &str, symbol: char) -> bool {
+        self.kind == Kind::Symbol && self.text(sql).starts_with(symbol)
+    }
+
+    pub fn identifier(&self, sql: &str) -> Option<String> {
+        let text: &str = self.text(sql);
+        match self.kind {
+            Kind::Word => Some(text.to_string()),
+            Kind::Quoted if text.len() >= 2 => {
+                let quote: &str = &text[..1];
+                let inner: &str = &text[1..text.len() - 1];
+                match quote {
+                    "[" => Some(inner.to_string()),
+                    _ => Some(inner.replace(&quote.repeat(2), quote)),
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+pub fn options(types: Vec<String>, index_methods: Vec<String>, comments: bool) -> Options {
+    Options {
+        actions: ACTIONS.iter().map(|action| action.to_string()).collect(),
+        comments,
+        index_methods,
+        types,
+    }
+}
+
+pub fn tokens(sql: &str) -> Vec<Token> {
+    let bytes: &[u8] = sql.as_bytes();
+    let mut tokens: Vec<Token> = Vec::new();
+    let mut index: usize = 0;
+    while index < bytes.len() {
+        let byte: u8 = bytes[index];
+        if byte.is_ascii_whitespace() {
+            index += 1;
+
+            continue;
+        }
+        if bytes[index..].starts_with(b"--") {
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index += 1;
+            }
+
+            continue;
+        }
+        if bytes[index..].starts_with(b"/*") {
+            index = match sql[index + 2..].find("*/") {
+                Some(offset) => index + 2 + offset + 2,
+                None => bytes.len(),
+            };
+
+            continue;
+        }
+
+        let (kind, end): (Kind, usize) = match byte {
+            b'\'' => (Kind::Text, quoted(bytes, index, b'\'')),
+            b'"' | b'`' => (Kind::Quoted, quoted(bytes, index, byte)),
+            b'[' => (Kind::Quoted, quoted(bytes, index, b']')),
+            _ if is_word(byte) => {
+                let mut end: usize = index;
+                while end < bytes.len() && is_word(bytes[end]) {
+                    end += 1;
+                }
+
+                (Kind::Word, end)
+            }
+            _ => (Kind::Symbol, index + 1),
+        };
+        tokens.push(Token {
+            end,
+            kind,
+            start: index,
+        });
+        index = end;
+    }
+
+    tokens
+}
+
+pub fn closing(sql: &str, tokens: &[Token], open: usize) -> Option<usize> {
+    let mut depth: usize = 0;
+    for (index, token) in tokens.iter().enumerate().skip(open) {
+        if token.symbol(sql, '(') {
+            depth += 1;
+        } else if token.symbol(sql, ')') {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return Some(index);
+            }
+        }
+    }
+
+    None
+}
+
+pub fn parenthesized<'a>(sql: &'a str, tokens: &[Token], open: usize) -> Option<(&'a str, usize)> {
+    let close: usize = closing(sql, tokens, open)?;
+
+    Some((sql[tokens[open].end..tokens[close].start].trim(), close))
+}
+
+fn quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut index: usize = start + 1;
+    while index < bytes.len() {
+        if bytes[index] == quote {
+            if quote != b']' && bytes.get(index + 1) == Some(&quote) {
+                index += 2;
+
+                continue;
+            }
+
+            return index + 1;
+        }
+        index += 1;
+    }
+
+    bytes.len()
+}
+
+fn is_word(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$' || byte >= 0x80
+}
