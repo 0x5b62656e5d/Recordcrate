@@ -1,0 +1,25 @@
+#!/bin/sh
+prompt=$1
+
+if [ -n "$RECORDCRATE_SSH_PASSWORD" ] && [ ! -e "$RECORDCRATE_SSH_ONCE" ]; then
+    case $prompt in
+        *[Pp]assword*)
+            touch "$RECORDCRATE_SSH_ONCE"
+            printf '%s\n' "$RECORDCRATE_SSH_PASSWORD"
+            exit 0
+            ;;
+    esac
+fi
+
+case $prompt in
+    *"(yes/no"*)
+        if osascript -e 'on run argv' -e 'activate' -e 'display dialog (item 1 of argv) with title "Recordcrate SSH" buttons {"Reject", "Accept"} cancel button "Reject" with icon caution' -e 'end run' "$prompt" >/dev/null 2>&1; then
+            echo yes
+        else
+            echo no
+        fi
+        ;;
+    *)
+        osascript -e 'on run argv' -e 'activate' -e 'text returned of (display dialog (item 1 of argv) with title "Recordcrate SSH" default answer "" with hidden answer)' -e 'end run' "$prompt" 2>/dev/null
+        ;;
+esac
