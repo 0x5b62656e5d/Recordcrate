@@ -4,7 +4,7 @@ import SwiftUI
 
 struct ConnectionSheet: View {
     private enum Tab {
-        case general, ssl
+        case general, ssl, ssh
     }
 
     private enum Status {
@@ -19,6 +19,7 @@ struct ConnectionSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var draft: SavedConnection
     @State private var password: String
+    @State private var sshPassword: String
     @State private var url: String
     @State private var tab = Tab.general
     @State private var status: Status?
@@ -29,6 +30,7 @@ struct ConnectionSheet: View {
         isNew = editing.isNew
         _draft = State(initialValue: editing.connection)
         _password = State(initialValue: Keychain.password(for: editing.connection.id) ?? "")
+        _sshPassword = State(initialValue: Keychain.password(for: editing.connection.id, ssh: true) ?? "")
         _url = State(initialValue: editing.connection.url)
     }
 
@@ -40,6 +42,7 @@ struct ConnectionSheet: View {
         var connection = draft
         if engine?.connection == .file {
             (connection.host, connection.port, connection.user, connection.database) = ("", nil, "", "")
+            connection.ssh.enabled = false
         } else {
             connection.path = ""
         }
@@ -90,7 +93,7 @@ struct ConnectionSheet: View {
         }
         .onChange(of: draft.engine) {
             status = nil
-            if engine?.tls == false { tab = .general }
+            if engine?.connection == .file || engine?.tls == false && tab == .ssl { tab = .general }
         }
     }
 
@@ -129,11 +132,12 @@ struct ConnectionSheet: View {
                 Picker("Section", selection: $tab) {
                     Text("General").tag(Tab.general)
                     Text("SSL").tag(Tab.ssl)
+                    Text("SSH").tag(Tab.ssh)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .fixedSize()
-                .disabled(engine?.tls == false)
+                .disabled(engine?.connection == .file)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
@@ -142,6 +146,7 @@ struct ConnectionSheet: View {
                 switch tab {
                 case .general: general
                 case .ssl: ssl
+                case .ssh: ssh
                 }
             }
             .formStyle(.columns)
@@ -214,6 +219,79 @@ struct ConnectionSheet: View {
         pathRow("Client key", $draft.tls.keyFile.orEmpty)
     }
 
+    @ViewBuilder private var ssh: some View {
+        Toggle("Connect through an SSH tunnel", isOn: $draft.ssh.enabled)
+
+        Group {
+            LabeledContent("SSH host") {
+                captioned("A hostname, or an alias from ~/.ssh/config.") {
+                    HStack {
+                        TextField("SSH host", text: $draft.ssh.host)
+                            .labelsHidden()
+                        Text("Port")
+                        TextField("Port", value: $draft.ssh.port, format: .number.grouping(.never))
+                            .labelsHidden()
+                            .accessibilityLabel("SSH port")
+                            .frame(width: 64)
+                    }
+                }
+            }
+
+            TextField("User", text: $draft.ssh.user)
+
+            Picker("Sign in with", selection: $draft.ssh.auth) {
+                Text("ssh-agent").tag(SavedConnection.SSH.Auth.agent)
+                Text("Key file").tag(SavedConnection.SSH.Auth.key)
+                Text("Password").tag(SavedConnection.SSH.Auth.password)
+            }
+            .pickerStyle(.segmented)
+            .fixedSize()
+
+            switch draft.ssh.auth {
+            case .agent:
+                EmptyView()
+            case .key:
+                pathRow("Key file", $draft.ssh.keyFile, from: .homeDirectory.appending(path: ".ssh"))
+            case .password:
+                LabeledContent("Password") {
+                    HStack {
+                        SecureField("SSH password", text: $sshPassword)
+                            .labelsHidden()
+                        Picker("SSH password", selection: $draft.ssh.passwordPolicy) {
+                            Text("Save in Keychain").tag(SavedConnection.PasswordPolicy.keychain)
+                            Text("Ask every time").tag(SavedConnection.PasswordPolicy.ask)
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                    }
+                }
+            }
+
+            TextField("Jump host", text: $draft.ssh.jumpHost, prompt: Text("From ~/.ssh/config"))
+
+            LabeledContent("Database host") {
+                captioned("As seen from the SSH server. Leave empty to use the General tab's host and port.") {
+                    HStack {
+                        TextField("Database host", text: $draft.ssh.remoteHost, prompt: Text(draft.host.isEmpty ? "localhost" : draft.host))
+                            .labelsHidden()
+                        Text("Port")
+                        TextField("Port", value: $draft.ssh.remotePort, format: .number.grouping(.never), prompt: Text((draft.port ?? engine?.defaultPort).map(String.init) ?? ""))
+                            .labelsHidden()
+                            .accessibilityLabel("Database port")
+                            .frame(width: 64)
+                    }
+                }
+            }
+        }
+        .disabled(!draft.ssh.enabled)
+
+        Label("Recordcrate runs your Mac's own ssh, so ~/.ssh/config, agents like 1Password or Secretive, passphrase keys and 2FA prompts work the same as in Terminal.", systemImage: "info.circle")
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.top, 8)
+    }
+
     @ViewBuilder private var statusView: some View {
         switch status {
         case .testing:
@@ -242,13 +320,14 @@ struct ConnectionSheet: View {
         }
     }
 
-    private func pathRow(_ title: String, _ path: Binding<String>) -> some View {
+    private func pathRow(_ title: String, _ path: Binding<String>, from directory: URL? = nil) -> some View {
         LabeledContent(title) {
             HStack {
                 TextField(title, text: path)
                     .labelsHidden()
                 Button("Choose…") {
                     let panel = NSOpenPanel()
+                    panel.directoryURL = directory
                     if panel.runModal() == .OK, let url = panel.url { path.wrappedValue = url.path }
                 }
             }
@@ -265,7 +344,7 @@ struct ConnectionSheet: View {
     private func test() async {
         status = .testing
         do {
-            let (server, duration) = try await workspace.test(connection, password: password, sshPassword: "")
+            let (server, duration) = try await workspace.test(connection, password: password, sshPassword: draft.ssh.auth == .password ? sshPassword : "")
             status = .connected("Connected · \(server) · \(duration.formatted(.units(allowed: [.milliseconds])))")
         } catch {
             status = .failed(error.localizedDescription)
@@ -274,7 +353,7 @@ struct ConnectionSheet: View {
 
     private func save() {
         do {
-            try workspace.save(connection, password: engine?.connection == .file ? "" : password)
+            try workspace.save(connection, password: engine?.connection == .file ? "" : password, sshPassword: sshPassword)
             dismiss()
             if isNew { workspace.open(draft.id, password: password.isEmpty ? nil : password) }
         } catch {

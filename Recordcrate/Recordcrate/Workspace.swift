@@ -308,11 +308,16 @@ struct Editing: Identifiable {
         editing = Editing(connection: connection, isNew: false)
     }
 
-    func save(_ connection: SavedConnection, password: String) throws {
+    func save(_ connection: SavedConnection, password: String, sshPassword: String) throws {
         if connection.passwordPolicy == .keychain, !password.isEmpty {
             try Keychain.setPassword(password, for: connection.id)
         } else {
             Keychain.deletePassword(for: connection.id)
+        }
+        if connection.ssh.auth == .password, connection.ssh.passwordPolicy == .keychain, !sshPassword.isEmpty {
+            try Keychain.setPassword(sshPassword, for: connection.id, ssh: true)
+        } else {
+            Keychain.deletePassword(for: connection.id, ssh: true)
         }
 
         if let index = connections.firstIndex(where: { $0.id == connection.id }) {
@@ -333,6 +338,7 @@ struct Editing: Identifiable {
         copy.id = UUID()
         copy.name += " copy"
         if let password = Keychain.password(for: id) { try? Keychain.setPassword(password, for: copy.id) }
+        if let password = Keychain.password(for: id, ssh: true) { try? Keychain.setPassword(password, for: copy.id, ssh: true) }
         connections.insert(copy, at: index + 1)
         persist()
     }
@@ -342,6 +348,7 @@ struct Editing: Identifiable {
             if selection?.connection == id { selection = nil }
             connections.removeAll { $0.id == id }
             Keychain.deletePassword(for: id)
+            Keychain.deletePassword(for: id, ssh: true)
             persist()
         }
     }
