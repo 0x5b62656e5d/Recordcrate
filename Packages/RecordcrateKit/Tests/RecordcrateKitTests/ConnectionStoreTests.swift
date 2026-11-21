@@ -19,6 +19,11 @@ struct ConnectionStoreTests {
         postgres.tls = TLS(mode: .verifyFull, caFile: "/etc/ca.pem")
         postgres.passwordPolicy = .ask
         postgres.safeMode = .confirmWrites
+        postgres.ssh.enabled = true
+        postgres.ssh.host = "bastion"
+        postgres.ssh.auth = .key
+        postgres.ssh.keyFile = "~/.ssh/id_ed25519"
+        postgres.ssh.remotePort = 6432
 
         var sqlite = SavedConnection(engine: "sqlite")
         sqlite.name = "notes.db"
@@ -29,7 +34,7 @@ struct ConnectionStoreTests {
         #expect(try store.load() == [postgres, sqlite])
     }
 
-    @Test func decodesMissingSafeModeAsOff() throws {
+    @Test func decodesMissingSafeModeAndSSHAsOff() throws {
         let json = #"[{"id":"5E0B7C1A-1111-4E6B-9C1D-2F3A4B5C6D7E","name":"old","engine":"postgres","host":"db","user":"","database":"","path":"","tls":{"mode":"prefer"},"passwordPolicy":"keychain"}]"#
         try FileManager.default.createDirectory(at: store.url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data(json.utf8).write(to: store.url)
@@ -38,6 +43,8 @@ struct ConnectionStoreTests {
 
         #expect(connections.map(\.name) == ["old"])
         #expect(connections.first?.safeMode == .off)
+        #expect(connections.first?.ssh == SavedConnection.SSH())
+        #expect(connections.first?.ssh.enabled == false)
     }
 
     @Test func sendsReadOnlyOnlyInReadOnlySafeMode() {

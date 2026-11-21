@@ -9,6 +9,25 @@ public nonisolated struct SavedConnection: Codable, Hashable, Identifiable, Send
         case off, confirmWrites, readOnly
     }
 
+    public struct SSH: Codable, Hashable, Sendable {
+        public enum Auth: String, Codable, CaseIterable, Sendable {
+            case agent, key, password
+        }
+
+        public var enabled = false
+        public var host = ""
+        public var port: Int?
+        public var user = ""
+        public var auth = Auth.agent
+        public var keyFile = ""
+        public var jumpHost = ""
+        public var passwordPolicy = PasswordPolicy.keychain
+        public var remoteHost = ""
+        public var remotePort: Int?
+
+        public init() {}
+    }
+
     public var id = UUID()
     public var name = ""
     public var engine: String
@@ -20,14 +39,15 @@ public nonisolated struct SavedConnection: Codable, Hashable, Identifiable, Send
     public var tls: TLS
     public var passwordPolicy = PasswordPolicy.keychain
     public var safeMode = SafeMode.off
+    public var ssh = SSH()
 
     public init(engine: String) {
         self.engine = engine
         tls = TLS(mode: engine == "postgres" ? .prefer : .disable)
     }
 
-    public func connectParams(password: String?) -> ConnectParams {
-        ConnectParams(
+    public func connectParams(password: String?, tunnelPort: Int? = nil) -> ConnectParams {
+        var params = ConnectParams(
             engine: engine,
             host: host.nilIfEmpty,
             port: port,
@@ -38,6 +58,26 @@ public nonisolated struct SavedConnection: Codable, Hashable, Identifiable, Send
             tls: tls,
             readOnly: safeMode == .readOnly
         )
+        if let tunnelPort {
+            params.host = "127.0.0.1"
+            params.port = tunnelPort
+            if tls.mode != .disable { params.tls?.serverName = host.nilIfEmpty ?? ssh.remoteHost.nilIfEmpty }
+        }
+        return params
+    }
+
+    public func tunnelArguments(localPort: Int, defaultPort: Int?) -> [String] {
+        let destination = ssh.remoteHost.nilIfEmpty ?? host.nilIfEmpty ?? "localhost"
+        let destinationPort = ssh.remotePort ?? port ?? defaultPort ?? 0
+        var arguments = [
+            "-N", "-L", "127.0.0.1:\(localPort):\(destination.contains(":") ? "[\(destination)]" : destination):\(destinationPort)",
+            "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
+        ]
+        if let port = ssh.port { arguments += ["-p", String(port)] }
+        if let user = ssh.user.nilIfEmpty { arguments += ["-l", user] }
+        if ssh.auth == .key, let keyFile = ssh.keyFile.nilIfEmpty { arguments += ["-i", keyFile] }
+        if let jumpHost = ssh.jumpHost.nilIfEmpty { arguments += ["-J", jumpHost] }
+        return arguments + ["--", ssh.host]
     }
 }
 
@@ -63,10 +103,14 @@ public nonisolated struct ConnectionStore: Sendable {
     }
 }
 
-// Lets connections saved before safe mode existed decode, as off.
+// Lets connections saved before safe mode and SSH existed decode, as off.
 extension KeyedDecodingContainer {
     nonisolated func decode(_ type: SavedConnection.SafeMode.Type, forKey key: Key) throws -> SavedConnection.SafeMode {
         try decodeIfPresent(type, forKey: key) ?? .off
+    }
+
+    nonisolated func decode(_ type: SavedConnection.SSH.Type, forKey key: Key) throws -> SavedConnection.SSH {
+        try decodeIfPresent(type, forKey: key) ?? SavedConnection.SSH()
     }
 }
 

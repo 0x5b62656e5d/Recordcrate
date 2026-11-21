@@ -24,12 +24,14 @@ public nonisolated struct TLS: Codable, Hashable, Sendable {
     public var caFile: String?
     public var certFile: String?
     public var keyFile: String?
+    public var serverName: String?
 
-    public init(mode: TLSMode = .disable, caFile: String? = nil, certFile: String? = nil, keyFile: String? = nil) {
+    public init(mode: TLSMode = .disable, caFile: String? = nil, certFile: String? = nil, keyFile: String? = nil, serverName: String? = nil) {
         self.mode = mode
         self.caFile = caFile
         self.certFile = certFile
         self.keyFile = keyFile
+        self.serverName = serverName
     }
 }
 
