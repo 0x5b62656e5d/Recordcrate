@@ -696,3 +696,29 @@ async fn no_structure() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn no_graph() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_keys(server, |server, _prefix| async move {
+        let state: State = State::default();
+        call(&state, "connect", connect_params(&server, "disable"))
+            .await
+            .expect("connect");
+        let database: String = format!("db{}", server.database);
+
+        let err: String = call(
+            &state,
+            "graph",
+            json!({ "database": database, "schema": null }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Redis has no relationship graph");
+    })
+    .await;
+}

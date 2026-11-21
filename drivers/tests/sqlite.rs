@@ -1472,3 +1472,243 @@ async fn alter_whole_tables() {
     .unwrap_err();
     assert_eq!(err, "No such table: fresh");
 }
+
+const GRAPH_SQL: &str = r#"
+CREATE TABLE regions (code TEXT PRIMARY KEY, name TEXT NOT NULL);
+CREATE TABLE accounts (
+    id INTEGER PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE,
+    region TEXT REFERENCES Regions ON DELETE SET NULL
+);
+CREATE TABLE profiles (account_id INTEGER PRIMARY KEY REFERENCES accounts (id) ON DELETE CASCADE, bio TEXT);
+CREATE TABLE passports (id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts (id));
+CREATE UNIQUE INDEX passports_account ON passports (account_id);
+CREATE TABLE employees (id INTEGER PRIMARY KEY, manager_id INTEGER REFERENCES employees (id));
+CREATE TABLE coupons (id INTEGER PRIMARY KEY);
+CREATE TABLE orders (
+    id INTEGER PRIMARY KEY,
+    account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE RESTRICT,
+    coupon_id INTEGER REFERENCES coupons (id)
+);
+CREATE UNIQUE INDEX orders_coupon ON orders (coupon_id) WHERE coupon_id > 0;
+CREATE TABLE products (sku TEXT, version INTEGER, title VARCHAR(40), PRIMARY KEY (sku, version));
+CREATE TABLE order_items (
+    order_id INTEGER NOT NULL REFERENCES orders (id) ON DELETE CASCADE,
+    sku TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    PRIMARY KEY (order_id, sku, version),
+    FOREIGN KEY (sku, version) REFERENCES products
+);
+CREATE TABLE account_coupons (
+    account_id INTEGER NOT NULL REFERENCES accounts (id),
+    coupon_id INTEGER NOT NULL REFERENCES coupons (id),
+    PRIMARY KEY (account_id, coupon_id)
+);
+CREATE TABLE ghosts (id INTEGER PRIMARY KEY, haunt_id INTEGER REFERENCES missing (id));
+CREATE VIEW big_orders AS SELECT id, account_id FROM orders;
+CREATE TABLE gone (id INTEGER);
+CREATE VIEW broken AS SELECT id FROM gone;
+DROP TABLE gone;
+"#;
+
+fn graphed() -> Scratch {
+    let name: String = format!(
+        "recordcrate-test-{:016x}.sqlite",
+        RandomState::new().build_hasher().finish()
+    );
+    let path: PathBuf = std::env::temp_dir().join(name);
+    let connection: Connection = Connection::open(&path).expect("create scratch file");
+    connection.execute_batch(GRAPH_SQL).expect("setup graph");
+
+    Scratch { path }
+}
+
+#[tokio::test]
+async fn graph_of_tables_and_views() {
+    let scratch: Scratch = graphed();
+    let state: State = connected(&scratch).await;
+
+    let graph: Value = call(
+        &state,
+        "graph",
+        json!({ "database": "main", "schema": null }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        graph["tables"],
+        json!([
+            { "schema": null, "name": "account_coupons", "kind": "table", "columns": [
+                { "name": "account_id", "type": "INTEGER", "primary_key": true, "nullable": false },
+                { "name": "coupon_id", "type": "INTEGER", "primary_key": true, "nullable": false },
+            ] },
+            { "schema": null, "name": "accounts", "kind": "table", "columns": [
+                { "name": "id", "type": "INTEGER", "primary_key": true, "nullable": true },
+                { "name": "email", "type": "TEXT", "primary_key": false, "nullable": false },
+                { "name": "region", "type": "TEXT", "primary_key": false, "nullable": true },
+            ] },
+            { "schema": null, "name": "big_orders", "kind": "view", "columns": [
+                { "name": "id", "type": "INTEGER", "primary_key": false, "nullable": true },
+                { "name": "account_id", "type": "INTEGER", "primary_key": false, "nullable": true },
+            ] },
+            { "schema": null, "name": "broken", "kind": "view", "columns": [] },
+            { "schema": null, "name": "coupons", "kind": "table", "columns": [
+                { "name": "id", "type": "INTEGER", "primary_key": true, "nullable": true },
+            ] },
+            { "schema": null, "name": "employees", "kind": "table", "columns": [
+                { "name": "id", "type": "INTEGER", "primary_key": true, "nullable": true },
+                { "name": "manager_id", "type": "INTEGER", "primary_key": false, "nullable": true },
+            ] },
+            { "schema": null, "name": "ghosts", "kind": "table", "columns": [
+                { "name": "id", "type": "INTEGER", "primary_key": true, "nullable": true },
+                { "name": "haunt_id", "type": "INTEGER", "primary_key": false, "nullable": true },
+            ] },
+            { "schema": null, "name": "missing", "kind": "table", "columns": [] },
+            { "schema": null, "name": "order_items", "kind": "table", "columns": [
+                { "name": "order_id", "type": "INTEGER", "primary_key": true, "nullable": false },
+                { "name": "sku", "type": "TEXT", "primary_key": true, "nullable": false },
+                { "name": "version", "type": "INTEGER", "primary_key": true, "nullable": false },
+            ] },
+            { "schema": null, "name": "orders", "kind": "table", "columns": [
+                { "name": "id", "type": "INTEGER", "primary_key": true, "nullable": true },
+                { "name": "account_id", "type": "INTEGER", "primary_key": false, "nullable": false },
+                { "name": "coupon_id", "type": "INTEGER", "primary_key": false, "nullable": true },
+            ] },
+            { "schema": null, "name": "passports", "kind": "table", "columns": [
+                { "name": "id", "type": "INTEGER", "primary_key": true, "nullable": true },
+                { "name": "account_id", "type": "INTEGER", "primary_key": false, "nullable": false },
+            ] },
+            { "schema": null, "name": "products", "kind": "table", "columns": [
+                { "name": "sku", "type": "TEXT", "primary_key": true, "nullable": true },
+                { "name": "version", "type": "INTEGER", "primary_key": true, "nullable": true },
+                { "name": "title", "type": "VARCHAR(40)", "primary_key": false, "nullable": true },
+            ] },
+            { "schema": null, "name": "profiles", "kind": "table", "columns": [
+                { "name": "account_id", "type": "INTEGER", "primary_key": true, "nullable": true },
+                { "name": "bio", "type": "TEXT", "primary_key": false, "nullable": true },
+            ] },
+            { "schema": null, "name": "regions", "kind": "table", "columns": [
+                { "name": "code", "type": "TEXT", "primary_key": true, "nullable": true },
+                { "name": "name", "type": "TEXT", "primary_key": false, "nullable": false },
+            ] },
+        ])
+    );
+
+    let edge = |name: &str,
+                from: (&str, Vec<&str>),
+                to: (&str, Vec<&str>),
+                nullable: bool,
+                unique: bool,
+                on_delete: &str| {
+        json!({
+            "name": name,
+            "from": { "schema": null, "table": from.0, "columns": from.1 },
+            "to": { "schema": null, "table": to.0, "columns": to.1 },
+            "nullable": nullable,
+            "unique": unique,
+            "on_delete": on_delete,
+        })
+    };
+    assert_eq!(
+        graph["edges"],
+        json!([
+            edge(
+                "fk_account_coupons_account_id",
+                ("account_coupons", vec!["account_id"]),
+                ("accounts", vec!["id"]),
+                false,
+                false,
+                "no action"
+            ),
+            edge(
+                "fk_account_coupons_coupon_id",
+                ("account_coupons", vec!["coupon_id"]),
+                ("coupons", vec!["id"]),
+                false,
+                false,
+                "no action"
+            ),
+            edge(
+                "fk_accounts_region",
+                ("accounts", vec!["region"]),
+                ("regions", vec!["code"]),
+                true,
+                false,
+                "set null"
+            ),
+            edge(
+                "fk_employees_manager_id",
+                ("employees", vec!["manager_id"]),
+                ("employees", vec!["id"]),
+                true,
+                false,
+                "no action"
+            ),
+            edge(
+                "fk_ghosts_haunt_id",
+                ("ghosts", vec!["haunt_id"]),
+                ("missing", vec!["id"]),
+                true,
+                false,
+                "no action"
+            ),
+            edge(
+                "fk_order_items_order_id",
+                ("order_items", vec!["order_id"]),
+                ("orders", vec!["id"]),
+                false,
+                false,
+                "cascade"
+            ),
+            edge(
+                "fk_order_items_sku_version",
+                ("order_items", vec!["sku", "version"]),
+                ("products", vec!["sku", "version"]),
+                false,
+                false,
+                "no action"
+            ),
+            edge(
+                "fk_orders_account_id",
+                ("orders", vec!["account_id"]),
+                ("accounts", vec!["id"]),
+                false,
+                false,
+                "restrict"
+            ),
+            edge(
+                "fk_orders_coupon_id",
+                ("orders", vec!["coupon_id"]),
+                ("coupons", vec!["id"]),
+                true,
+                false,
+                "no action"
+            ),
+            edge(
+                "fk_passports_account_id",
+                ("passports", vec!["account_id"]),
+                ("accounts", vec!["id"]),
+                false,
+                true,
+                "no action"
+            ),
+            edge(
+                "fk_profiles_account_id",
+                ("profiles", vec!["account_id"]),
+                ("accounts", vec!["id"]),
+                true,
+                true,
+                "cascade"
+            ),
+        ])
+    );
+
+    let again: Value = call(
+        &state,
+        "graph",
+        json!({ "database": "main", "schema": "ignored" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(again, graph);
+}

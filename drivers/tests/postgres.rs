@@ -6,8 +6,12 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio_postgres::config::{Host, SslMode};
 use tokio_postgres::{Client, Config};
+
+const GRAPH_LIMIT: Duration = Duration::from_secs(2);
+const GRAPH_TABLES: usize = 300;
 
 const SETUP_SQL: &str = r#"
 CREATE TABLE items (id int PRIMARY KEY, name text);
@@ -2162,6 +2166,274 @@ async fn alter_read_only() {
         );
         let shape: Value = structure(&state, db, &schema, "items").await;
         assert_eq!(names(&shape["columns"]), ["id", "name"]);
+    })
+    .await;
+}
+
+const GRAPH_SQL: &str = r#"
+CREATE TABLE {far}.regions (code text PRIMARY KEY, name text NOT NULL);
+CREATE TABLE accounts (
+    id bigint PRIMARY KEY,
+    email text NOT NULL UNIQUE,
+    region text REFERENCES {far}.regions ON DELETE SET NULL
+);
+CREATE TABLE profiles (account_id bigint PRIMARY KEY REFERENCES accounts ON DELETE CASCADE, bio text);
+CREATE TABLE passports (
+    id serial PRIMARY KEY,
+    account_id bigint NOT NULL UNIQUE REFERENCES accounts,
+    issued_in text NOT NULL REFERENCES {far}.regions
+);
+CREATE TABLE employees (id int PRIMARY KEY, manager_id int REFERENCES employees);
+CREATE TABLE coupons (id int PRIMARY KEY);
+CREATE TABLE orders (
+    id int PRIMARY KEY,
+    account_id bigint NOT NULL REFERENCES accounts ON DELETE RESTRICT,
+    coupon_id int REFERENCES coupons
+);
+CREATE UNIQUE INDEX orders_coupon_idx ON orders (coupon_id) WHERE coupon_id > 0;
+CREATE TABLE products (sku text, version int, title varchar(40), PRIMARY KEY (sku, version));
+CREATE TABLE order_items (
+    order_id int REFERENCES orders ON DELETE CASCADE,
+    sku text,
+    version int,
+    PRIMARY KEY (order_id, sku, version),
+    CONSTRAINT order_items_product_fkey FOREIGN KEY (sku, version) REFERENCES products
+);
+CREATE TABLE account_coupons (
+    account_id bigint REFERENCES accounts,
+    coupon_id int REFERENCES coupons,
+    PRIMARY KEY (account_id, coupon_id)
+);
+CREATE TABLE events (id int) PARTITION BY RANGE (id);
+CREATE TABLE events_low PARTITION OF events FOR VALUES FROM (0) TO (100);
+CREATE VIEW big_orders AS SELECT id, account_id FROM orders;
+CREATE MATERIALIZED VIEW account_counts AS SELECT region, count(*) AS total FROM accounts GROUP BY region;
+"#;
+
+async fn with_graph_schemas<F, Fut>(server: Server, setup: String, body: F)
+where
+    F: FnOnce(Arc<Server>, String, String) -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let schema: String = format!("recordcrate_test_{}", random());
+    let far: String = format!("{schema}_far");
+    let client: Client = admin(&server, &server.database).await;
+    let created: Result<(), tokio_postgres::Error> = client
+        .batch_execute(&format!(
+            "CREATE SCHEMA {schema}; CREATE SCHEMA {far}; SET search_path TO {schema}; {}",
+            setup.replace("{far}", &far)
+        ))
+        .await;
+
+    let server: Arc<Server> = Arc::new(server);
+    let outcome = match created {
+        Ok(()) => Some(tokio::spawn(body(Arc::clone(&server), schema.clone(), far.clone())).await),
+        Err(_) => None,
+    };
+
+    client
+        .batch_execute(&format!("DROP SCHEMA IF EXISTS {schema}, {far} CASCADE"))
+        .await
+        .expect("drop scratch schemas");
+    match outcome {
+        Some(Ok(())) => {}
+        Some(Err(err)) => std::panic::resume_unwind(err.into_panic()),
+        None => panic!("graph setup failed"),
+    }
+}
+
+async fn graph(state: &State, database: &str, schema: Option<&str>) -> Value {
+    call(
+        state,
+        "graph",
+        json!({ "database": database, "schema": schema }),
+    )
+    .await
+    .unwrap()
+}
+
+fn table_names(graph: &Value) -> Vec<String> {
+    graph["tables"]
+        .as_array()
+        .expect("tables")
+        .iter()
+        .map(|table| {
+            format!(
+                "{}.{}",
+                table["schema"].as_str().unwrap(),
+                table["name"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn graph_of_schema() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_graph_schemas(server, GRAPH_SQL.to_string(), |server, schema, far| async move {
+        let state: State = connected(&server).await;
+        let db: &str = &server.database;
+        let s: &str = &schema;
+        let f: &str = &far;
+
+        let scoped: Value = graph(&state, db, Some(s)).await;
+        assert_eq!(
+            scoped["tables"],
+            json!([
+                { "schema": s, "name": "account_counts", "kind": "view", "columns": [
+                    { "name": "region", "type": "text", "primary_key": false, "nullable": true },
+                    { "name": "total", "type": "bigint", "primary_key": false, "nullable": true },
+                ] },
+                { "schema": s, "name": "account_coupons", "kind": "table", "columns": [
+                    { "name": "account_id", "type": "bigint", "primary_key": true, "nullable": false },
+                    { "name": "coupon_id", "type": "integer", "primary_key": true, "nullable": false },
+                ] },
+                { "schema": s, "name": "accounts", "kind": "table", "columns": [
+                    { "name": "id", "type": "bigint", "primary_key": true, "nullable": false },
+                    { "name": "email", "type": "text", "primary_key": false, "nullable": false },
+                    { "name": "region", "type": "text", "primary_key": false, "nullable": true },
+                ] },
+                { "schema": s, "name": "big_orders", "kind": "view", "columns": [
+                    { "name": "id", "type": "integer", "primary_key": false, "nullable": true },
+                    { "name": "account_id", "type": "bigint", "primary_key": false, "nullable": true },
+                ] },
+                { "schema": s, "name": "coupons", "kind": "table", "columns": [
+                    { "name": "id", "type": "integer", "primary_key": true, "nullable": false },
+                ] },
+                { "schema": s, "name": "employees", "kind": "table", "columns": [
+                    { "name": "id", "type": "integer", "primary_key": true, "nullable": false },
+                    { "name": "manager_id", "type": "integer", "primary_key": false, "nullable": true },
+                ] },
+                { "schema": s, "name": "events", "kind": "table", "columns": [
+                    { "name": "id", "type": "integer", "primary_key": false, "nullable": true },
+                ] },
+                { "schema": s, "name": "order_items", "kind": "table", "columns": [
+                    { "name": "order_id", "type": "integer", "primary_key": true, "nullable": false },
+                    { "name": "sku", "type": "text", "primary_key": true, "nullable": false },
+                    { "name": "version", "type": "integer", "primary_key": true, "nullable": false },
+                ] },
+                { "schema": s, "name": "orders", "kind": "table", "columns": [
+                    { "name": "id", "type": "integer", "primary_key": true, "nullable": false },
+                    { "name": "account_id", "type": "bigint", "primary_key": false, "nullable": false },
+                    { "name": "coupon_id", "type": "integer", "primary_key": false, "nullable": true },
+                ] },
+                { "schema": s, "name": "passports", "kind": "table", "columns": [
+                    { "name": "id", "type": "integer", "primary_key": true, "nullable": false },
+                    { "name": "account_id", "type": "bigint", "primary_key": false, "nullable": false },
+                    { "name": "issued_in", "type": "text", "primary_key": false, "nullable": false },
+                ] },
+                { "schema": s, "name": "products", "kind": "table", "columns": [
+                    { "name": "sku", "type": "text", "primary_key": true, "nullable": false },
+                    { "name": "version", "type": "integer", "primary_key": true, "nullable": false },
+                    { "name": "title", "type": "character varying(40)", "primary_key": false, "nullable": true },
+                ] },
+                { "schema": s, "name": "profiles", "kind": "table", "columns": [
+                    { "name": "account_id", "type": "bigint", "primary_key": true, "nullable": false },
+                    { "name": "bio", "type": "text", "primary_key": false, "nullable": true },
+                ] },
+                { "schema": f, "name": "regions", "kind": "table", "columns": [] },
+            ])
+        );
+
+        let edge = |name: &str, from: (&str, &str, Vec<&str>), to: (&str, &str, Vec<&str>), nullable: bool, unique: bool, on_delete: &str| {
+            json!({
+                "name": name,
+                "from": { "schema": from.0, "table": from.1, "columns": from.2 },
+                "to": { "schema": to.0, "table": to.1, "columns": to.2 },
+                "nullable": nullable,
+                "unique": unique,
+                "on_delete": on_delete,
+            })
+        };
+        let edges: Value = json!([
+            edge("account_coupons_account_id_fkey", (s, "account_coupons", vec!["account_id"]), (s, "accounts", vec!["id"]), false, false, "no action"),
+            edge("account_coupons_coupon_id_fkey", (s, "account_coupons", vec!["coupon_id"]), (s, "coupons", vec!["id"]), false, false, "no action"),
+            edge("accounts_region_fkey", (s, "accounts", vec!["region"]), (f, "regions", vec!["code"]), true, false, "set null"),
+            edge("employees_manager_id_fkey", (s, "employees", vec!["manager_id"]), (s, "employees", vec!["id"]), true, false, "no action"),
+            edge("order_items_order_id_fkey", (s, "order_items", vec!["order_id"]), (s, "orders", vec!["id"]), false, false, "cascade"),
+            edge("order_items_product_fkey", (s, "order_items", vec!["sku", "version"]), (s, "products", vec!["sku", "version"]), false, false, "no action"),
+            edge("orders_account_id_fkey", (s, "orders", vec!["account_id"]), (s, "accounts", vec!["id"]), false, false, "restrict"),
+            edge("orders_coupon_id_fkey", (s, "orders", vec!["coupon_id"]), (s, "coupons", vec!["id"]), true, false, "no action"),
+            edge("passports_account_id_fkey", (s, "passports", vec!["account_id"]), (s, "accounts", vec!["id"]), false, true, "no action"),
+            edge("passports_issued_in_fkey", (s, "passports", vec!["issued_in"]), (f, "regions", vec!["code"]), false, false, "no action"),
+            edge("profiles_account_id_fkey", (s, "profiles", vec!["account_id"]), (s, "accounts", vec!["id"]), false, true, "cascade"),
+        ]);
+        assert_eq!(scoped["edges"], edges);
+        assert_eq!(graph(&state, db, Some(s)).await, scoped);
+
+        let everything: Value = graph(&state, db, None).await;
+        let names: Vec<String> = table_names(&everything);
+        assert!(names.iter().all(|name| !name.starts_with("pg_") && !name.starts_with("information_schema.")));
+        let ours: Vec<&Value> = everything["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|table| table["schema"] == s || table["schema"] == f)
+            .collect();
+        let mut expected: Vec<Value> = scoped["tables"].as_array().unwrap().clone();
+        expected.pop();
+        expected.push(json!({ "schema": f, "name": "regions", "kind": "table", "columns": [
+            { "name": "code", "type": "text", "primary_key": true, "nullable": false },
+            { "name": "name", "type": "text", "primary_key": false, "nullable": false },
+        ] }));
+        assert_eq!(ours, expected.iter().collect::<Vec<&Value>>());
+        let mut sorted: Vec<String> = names.clone();
+        sorted.sort_by(|left, right| left.split_once('.').cmp(&right.split_once('.')));
+        assert_eq!(names, sorted);
+
+        let theirs: Vec<&Value> = everything["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|edge| edge["from"]["schema"] == s || edge["from"]["schema"] == f)
+            .collect();
+        assert_eq!(theirs, edges.as_array().unwrap().iter().collect::<Vec<&Value>>());
+
+        let far_only: Value = graph(&state, db, Some(f)).await;
+        assert_eq!(table_names(&far_only), [format!("{f}.regions")]);
+        assert_eq!(far_only["edges"], json!([]));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn graph_of_many_tables() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    let mut setup: String = "CREATE TABLE t0 (id int PRIMARY KEY);".to_string();
+    for index in 1..GRAPH_TABLES {
+        let second: String = if index % 2 == 0 {
+            format!(", b int REFERENCES t{}", index / 2)
+        } else {
+            String::new()
+        };
+        setup.push_str(&format!(
+            "CREATE TABLE t{index} (id int PRIMARY KEY, a int REFERENCES t{}{second});",
+            index - 1
+        ));
+    }
+
+    with_graph_schemas(server, setup, |server, schema, _far| async move {
+        let state: State = connected(&server).await;
+        let db: &str = &server.database;
+        let started: Instant = Instant::now();
+        let result: Value = graph(&state, db, Some(&schema)).await;
+        let elapsed: Duration = started.elapsed();
+        println!("graph of {GRAPH_TABLES} tables took {elapsed:?}");
+
+        assert_eq!(result["tables"].as_array().unwrap().len(), GRAPH_TABLES);
+        assert_eq!(
+            result["edges"].as_array().unwrap().len(),
+            GRAPH_TABLES - 1 + (GRAPH_TABLES - 1) / 2
+        );
+        assert!(elapsed < GRAPH_LIMIT, "graph took {elapsed:?}");
     })
     .await;
 }
