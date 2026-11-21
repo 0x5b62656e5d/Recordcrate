@@ -69,7 +69,7 @@ public final class SSHTunnel {
             var output = Data()
             while let data = try? handle.read(upToCount: 4096), !data.isEmpty { output = (output + data).suffix(8192) }
             process.waitUntilExit()
-            let reason = Self.reason(from: String(decoding: output, as: UTF8.self), status: process.terminationStatus)
+            let reason = Self.reason(from: String(decoding: output, as: UTF8.self), status: process.terminationStatus, signalled: process.terminationReason == .uncaughtSignal)
             Task { @MainActor in self?.exited(reason) }
         }
     }
@@ -89,12 +89,13 @@ public final class SSHTunnel {
         }
     }
 
-    nonisolated static func reason(from output: String, status: Int32) -> String {
+    nonisolated static func reason(from output: String, status: Int32, signalled: Bool = false) -> String {
         let lines = output.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty && !$0.hasPrefix("Warning: Permanently added") }
             .map { $0.hasPrefix("ssh: ") ? String($0.dropFirst(5)) : $0 }
-        return lines.suffix(2).joined(separator: " ").nilIfEmpty ?? "ssh exited with status \(status)."
+        guard lines.isEmpty else { return lines.suffix(2).joined(separator: " ") }
+        return signalled ? "ssh was killed by signal \(status)." : status == 0 ? "ssh quit." : "ssh exited with status \(status)."
     }
 
     nonisolated static func freePort() throws -> Int {

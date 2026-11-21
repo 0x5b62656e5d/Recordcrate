@@ -92,6 +92,8 @@ struct SSHTunnelProcessTests {
         #expect(SSHTunnel.reason(from: output, status: 255) == #"Load key "/Users/me/.ssh/id_rsa": bad permissions deploy@bastion: Permission denied (publickey)."#)
         #expect(SSHTunnel.reason(from: "ssh: connect to host bastion port 22: Connection refused\n", status: 255) == "connect to host bastion port 22: Connection refused")
         #expect(SSHTunnel.reason(from: "", status: 255) == "ssh exited with status 255.")
+        #expect(SSHTunnel.reason(from: "", status: 0) == "ssh quit.")
+        #expect(SSHTunnel.reason(from: "", status: 9, signalled: true) == "ssh was killed by signal 9.")
     }
 
     @Test func reportsWhySSHExited() async throws {
