@@ -78,12 +78,23 @@ public nonisolated struct SQLLexer: Sendable {
         }
 
         var first: Token?, last: Token?
+        var isTrigger = false, depth = 0
         for token in sqlTokens(s) {
-            if token.kind == .punctuation, s[token.range.location] == .semicolon {
+            if token.kind == .punctuation, s[token.range.location] == .semicolon, depth == 0 {
                 segments.append(Segment(end: NSMaxRange(token.range), statement: span(first, last)))
                 first = nil
                 last = nil
+                isTrigger = false
             } else if token.kind != .comment {
+                // A SQLite trigger body is BEGIN … END with semicolons inside, so it stays one statement.
+                if dialect == .sqlite, token.kind == .keyword {
+                    switch String(decoding: s[token.range.location..<NSMaxRange(token.range)], as: UTF16.self).uppercased() {
+                    case "TRIGGER": isTrigger = true
+                    case "BEGIN" where isTrigger, "CASE" where isTrigger: depth += 1
+                    case "END" where depth > 0: depth -= 1
+                    default: break
+                    }
+                }
                 first = first ?? token
                 last = token
             }

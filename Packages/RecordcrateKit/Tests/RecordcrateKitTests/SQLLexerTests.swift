@@ -136,6 +136,12 @@ struct SQLLexerTests {
         #expect(substrings(text, postgres.statements(in: text)) == ["SELECT ';'", "SELECT $$;$$", "UPDATE t SET a = 1"])
     }
 
+    @Test func keepsSQLiteTriggerBodiesTogether() {
+        let trigger = "CREATE TRIGGER t AFTER INSERT ON a BEGIN UPDATE a SET n = CASE WHEN n > 0 THEN 1 END; SELECT 1; END"
+        let text = "BEGIN; \(trigger); DROP TRIGGER t; COMMIT"
+        #expect(substrings(text, sqlite.statements(in: text)) == ["BEGIN", trigger, "DROP TRIGGER t", "COMMIT"])
+    }
+
     @Test func skipsStatementsMadeOfComments() {
         let text = "SELECT 1; -- done\n/* really */"
         #expect(substrings(text, sqlite.statements(in: text)) == ["SELECT 1"])
