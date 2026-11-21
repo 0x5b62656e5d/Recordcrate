@@ -835,3 +835,180 @@ async fn read_only() {
         .unwrap();
     assert_eq!(select["rows"], json!([["25"]]));
 }
+
+const SHAPES_SQL: &str = r#"
+CREATE TABLE parents (pa INTEGER, pb TEXT, PRIMARY KEY (pa, pb));
+INSERT INTO parents VALUES (1, 'x'), (2, 'y');
+CREATE TABLE shape_log (a INTEGER, label TEXT);
+CREATE TABLE shapes (
+    a INTEGER,
+    b TEXT,
+    label VARCHAR(40) NOT NULL DEFAULT 'none',
+    size REAL CHECK (size >= 0),
+    pa INTEGER,
+    pb TEXT,
+    PRIMARY KEY (a, b),
+    CONSTRAINT label_long CHECK (length(label) > 1 AND label <> ')'),
+    FOREIGN KEY (pa, pb) REFERENCES parents (pa, pb) ON DELETE CASCADE
+);
+INSERT INTO shapes VALUES (1, 'one', 'first', 1.5, 1, 'x'), (2, 'two', 'second', NULL, 2, 'y');
+CREATE UNIQUE INDEX shapes_label_idx ON shapes (label) WHERE size > 0;
+CREATE INDEX shapes_lower_idx ON shapes (lower(label), a);
+CREATE TRIGGER shapes_touch AFTER UPDATE OF label ON shapes
+BEGIN
+    INSERT INTO shape_log VALUES (NEW.a, NEW.label);
+END;
+CREATE VIEW shapes_view AS SELECT a, label FROM shapes;
+CREATE TRIGGER "view insert" INSTEAD OF INSERT ON shapes_view BEGIN SELECT 1; END;
+"#;
+
+fn shapes() -> Scratch {
+    let scratch: Scratch = scratch();
+    Connection::open(&scratch.path)
+        .expect("open scratch file")
+        .execute_batch(SHAPES_SQL)
+        .expect("setup shapes");
+
+    scratch
+}
+
+async fn structure(state: &State, object: &str) -> Value {
+    call(
+        state,
+        "structure",
+        json!({ "database": "main", "schema": null, "object": object }),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn structure_of_table_and_view() {
+    let scratch: Scratch = shapes();
+    let state: State = connected(&scratch).await;
+
+    let shape: Value = structure(&state, "shapes").await;
+    assert_eq!(shape["kind"], "table");
+    assert_eq!(shape["comment"], Value::Null);
+    assert_eq!(
+        shape["columns"],
+        json!([
+            { "name": "a", "type": "INTEGER", "nullable": true, "default": null, "comment": null },
+            { "name": "b", "type": "TEXT", "nullable": true, "default": null, "comment": null },
+            { "name": "label", "type": "VARCHAR(40)", "nullable": false, "default": "'none'", "comment": null },
+            { "name": "size", "type": "REAL", "nullable": true, "default": null, "comment": null },
+            { "name": "pa", "type": "INTEGER", "nullable": true, "default": null, "comment": null },
+            { "name": "pb", "type": "TEXT", "nullable": true, "default": null, "comment": null },
+        ])
+    );
+    assert_eq!(shape["primary_key"], json!(["a", "b"]));
+    assert_eq!(
+        shape["indexes"],
+        json!([
+            { "name": "sqlite_autoindex_shapes_1", "columns": ["a", "b"], "unique": true, "primary": true, "method": null, "condition": null },
+            { "name": "shapes_label_idx", "columns": ["label"], "unique": true, "primary": false, "method": null, "condition": "size > 0" },
+            { "name": "shapes_lower_idx", "columns": ["lower(label)", "a"], "unique": false, "primary": false, "method": null, "condition": null },
+        ])
+    );
+    assert_eq!(
+        shape["foreign_keys"],
+        json!([{
+            "name": "fk_shapes_pa_pb",
+            "columns": ["pa", "pb"],
+            "references": { "schema": null, "table": "parents", "columns": ["pa", "pb"] },
+            "on_update": "no action",
+            "on_delete": "cascade",
+        }])
+    );
+    assert_eq!(
+        shape["checks"],
+        json!([
+            { "name": "check_1", "expression": "size >= 0" },
+            { "name": "label_long", "expression": "length(label) > 1 AND label <> ')'" },
+        ])
+    );
+    assert_eq!(shape["triggers"].as_array().unwrap().len(), 1);
+    let trigger: &Value = &shape["triggers"][0];
+    assert_eq!(trigger["name"], "shapes_touch");
+    assert_eq!(trigger["timing"], "after");
+    assert_eq!(trigger["events"], json!(["update"]));
+    assert_eq!(trigger["enabled"], true);
+    assert!(
+        trigger["definition"]
+            .as_str()
+            .unwrap()
+            .starts_with("CREATE TRIGGER shapes_touch AFTER UPDATE OF label ON shapes")
+    );
+
+    let ddl: &str = shape["ddl"].as_str().unwrap();
+    for part in [
+        "CREATE TABLE shapes (",
+        "CONSTRAINT label_long CHECK",
+        "FOREIGN KEY (pa, pb) REFERENCES parents (pa, pb) ON DELETE CASCADE\n);",
+        "CREATE UNIQUE INDEX shapes_label_idx ON shapes (label) WHERE size > 0;",
+        "CREATE INDEX shapes_lower_idx ON shapes (lower(label), a);",
+        "CREATE TRIGGER shapes_touch AFTER UPDATE OF label ON shapes",
+        "END;",
+    ] {
+        assert!(ddl.contains(part), "ddl is missing {}:\n{}", part, ddl);
+    }
+
+    let size: &Value = &shape["size"];
+    assert!(size["data"].as_i64().unwrap() > 0, "{}", size);
+    assert!(size["indexes"].as_i64().unwrap() > 0, "{}", size);
+    assert_eq!(
+        size["total"].as_i64().unwrap(),
+        size["data"].as_i64().unwrap() + size["indexes"].as_i64().unwrap()
+    );
+
+    let options: &Value = &shape["options"];
+    assert_eq!(options["comments"], false);
+    assert_eq!(options["index_methods"], json!([]));
+    assert_eq!(
+        options["types"],
+        json!([
+            "INTEGER", "TEXT", "REAL", "BLOB", "NUMERIC", "BOOLEAN", "DATE", "DATETIME", "JSON"
+        ])
+    );
+    assert_eq!(
+        options["actions"],
+        json!([
+            "no action",
+            "restrict",
+            "cascade",
+            "set null",
+            "set default"
+        ])
+    );
+
+    let parents: Value = structure(&state, "parents").await;
+    assert_eq!(parents["checks"], json!([]));
+    assert_eq!(parents["foreign_keys"], json!([]));
+
+    let view: Value = structure(&state, "shapes_view").await;
+    assert_eq!(view["kind"], "view");
+    assert_eq!(view["columns"][0]["name"], "a");
+    assert_eq!(view["columns"][1]["type"], "VARCHAR(40)");
+    assert_eq!(view["primary_key"], json!([]));
+    assert_eq!(view["indexes"], json!([]));
+    assert_eq!(view["foreign_keys"], json!([]));
+    assert_eq!(view["checks"], json!([]));
+    assert_eq!(view["triggers"][0]["name"], "view insert");
+    assert_eq!(view["triggers"][0]["timing"], "instead of");
+    assert_eq!(view["triggers"][0]["events"], json!(["insert"]));
+    assert_eq!(view["size"], Value::Null);
+    assert_eq!(
+        view["ddl"],
+        "CREATE VIEW shapes_view AS SELECT a, label FROM shapes;\n\n\
+         CREATE TRIGGER \"view insert\" INSTEAD OF INSERT ON shapes_view BEGIN SELECT 1; END;"
+    );
+
+    let err: String = call(
+        &state,
+        "structure",
+        json!({ "database": "main", "schema": null, "object": "nope" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, "No such table: nope");
+}
