@@ -1,3 +1,4 @@
+import RecordcrateKit
 import SwiftUI
 import Truss
 
@@ -8,6 +9,7 @@ import Truss
         WindowGroup {
             ContentView()
                 .environment(delegate.workspace)
+                .environment(delegate.shortcuts)
         }
         .commands {
             CommandGroup(after: .appInfo) {
@@ -16,21 +18,21 @@ import Truss
 
             CommandGroup(after: .newItem) {
                 Button("New Connection…") { delegate.workspace.newConnection() }
-                    .keyboardShortcut("n", modifiers: [.command, .shift])
+                    .keyboardShortcut(key(.newConnection))
 
                 Button("New Query Tab") { delegate.workspace.newQuery() }
-                    .keyboardShortcut("t")
+                    .keyboardShortcut(key(.newQueryTab))
                     .disabled(delegate.workspace.target == nil)
 
                 Button("Edit Connection…") {
                     if let id = delegate.workspace.selection?.connection { delegate.workspace.edit(id) }
                 }
-                .keyboardShortcut("i")
+                .keyboardShortcut(key(.editConnection))
 
                 Button("Close Tab") {
                     if let tab = delegate.workspace.active { delegate.workspace.close(tab) } else { NSApp.keyWindow?.performClose(nil) }
                 }
-                .keyboardShortcut("w")
+                .keyboardShortcut(key(.closeTab))
             }
 
             CommandGroup(replacing: .saveItem) {
@@ -39,16 +41,17 @@ import Truss
                 let isPending = structure.map { $0.changeCount > 0 && !$0.isSaving } ?? browse.map { $0.changeCount > 0 && !$0.isSaving } ?? false
 
                 Button("Save Changes") { if let structure { structure.commit() } else { browse?.commit() } }
-                    .keyboardShortcut("s")
+                    .keyboardShortcut(key(.saveChanges))
                     .disabled(!isPending)
                 Button("Preview SQL") { if let structure { structure.showPreview() } else { browse?.showPreview() } }
-                    .keyboardShortcut("p", modifiers: [.command, .shift])
+                    .keyboardShortcut(key(.previewSQL))
                     .disabled(!isPending)
                 Button("Discard Changes") { if let structure { structure.discard() } else { browse?.discard() } }
+                    .keyboardShortcut(key(.discardChanges))
                     .disabled(!isPending)
                 Divider()
                 Button("Export…") { delegate.workspace.export() }
-                    .keyboardShortcut("e", modifiers: [.command, .shift])
+                    .keyboardShortcut(key(.export))
                     .disabled(!delegate.workspace.canExport)
             }
 
@@ -58,16 +61,16 @@ import Truss
 
                 Divider()
                 Button("Duplicate Row") { browse?.duplicate(rows) }
-                    .keyboardShortcut("d")
+                    .keyboardShortcut(key(.duplicateRow))
                     .disabled(rows.isEmpty)
                 Button("Delete Row") { browse?.delete(rows) }
-                    .keyboardShortcut(.delete, modifiers: [])
+                    .keyboardShortcut(key(.deleteRow))
                     .disabled(rows.isEmpty || browse?.isGridFocused != true)
             }
 
             CommandGroup(after: .sidebar) {
                 Button("Toggle Inspector") { delegate.workspace.showsInspector.toggle() }
-                    .keyboardShortcut("i", modifiers: [.command, .option])
+                    .keyboardShortcut(key(.toggleInspector))
                     .disabled(delegate.workspace.activeStructure != nil)
             }
 
@@ -75,16 +78,16 @@ import Truss
                 let graph = delegate.workspace.activeGraph
 
                 Button("Reload") { delegate.workspace.reloadCurrent() }
-                    .keyboardShortcut("r")
+                    .keyboardShortcut(key(.reload))
                 Divider()
                 Button("Zoom In") { graph?.view?.zoom(by: 1.25) }
-                    .keyboardShortcut("=")
+                    .keyboardShortcut(key(.zoomIn))
                     .disabled(graph == nil)
                 Button("Zoom Out") { graph?.view?.zoom(by: 0.8) }
-                    .keyboardShortcut("-")
+                    .keyboardShortcut(key(.zoomOut))
                     .disabled(graph == nil)
                 Button("Zoom to Fit") { graph?.view?.fit() }
-                    .keyboardShortcut("0")
+                    .keyboardShortcut(key(.zoomToFit))
                     .disabled(graph == nil)
                 Divider()
             }
@@ -93,21 +96,21 @@ import Truss
                 let query = delegate.workspace.activeQuery
 
                 Button("Run Statement") { query?.runCurrent() }
-                    .keyboardShortcut(.return)
+                    .keyboardShortcut(key(.runStatement))
                     .disabled(query == nil || query?.isRunning == true)
                 Button("Run All") { query?.runAll() }
-                    .keyboardShortcut(.return, modifiers: [.command, .shift])
+                    .keyboardShortcut(key(.runAll))
                     .disabled(query == nil || query?.isRunning == true)
                 Button("Stop") { query?.stop() }
-                    .keyboardShortcut(".")
+                    .keyboardShortcut(key(.stop))
                     .disabled(query?.isRunning != true)
             }
 
             CommandGroup(before: .windowArrangement) {
                 Button("Show Previous Tab") { delegate.workspace.selectTab(offset: -1) }
-                    .keyboardShortcut("[", modifiers: [.command, .shift])
+                    .keyboardShortcut(key(.previousTab))
                 Button("Show Next Tab") { delegate.workspace.selectTab(offset: 1) }
-                    .keyboardShortcut("]", modifiers: [.command, .shift])
+                    .keyboardShortcut(key(.nextTab))
                 Divider()
             }
 
@@ -116,5 +119,9 @@ import Truss
                     .keyboardShortcut(",")
             }
         }
+    }
+
+    private func key(_ command: AppCommand) -> KeyboardShortcut? {
+        delegate.shortcuts[command]?.keyboardShortcut
     }
 }

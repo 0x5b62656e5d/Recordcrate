@@ -13,6 +13,8 @@ protocol GridSource: AnyObject {
 }
 
 struct Grid: NSViewRepresentable {
+    @Environment(Shortcuts.self) private var shortcuts
+
     let source: any GridSource
     var follow: ((Page.Column, String) -> Void)?
 
@@ -48,6 +50,7 @@ struct Grid: NSViewRepresentable {
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         context.coordinator.follow = follow
+        context.coordinator.shortcuts = shortcuts
         context.coordinator.show(source, in: scroll)
     }
 
@@ -70,6 +73,7 @@ struct Grid: NSViewRepresentable {
         private var focusColumn = 1
         private weak var table: NSTableView?
         var follow: ((Page.Column, String) -> Void)?
+        var shortcuts: Shortcuts?
 
         var tab: BrowseTab? {
             source as? BrowseTab
@@ -241,8 +245,8 @@ struct Grid: NSViewRepresentable {
                     }
                 }
                 if menu.items.last?.isSeparatorItem == false { menu.addItem(.separator()) }
-                menu.addItem(Action.item("Duplicate Row", key: "d", modifiers: .command) { tab.duplicate(rows) })
-                menu.addItem(Action.item("Delete Row", key: "\u{8}") { tab.delete(rows) })
+                menu.addItem(Action.item("Duplicate Row", shortcut: shortcuts?[.duplicateRow]) { tab.duplicate(rows) })
+                menu.addItem(Action.item("Delete Row", shortcut: shortcuts?[.deleteRow]) { tab.delete(rows) })
                 if rows.contains(where: { tab.status($0) != nil || tab.changes.edits[$0] != nil }) {
                     menu.addItem(Action.item("Revert Row") { tab.revert(rows) })
                 }
@@ -417,10 +421,10 @@ private final class Action: NSObject {
         self.handler = handler
     }
 
-    static func item(_ title: String, key: String = "", modifiers: NSEvent.ModifierFlags = [], handler: @escaping () -> Void) -> NSMenuItem {
+    static func item(_ title: String, shortcut: Shortcut? = nil, handler: @escaping () -> Void) -> NSMenuItem {
         let action = Action(handler)
-        let item = NSMenuItem(title: title, action: #selector(run), keyEquivalent: key)
-        item.keyEquivalentModifierMask = modifiers
+        let item = NSMenuItem(title: title, action: #selector(run), keyEquivalent: shortcut?.key ?? "")
+        item.keyEquivalentModifierMask = shortcut?.modifierFlags ?? []
         item.target = action
         item.representedObject = action
         return item

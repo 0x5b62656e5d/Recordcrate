@@ -3,6 +3,7 @@ import SwiftUI
 
 struct Sidebar: View {
     @Environment(Workspace.self) private var workspace
+    @Environment(Shortcuts.self) private var shortcuts
 
     var body: some View {
         @Bindable var workspace = workspace
@@ -173,7 +174,7 @@ struct Sidebar: View {
             Divider()
         }
         Button("Edit Connection…") { workspace.edit(id) }
-            .keyboardShortcut("i")
+            .keyboardShortcut(shortcuts[.editConnection]?.keyboardShortcut)
         Button("Duplicate") { workspace.duplicate(id) }
         Button("Copy Connection URL") { workspace.copyURL(id) }
         Divider()
