@@ -25,7 +25,6 @@ import SwiftUI
     @ObservationIgnored var fits = true
     @ObservationIgnored private var graph: Graph?
     @ObservationIgnored private var generation = 0
-    @ObservationIgnored private var positions: [String: [String: CGPoint]] = [:]
     @ObservationIgnored private let process: DriverProcess
 
     init(id: Node, schema: String?, focus: TableKey?, hasSchemas: Bool, process: DriverProcess) {
@@ -83,7 +82,7 @@ import SwiftUI
         error = nil
 
         do {
-            let laid = try await GraphLayout.run(Diagram(graph, focus: mode == .around ? focus : nil, depth: depth, keysOnly: keysOnly), fixed: positions[positionsKey] ?? [:])
+            let laid = try await GraphLayout.run(Diagram(graph, focus: mode == .around ? focus : nil, depth: depth, keysOnly: keysOnly), fixed: GraphPositions.shared[positionsKey])
             guard current == generation else { return }
             diagram = laid
             fits = fits || fit
@@ -97,11 +96,11 @@ import SwiftUI
 
     func moved(_ card: Int, to origin: CGPoint) {
         diagram.move(card, to: origin)
-        positions[positionsKey, default: [:]][diagram.cards[card].key.id] = origin
+        GraphPositions.shared[positionsKey][diagram.cards[card].key.id] = origin
     }
 
     func tidy() {
-        positions[positionsKey] = nil
+        GraphPositions.shared[positionsKey] = [:]
         Task { await relayout(fit: true) }
     }
 }

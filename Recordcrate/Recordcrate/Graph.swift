@@ -1,6 +1,7 @@
 import AppKit
 import JavaScriptCore
 import RecordcrateKit
+import os
 
 struct TableKey: Hashable {
     let schema: String?
@@ -310,5 +311,35 @@ private nonisolated final class ElkEngine: @unchecked Sendable {
 
         self.context = context
         return context
+    }
+}
+
+final class GraphPositions {
+    static let shared = GraphPositions()
+
+    private let url = URL.applicationSupportDirectory.appending(path: "Recordcrate/graphs.json")
+    private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Recordcrate", category: "graph")
+    private var saved: [String: [String: CGPoint]] = [:]
+
+    private init() {
+        guard let data = try? Data(contentsOf: url) else { return }
+        do {
+            saved = try JSONDecoder().decode([String: [String: CGPoint]].self, from: data)
+        } catch {
+            logger.error("Loading graph positions failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    subscript(key: String) -> [String: CGPoint] {
+        get { saved[key] ?? [:] }
+        set {
+            saved[key] = newValue.isEmpty ? nil : newValue
+            do {
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try JSONEncoder().encode(saved).write(to: url, options: .atomic)
+            } catch {
+                logger.error("Saving graph positions failed: \(error.localizedDescription, privacy: .public)")
+            }
+        }
     }
 }
