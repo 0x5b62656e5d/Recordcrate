@@ -1,14 +1,15 @@
+pub mod alter;
 pub mod structure;
 
 use crate::Error;
 use crate::engines::changes::{self, Dialect, Write};
 use crate::engines::queries::Queries;
-use crate::engines::structure::Definition;
+use crate::engines::structure::{Altered, Definition};
 use crate::engines::{
     Applied, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, Reference, Total,
     hex, keyword, offset, order_by, quote, required, string_literal, unhex, where_clause,
 };
-use crate::params::{Apply, Browse, Connect, Execute, Structure};
+use crate::params::{Alter, Apply, Browse, Connect, Execute, Structure};
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::{
     Connection, InterruptHandle, OpenFlags, Row, Rows, Statement, Transaction, params,
@@ -112,6 +113,15 @@ impl Session {
             structure::inspect(connection, &object).map(|inspected| inspected.definition)
         })
         .await
+    }
+
+    pub async fn alter(&self, params: Alter) -> Result<Altered, Error> {
+        if self.read_only && !params.preview {
+            return Err(READ_ONLY.into());
+        }
+
+        self.run(move |connection| alter::alter(connection, params))
+            .await
     }
 
     pub async fn execute(&self, params: Execute) -> Result<Outcome, Error> {

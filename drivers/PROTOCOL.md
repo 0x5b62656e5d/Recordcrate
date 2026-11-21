@@ -329,5 +329,6 @@ Changes a table's structure in one go, in the order given. With `"preview": true
 - Identifiers are always quoted. Types, defaults, check expressions and index conditions are SQL the user wrote and go in as written. Types are checked against a plain pattern (words, digits, spaces, dots, quotes, brackets, parentheses and commas) so a type can't smuggle in another statement.
 - Postgres runs everything in one transaction. Engines whose `ALTER TABLE` can't make a change directly (SQLite, for most changes) rebuild the table: create a new one, copy the rows, swap it in, and recreate indexes and triggers, all in one transaction with foreign keys checked at the end.
 - An error rolls everything back and names the change, e.g. `"Change 2: column \"url\" contains null values"`.
+- A rebuild that fails as a whole, such as on the final foreign key check, names the table instead, e.g. `"Rebuilding file_urls: foreign key check failed: …"`.
 
 Result: `{ "statements": ["ALTER TABLE …", "…"] }`, the SQL that ran, or would run when previewing.
