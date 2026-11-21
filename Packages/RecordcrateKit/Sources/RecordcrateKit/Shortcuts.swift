@@ -1,0 +1,129 @@
+import Foundation
+import Observation
+
+public nonisolated struct Shortcut: Hashable, Sendable {
+    public struct Modifiers: OptionSet, Hashable, Sendable {
+        public let rawValue: Int
+
+        public init(rawValue: Int) {
+            self.rawValue = rawValue
+        }
+
+        public static let control = Modifiers(rawValue: 1 << 0)
+        public static let option = Modifiers(rawValue: 1 << 1)
+        public static let shift = Modifiers(rawValue: 1 << 2)
+        public static let command = Modifiers(rawValue: 1 << 3)
+    }
+
+    static let modifiers: [(modifier: Modifiers, glyph: String, name: String)] = [
+        (.control, "⌃", "ctrl"), (.option, "⌥", "opt"), (.shift, "⇧", "shift"), (.command, "⌘", "cmd"),
+    ]
+    static let specials: [String: (glyph: String, name: String)] = [
+        "\r": ("↩", "return"), "\u{8}": ("⌫", "delete"), "\u{F728}": ("⌦", "forwardDelete"), "\t": ("⇥", "tab"), " ": ("Space", "space"),
+        "\u{F700}": ("↑", "up"), "\u{F701}": ("↓", "down"), "\u{F702}": ("←", "left"), "\u{F703}": ("→", "right"),
+        "\u{F729}": ("↖", "home"), "\u{F72B}": ("↘", "end"), "\u{F72C}": ("⇞", "pageUp"), "\u{F72D}": ("⇟", "pageDown"),
+    ]
+
+    public let key: String
+    public let modifiers: Modifiers
+
+    public init(_ key: String, _ modifiers: Modifiers = .command) {
+        self.key = key.lowercased()
+        self.modifiers = modifiers
+    }
+
+    public var glyphs: String {
+        Self.modifiers.filter { modifiers.contains($0.modifier) }.map(\.glyph).joined() + (Self.specials[key]?.glyph ?? functionKey.map { "F\($0)" } ?? key.uppercased())
+    }
+
+    public var isAllowed: Bool {
+        if functionKey != nil { return true }
+        if Self.specials[key] != nil { return !modifiers.isEmpty }
+        let isPrintable = key.count == 1 && key.unicodeScalars.allSatisfy { ![.control, .privateUse, .spaceSeparator].contains($0.properties.generalCategory) }
+        return isPrintable && !modifiers.isDisjoint(with: [.command, .option, .control])
+    }
+
+    var functionKey: Int? {
+        guard key.unicodeScalars.count == 1, let value = key.unicodeScalars.first?.value, (0xF704...0xF716).contains(value) else { return nil }
+        return Int(value) - 0xF703
+    }
+}
+
+public nonisolated enum AppCommand: String, CaseIterable, Sendable {
+    case newConnection, editConnection, reload
+    case newQueryTab, closeTab, previousTab, nextTab
+    case runStatement, runAll, stop
+    case saveChanges, previewSQL, discardChanges
+    case duplicateRow, deleteRow, toggleInspector, export
+    case zoomIn, zoomOut, zoomToFit
+
+    public static let groups = ["Connections", "Tabs", "Query", "Editing", "Table", "Graph"]
+
+    public var title: String { info.title }
+    public var group: String { info.group }
+    public var shortcut: Shortcut? { info.shortcut }
+
+    private var info: (title: String, group: String, shortcut: Shortcut?) {
+        switch self {
+        case .newConnection: ("New Connection", "Connections", Shortcut("n", [.shift, .command]))
+        case .editConnection: ("Edit Connection", "Connections", Shortcut("i"))
+        case .reload: ("Reload", "Connections", Shortcut("r"))
+        case .newQueryTab: ("New Query Tab", "Tabs", Shortcut("t"))
+        case .closeTab: ("Close Tab", "Tabs", Shortcut("w"))
+        case .previousTab: ("Show Previous Tab", "Tabs", Shortcut("[", [.shift, .command]))
+        case .nextTab: ("Show Next Tab", "Tabs", Shortcut("]", [.shift, .command]))
+        case .runStatement: ("Run Statement", "Query", Shortcut("\r"))
+        case .runAll: ("Run All", "Query", Shortcut("\r", [.shift, .command]))
+        case .stop: ("Stop", "Query", Shortcut("."))
+        case .saveChanges: ("Save Changes", "Editing", Shortcut("s"))
+        case .previewSQL: ("Preview SQL", "Editing", Shortcut("p", [.shift, .command]))
+        case .discardChanges: ("Discard Changes", "Editing", nil)
+        case .duplicateRow: ("Duplicate Row", "Table", Shortcut("d"))
+        case .deleteRow: ("Delete Row", "Table", Shortcut("\u{8}", []))
+        case .toggleInspector: ("Toggle Inspector", "Table", Shortcut("i", [.option, .command]))
+        case .export: ("Export", "Table", Shortcut("e", [.shift, .command]))
+        case .zoomIn: ("Zoom In", "Graph", Shortcut("="))
+        case .zoomOut: ("Zoom Out", "Graph", Shortcut("-"))
+        case .zoomToFit: ("Zoom to Fit", "Graph", Shortcut("0"))
+        }
+    }
+}
+
+@Observable public final class Shortcuts {
+    public private(set) var overrides: [AppCommand: Shortcut?] = [:]
+    public private(set) var moved: [AppCommand: AppCommand] = [:]
+
+    public init() {}
+
+    public subscript(command: AppCommand) -> Shortcut? {
+        overrides[command] ?? command.shortcut
+    }
+
+    public func isDefault(_ command: AppCommand) -> Bool {
+        !overrides.keys.contains(command)
+    }
+
+    public func set(_ shortcut: Shortcut?, for command: AppCommand) {
+        if let shortcut {
+            for other in AppCommand.allCases where other != command && self[other] == shortcut {
+                store(nil, for: other)
+                moved[other] = command
+            }
+        }
+        store(shortcut, for: command)
+        moved[command] = nil
+    }
+
+    public func revert(_ command: AppCommand) {
+        set(command.shortcut, for: command)
+    }
+
+    public func revertAll() {
+        overrides = [:]
+        moved = [:]
+    }
+
+    private func store(_ shortcut: Shortcut?, for command: AppCommand) {
+        if shortcut == command.shortcut { overrides[command] = nil } else { overrides[command] = .some(shortcut) }
+    }
+}
