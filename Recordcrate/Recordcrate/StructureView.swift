@@ -4,8 +4,12 @@ import SwiftUI
 struct StructureView: View {
     let editor: StructureEditor
 
+    @Environment(Workspace.self) private var workspace
     @State private var collapsed: Set<String> = []
     @State private var selectedColumns: Set<UUID> = []
+    @State private var selectedIndexes: Set<UUID> = []
+    @State private var selectedForeignKeys: Set<UUID> = []
+    @State private var selectedChecks: Set<UUID> = []
 
     var body: some View {
         VStack(spacing: 0) {
@@ -118,24 +122,48 @@ struct StructureView: View {
         let rows = editor.draft.indexes.filter { editor.matches($0.value.name) }
         let methods = editor.original?.options.indexMethods ?? []
 
-        return section("Indexes", count: rows.count) {
-            Table(rows) {
+        return section("Indexes", count: rows.count, selection: $selectedIndexes) {
+            let name = editor.uniqueName("\(editor.name)_idx", in: editor.draft.indexes.map(\.value.name))
+            editor.add(\.indexes, Structure.Index(name: name, method: methods.first), "Add Index")
+        } remove: {
+            let primary = Set(editor.draft.indexes.filter(\.value.primary).map(\.id))
+            editor.remove(\.indexes, selectedIndexes.subtracting(primary), "Remove Index")
+        } content: {
+            Table(rows, selection: $selectedIndexes) {
                 TableColumn("#") { row in
-                    Text("\((editor.draft.indexes.firstIndex(of: row) ?? 0) + 1)")
+                    Text("\((editor.draft.indexes.firstIndex { $0.id == row.id } ?? 0) + 1)")
                         .foregroundStyle(.secondary)
                 }
                 .width(28)
-                TableColumn("Name") { Cell(text: $0.value.name) }
-                TableColumn("Columns") { Cell(text: $0.value.columns.joined(separator: ", ")) }
+                TableColumn("Name") { row in
+                    Cell(text: row.value.name, tint: tint(row, edited(row, \.name)), isStruck: row.isRemoved, commit: commit(row, isLocked: row.value.primary) { name in
+                        editor.update(\.indexes, row.id, "Rename Index") { $0.name = name }
+                    })
+                }
+                TableColumn("Columns") { row in
+                    columnsMenu(row.value.columns, from: columnNames, tint: tint(row, row.origin.map { editor.renamed($0.columns) != row.value.columns } ?? false), isStruck: row.isRemoved, isEnabled: isEditable(row) && !row.value.primary) { columns in
+                        editor.update(\.indexes, row.id, "Change Index Columns") { $0.columns = columns }
+                    }
+                }
                 if !methods.isEmpty {
-                    TableColumn("Type") { Cell(text: $0.value.method ?? "") }
-                        .width(90)
+                    TableColumn("Type") { row in
+                        popup(row.value.method ?? "", methods, tint: tint(row, edited(row, \.method)), isEnabled: isEditable(row) && !row.value.primary) { method in
+                            editor.update(\.indexes, row.id, "Change Index Type") { $0.method = method }
+                        }
+                    }
+                    .width(90)
                 }
                 TableColumn("Unique") { row in
-                    Toggle("Unique", isOn: .constant(row.value.unique)).labelsHidden().disabled(true)
+                    check(row.value.unique, tint: tint(row, edited(row, \.unique)), isEnabled: isEditable(row) && !row.value.primary) { isOn in
+                        editor.update(\.indexes, row.id, "Change Unique") { $0.unique = isOn }
+                    }
                 }
                 .width(52)
-                TableColumn("Condition") { Cell(text: $0.value.condition ?? "") }
+                TableColumn("Condition") { row in
+                    Cell(text: row.value.condition ?? "", tint: tint(row, edited(row, \.condition)), isStruck: row.isRemoved, commit: commit(row, isLocked: row.value.primary) { condition in
+                        editor.update(\.indexes, row.id, "Change Condition") { $0.condition = condition.isEmpty ? nil : condition }
+                    })
+                }
             }
             .structureTable(rows: rows.count)
         }
@@ -143,18 +171,52 @@ struct StructureView: View {
 
     private var foreignKeys: some View {
         let rows = editor.draft.foreignKeys.filter { editor.matches($0.value.name) }
+        let actions = editor.original?.options.actions ?? []
+        let tables = workspace.objects[editor.parent]?.filter { $0.kind == .table }.map(\.name) ?? []
 
-        return section("Foreign Keys", count: rows.count) {
-            Table(rows) {
-                TableColumn("Name") { Cell(text: $0.value.name) }
-                TableColumn("Columns") { Cell(text: $0.value.columns.joined(separator: ", ")) }
-                TableColumn("References") { row in
-                    Cell(text: "\(row.value.references.table) (\(row.value.references.columns.joined(separator: ", ")))")
+        return section("Foreign Keys", count: rows.count, selection: $selectedForeignKeys) {
+            let name = editor.uniqueName("\(editor.name)_fkey", in: editor.draft.foreignKeys.map(\.value.name))
+            editor.add(\.foreignKeys, Structure.ForeignKey(name: name, references: .init(schema: editor.schema)), "Add Foreign Key")
+        } remove: {
+            editor.remove(\.foreignKeys, selectedForeignKeys, "Remove Foreign Key")
+        } content: {
+            Table(rows, selection: $selectedForeignKeys) {
+                TableColumn("Name") { row in
+                    Cell(text: row.value.name, tint: tint(row, edited(row, \.name)), isStruck: row.isRemoved, commit: commit(row) { name in
+                        editor.update(\.foreignKeys, row.id, "Rename Foreign Key") { $0.name = name }
+                    })
                 }
-                TableColumn("On Update") { Cell(text: $0.value.onUpdate) }
-                    .width(100)
-                TableColumn("On Delete") { Cell(text: $0.value.onDelete) }
-                    .width(100)
+                TableColumn("Columns") { row in
+                    columnsMenu(row.value.columns, from: columnNames, tint: tint(row, row.origin.map { editor.renamed($0.columns) != row.value.columns } ?? false), isStruck: row.isRemoved, isEnabled: isEditable(row)) { columns in
+                        editor.update(\.foreignKeys, row.id, "Change Foreign Key Columns") { $0.columns = columns }
+                    }
+                }
+                TableColumn("References") { row in
+                    let target = row.value.references
+                    let rowTint = tint(row, edited(row, \.references))
+                    HStack(spacing: 4) {
+                        popup(target.table, tables, tint: rowTint, isEnabled: isEditable(row)) { table in
+                            editor.update(\.foreignKeys, row.id, "Change Referenced Table") { $0.references = .init(schema: target.schema, table: table) }
+                        }
+                        columnsMenu(target.columns, from: editor.referenced[target.table] ?? [], tint: rowTint, isStruck: row.isRemoved, isEnabled: isEditable(row)) { columns in
+                            editor.update(\.foreignKeys, row.id, "Change Referenced Columns") { $0.references.columns = columns }
+                        }
+                    }
+                    .task(id: target.table) { await editor.loadReferenced(target.table) }
+                }
+                .width(min: 220, ideal: 280)
+                TableColumn("On Update") { row in
+                    popup(row.value.onUpdate, actions, tint: tint(row, edited(row, \.onUpdate)), isEnabled: isEditable(row)) { action in
+                        editor.update(\.foreignKeys, row.id, "Change On Update") { $0.onUpdate = action }
+                    }
+                }
+                .width(110)
+                TableColumn("On Delete") { row in
+                    popup(row.value.onDelete, actions, tint: tint(row, edited(row, \.onDelete)), isEnabled: isEditable(row)) { action in
+                        editor.update(\.foreignKeys, row.id, "Change On Delete") { $0.onDelete = action }
+                    }
+                }
+                .width(110)
             }
             .structureTable(rows: rows.count)
         }
@@ -163,21 +225,38 @@ struct StructureView: View {
     private var checks: some View {
         let rows = editor.draft.checks.filter { editor.matches($0.value.name) }
 
-        return section("Check Constraints", count: rows.count) {
-            Table(rows) {
-                TableColumn("Name") { Cell(text: $0.value.name) }
-                TableColumn("Expression") { Cell(text: $0.value.expression) }
+        return section("Check Constraints", count: rows.count, selection: $selectedChecks) {
+            let name = editor.uniqueName("\(editor.name)_check", in: editor.draft.checks.map(\.value.name))
+            editor.add(\.checks, Structure.Check(name: name), "Add Check")
+        } remove: {
+            editor.remove(\.checks, selectedChecks, "Remove Check")
+        } content: {
+            Table(rows, selection: $selectedChecks) {
+                TableColumn("Name") { row in
+                    Cell(text: row.value.name, tint: tint(row, edited(row, \.name)), isStruck: row.isRemoved, commit: commit(row) { name in
+                        editor.update(\.checks, row.id, "Rename Check") { $0.name = name }
+                    })
+                }
+                TableColumn("Expression") { row in
+                    Cell(text: row.value.expression, tint: tint(row, edited(row, \.expression)), isStruck: row.isRemoved, commit: commit(row) { expression in
+                        editor.update(\.checks, row.id, "Change Check") { $0.expression = expression }
+                    })
+                }
             }
             .structureTable(rows: rows.count)
         }
+    }
+
+    private var columnNames: [String] {
+        editor.draft.columns.filter { !$0.isRemoved }.map(\.value.name)
     }
 
     private func isEditable<Value>(_ row: StructureEditor.Row<Value>) -> Bool {
         editor.isEditable && !row.isRemoved
     }
 
-    private func commit<Value>(_ row: StructureEditor.Row<Value>, _ action: @escaping (String) -> Void) -> ((String) -> Void)? {
-        isEditable(row) ? action : nil
+    private func commit<Value>(_ row: StructureEditor.Row<Value>, isLocked: Bool = false, _ action: @escaping (String) -> Void) -> ((String) -> Void)? {
+        isEditable(row) && !isLocked ? action : nil
     }
 
     private func edited<Value, Field: Equatable>(_ row: StructureEditor.Row<Value>, _ field: KeyPath<Value, Field>) -> Bool {
@@ -195,6 +274,40 @@ struct StructureView: View {
             .frame(maxWidth: .infinity)
             .padding(.vertical, 2)
             .background(tint?.opacity(0.18) ?? .clear, in: .rect(cornerRadius: 4))
+    }
+
+    private func columnsMenu(_ selected: [String], from names: [String], tint: Color?, isStruck: Bool, isEnabled: Bool, set: @escaping ([String]) -> Void) -> some View {
+        Menu {
+            ForEach(names, id: \.self) { name in
+                Toggle(name, isOn: Binding(get: { selected.contains(name) }, set: { set($0 ? selected + [name] : selected.filter { $0 != name }) }))
+            }
+        } label: {
+            Text(selected.isEmpty ? "Choose…" : selected.joined(separator: ", "))
+                .strikethrough(isStruck)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.borderless)
+        .disabled(!isEnabled || names.isEmpty)
+        .font(.system(size: 12, design: .monospaced))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 4)
+        .padding(.vertical, 2)
+        .background(tint?.opacity(0.18) ?? .clear, in: .rect(cornerRadius: 4))
+    }
+
+    private func popup(_ value: String, _ choices: [String], tint: Color?, isEnabled: Bool, set: @escaping (String) -> Void) -> some View {
+        Picker("Value", selection: Binding(get: { value }, set: set)) {
+            ForEach(choices.contains(value) ? choices : [value] + choices, id: \.self) { choice in
+                Text(choice.isEmpty ? "Choose…" : choice).tag(choice)
+            }
+        }
+        .labelsHidden()
+        .pickerStyle(.menu)
+        .buttonStyle(.borderless)
+        .disabled(!isEnabled)
+        .font(.system(size: 12, design: .monospaced))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tint?.opacity(0.18) ?? .clear, in: .rect(cornerRadius: 4))
     }
 
     private func section(_ title: String, count: Int, selection: Binding<Set<UUID>>? = nil, add: (() -> Void)? = nil, remove: (() -> Void)? = nil, @ViewBuilder content: () -> some View) -> some View {
@@ -297,7 +410,7 @@ private extension View {
     func structureTable(rows: Int) -> some View {
         tableStyle(.bordered(alternatesRowBackgrounds: true))
             .scrollDisabled(true)
-            .frame(height: CGFloat(rows) * 27 + 30)
+            .frame(height: CGFloat(rows) * 29 + 30)
     }
 }
 
@@ -314,8 +427,8 @@ struct StructureInspector: View {
             }
             if editor.supportsComments {
                 Section("Comment") {
-                    Text(editor.draft.comment.isEmpty ? "None" : editor.draft.comment)
-                        .foregroundStyle(editor.draft.comment.isEmpty ? .secondary : .primary)
+                    let isEdited = editor.draft.comment != editor.original?.comment ?? ""
+                    Cell(text: editor.draft.comment, prompt: "Optional", tint: isEdited ? .accentColor : nil, commit: editor.isEditable ? { editor.setComment($0) } : nil)
                 }
             }
             Section("Size") {

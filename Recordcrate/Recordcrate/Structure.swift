@@ -60,6 +60,7 @@ import RecordcrateKit
     var filter = ""
     var isLoading = false
     var error: String?
+    var referenced: [String: [String]] = [:]
     var isSaving = false
     var saveError: String?
 
@@ -94,6 +95,10 @@ import RecordcrateKit
         original?.kind == .table && safeMode != .readOnly && !isSaving
     }
 
+    var parent: Node {
+        schema.map { .schema(id.connection, database, $0) } ?? .database(id.connection, database)
+    }
+
     var renames: [String: String] {
         Dictionary(draft.columns.compactMap { row in
             row.origin.flatMap { $0.name == row.value.name || row.isRemoved ? nil : ($0.name, row.value.name) }
@@ -102,6 +107,11 @@ import RecordcrateKit
 
     func matches(_ name: String) -> Bool {
         filter.isEmpty || name.localizedCaseInsensitiveContains(filter)
+    }
+
+    func renamed(_ names: [String]) -> [String] {
+        let renames = renames
+        return names.map { renames[$0] ?? $0 }
     }
 
     func update<Value>(_ section: WritableKeyPath<Draft, [Row<Value>]>, _ id: Row<Value>.ID, _ action: String, _ change: (inout Value) -> Void) {
@@ -117,6 +127,10 @@ import RecordcrateKit
             draft.rename(draft.columns[index].value.name, to: name)
             draft.columns[index].value.name = name
         }
+    }
+
+    func setComment(_ comment: String) {
+        stage("Change Comment") { $0.comment = comment }
     }
 
     func togglePrimaryKey(_ name: String) {
@@ -139,6 +153,11 @@ import RecordcrateKit
             }
             draft.primaryKey.removeAll { name in !draft.columns.contains { $0.value.name == name && !$0.isRemoved } }
         }
+    }
+
+    func loadReferenced(_ table: String) async {
+        guard !table.isEmpty, referenced[table] == nil else { return }
+        referenced[table] = try? await process.structure(database: database, schema: schema, object: table).columns.map(\.name)
     }
 
     func uniqueName(_ base: String, in names: [String]) -> String {
