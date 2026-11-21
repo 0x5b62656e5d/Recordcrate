@@ -44,6 +44,10 @@ import SwiftUI
         hasSchemas ? "\(database) · \(schema ?? "All schemas")" : database
     }
 
+    var exportName: String {
+        mode == .around ? "\(focus?.name ?? database) relationships" : "\(schema ?? database) relationships"
+    }
+
     private var scope: String {
         guard mode == .around, let focus else { return schema ?? "all" }
         return "around:\(focus.id):\(depth)"
@@ -189,6 +193,16 @@ struct GraphTabView: View {
             Group {
                 Button("Tidy Up") { tab.tidy() }
                     .help("Lay the graph out again, forgetting moved tables")
+
+                Menu("Export") {
+                    ForEach(GraphExport.allCases, id: \.self) { format in
+                        Button("\(format.rawValue)…") { format.save(tab.diagram, name: tab.exportName, appearance: tab.view?.effectiveAppearance ?? NSApp.effectiveAppearance) }
+                    }
+                    Divider()
+                    Button("Copy Mermaid") { copyToPasteboard(GraphExport.mermaid(tab.diagram)) }
+                }
+                .fixedSize()
+                .disabled(tab.diagram.cards.isEmpty)
 
                 ControlGroup {
                     Button("Zoom Out", systemImage: "minus") { tab.view?.zoom(by: 0.8) }
