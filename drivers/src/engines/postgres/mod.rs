@@ -26,7 +26,6 @@ use tokio_postgres::{
     CancelToken, Client, Config, Row, SimpleColumn, SimpleQueryMessage, SimpleQueryRow,
     SimpleQueryStream, Statement,
 };
-use tokio_postgres_rustls::MakeRustlsConnect;
 
 const APPLICATION_NAME: &str = "Recordcrate";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -108,7 +107,7 @@ type Key = (String, Option<String>);
 
 pub struct Session {
     pub config: Config,
-    pub connector: MakeRustlsConnect,
+    pub connector: tls::Connector,
     pub database: String,
     pub links: Mutex<HashMap<Key, Arc<Link>>>,
     pub queries: Queries<CancelToken>,
@@ -143,7 +142,7 @@ impl Session {
             config.dbname(database);
         }
 
-        let connector: MakeRustlsConnect = tls::connector(mode, &params.tls)?;
+        let connector: tls::Connector = tls::connector(mode, &params.tls)?;
         let client: Client = open(&config, &connector, params.read_only).await?;
         let row: Row = client
             .query_one(
@@ -579,7 +578,7 @@ impl Session {
 
 async fn open(
     config: &Config,
-    connector: &MakeRustlsConnect,
+    connector: &tls::Connector,
     read_only: bool,
 ) -> Result<Client, Error> {
     let (client, connection) = config.connect(connector.clone()).await.map_err(db_error)?;

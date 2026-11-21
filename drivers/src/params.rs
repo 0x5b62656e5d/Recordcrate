@@ -25,6 +25,7 @@ pub struct Tls {
     pub cert_file: Option<String>,
     pub key_file: Option<String>,
     pub mode: String,
+    pub server_name: Option<String>,
 }
 
 #[derive(Deserialize)]

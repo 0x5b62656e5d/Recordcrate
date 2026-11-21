@@ -29,6 +29,8 @@ const PREVIEW_LENGTH: usize = 200;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 const SCAN_ROUNDS: usize = 100;
 const SCRIPT_COMMANDS: [&str; 3] = ["eval", "evalsha", "fcall"];
+const TUNNELLED_VERIFY_FULL: &str =
+    "Verify Full isn't available through an SSH tunnel for Redis; use Verify CA";
 const UNSUPPORTED_COMMANDS: [&str; 13] = [
     "DISCARD",
     "EXEC",
@@ -66,6 +68,17 @@ struct Scan {
 impl Session {
     pub async fn connect(params: Connect) -> Result<(Session, Connected), Error> {
         let mode: TlsMode = tls_mode(&params.tls)?;
+        let tunnelled: bool = match &params.tls {
+            Some(tls) => tls
+                .server_name
+                .as_deref()
+                .is_some_and(|name| !name.is_empty()),
+            None => false,
+        };
+        if mode == TlsMode::VerifyFull && tunnelled {
+            return Err(TUNNELLED_VERIFY_FULL.into());
+        }
+
         let host: String = required(&params.host, "host")?.to_string();
         let port: u16 = params.port.unwrap_or(DEFAULT_PORT);
         let database: i64 = match params.database.as_deref().filter(|name| !name.is_empty()) {

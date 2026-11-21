@@ -369,6 +369,23 @@ async fn tls_modes() {
 }
 
 #[tokio::test]
+async fn tunnelled_verify_full() {
+    let params: Value = json!({
+        "engine": "redis",
+        "host": "127.0.0.1",
+        "port": 6379,
+        "tls": { "mode": "verify-full", "server_name": "cache.example.test" },
+    });
+    let err: String = call(&State::default(), "connect", params)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        "Verify Full isn't available through an SSH tunnel for Redis; use Verify CA"
+    );
+}
+
+#[tokio::test]
 async fn bad_password() {
     let server: Server = match server() {
         Some(server) => server,

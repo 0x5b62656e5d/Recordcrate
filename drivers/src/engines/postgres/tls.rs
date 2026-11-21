@@ -12,7 +12,14 @@ use rustls::{
 };
 use std::sync::Arc;
 use tokio_postgres::config::SslMode;
+use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres_rustls::MakeRustlsConnect;
+
+#[derive(Clone)]
+pub struct Connector {
+    inner: MakeRustlsConnect,
+    server_name: Option<String>,
+}
 
 #[derive(Debug)]
 struct AnyCertificate {
@@ -122,6 +129,21 @@ impl ServerCertVerifier for AnyName {
     }
 }
 
+impl<S> MakeTlsConnect<S> for Connector
+where
+    MakeRustlsConnect: MakeTlsConnect<S>,
+{
+    type Stream = <MakeRustlsConnect as MakeTlsConnect<S>>::Stream;
+    type TlsConnect = <MakeRustlsConnect as MakeTlsConnect<S>>::TlsConnect;
+    type Error = <MakeRustlsConnect as MakeTlsConnect<S>>::Error;
+
+    fn make_tls_connect(&mut self, domain: &str) -> Result<Self::TlsConnect, Self::Error> {
+        let name: &str = self.server_name.as_deref().unwrap_or(domain);
+
+        self.inner.make_tls_connect(name)
+    }
+}
+
 pub fn ssl_mode(mode: TlsMode) -> SslMode {
     match mode {
         TlsMode::Disable => SslMode::Disable,
@@ -130,7 +152,7 @@ pub fn ssl_mode(mode: TlsMode) -> SslMode {
     }
 }
 
-pub fn connector(mode: TlsMode, tls: &Option<Tls>) -> Result<MakeRustlsConnect, Error> {
+pub fn connector(mode: TlsMode, tls: &Option<Tls>) -> Result<Connector, Error> {
     let provider: Arc<CryptoProvider> = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder: ConfigBuilder<ClientConfig, WantsVerifier> =
         ClientConfig::builder_with_provider(Arc::clone(&provider))
@@ -152,9 +174,13 @@ pub fn connector(mode: TlsMode, tls: &Option<Tls>) -> Result<MakeRustlsConnect, 
         TlsMode::VerifyFull => builder.with_root_certificates(roots(tls)?),
     };
 
-    let (cert_file, key_file) = match tls {
-        Some(tls) => (tls.cert_file.as_deref(), tls.key_file.as_deref()),
-        None => (None, None),
+    let (cert_file, key_file, server_name) = match tls {
+        Some(tls) => (
+            tls.cert_file.as_deref(),
+            tls.key_file.as_deref(),
+            tls.server_name.clone().filter(|name| !name.is_empty()),
+        ),
+        None => (None, None, None),
     };
 
     let config: ClientConfig = match (cert_file, key_file) {
@@ -172,7 +198,10 @@ pub fn connector(mode: TlsMode, tls: &Option<Tls>) -> Result<MakeRustlsConnect, 
         _ => return Err("cert_file and key_file must be given together".into()),
     };
 
-    Ok(MakeRustlsConnect::new(config))
+    Ok(Connector {
+        inner: MakeRustlsConnect::new(config),
+        server_name,
+    })
 }
 
 fn roots(tls: &Option<Tls>) -> Result<RootCertStore, Error> {

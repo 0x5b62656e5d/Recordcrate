@@ -7,11 +7,14 @@ use std::hash::{BuildHasher, Hasher};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio_postgres::config::{Host, SslMode};
 use tokio_postgres::{Client, Config};
 
 const GRAPH_LIMIT: Duration = Duration::from_secs(2);
 const GRAPH_TABLES: usize = 300;
+const SERVER_NAME: &str = "db.example.test";
 
 const SETUP_SQL: &str = r#"
 CREATE TABLE items (id int PRIMARY KEY, name text);
@@ -581,6 +584,46 @@ async fn tls_require() {
     println!(
         "verify-full: {:?}",
         verified.map(|result| result["server"].clone())
+    );
+}
+
+#[tokio::test]
+async fn tls_server_name() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port: u16 = listener.local_addr().expect("local address").port();
+    let hello = tokio::spawn(async move {
+        let (mut stream, _): (TcpStream, _) = listener.accept().await.expect("accept");
+        let mut request: [u8; 8] = [0; 8];
+        stream.read_exact(&mut request).await.expect("SSL request");
+        stream.write_all(b"S").await.expect("SSL reply");
+
+        let mut header: [u8; 5] = [0; 5];
+        stream.read_exact(&mut header).await.expect("record header");
+        let mut hello: Vec<u8> = vec![0; u16::from_be_bytes([header[3], header[4]]) as usize];
+        stream.read_exact(&mut hello).await.expect("client hello");
+
+        hello
+    });
+
+    let params: Value = json!({
+        "engine": "postgres",
+        "host": "127.0.0.1",
+        "port": port,
+        "user": "nobody",
+        "tls": { "mode": "verify-full", "server_name": SERVER_NAME },
+    });
+    let err: String = call(&State::default(), "connect", params)
+        .await
+        .unwrap_err();
+    println!("handshake: {}", err);
+
+    let hello: Vec<u8> = hello.await.expect("listener");
+    assert!(
+        hello
+            .windows(SERVER_NAME.len())
+            .any(|window| window == SERVER_NAME.as_bytes()),
+        "the client hello has no SNI for {}",
+        SERVER_NAME
     );
 }
 
