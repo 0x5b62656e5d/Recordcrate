@@ -20,6 +20,13 @@ enum Tab: Identifiable {
         }
     }
 
+    var pending: Int {
+        switch self {
+        case .browse(let tab): tab.changeCount + tab.structure.changeCount
+        case .query: 0
+        }
+    }
+
     var ref: DatabaseRef? {
         switch self {
         case .browse(let tab): tab.id.database.map { DatabaseRef(connection: tab.id.connection, database: $0) }

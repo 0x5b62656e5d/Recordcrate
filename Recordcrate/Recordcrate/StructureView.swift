@@ -124,7 +124,7 @@ struct StructureView: View {
 
         return section("Indexes", count: rows.count, selection: $selectedIndexes) {
             let name = editor.uniqueName("\(editor.name)_idx", in: editor.draft.indexes.map(\.value.name))
-            editor.add(\.indexes, Structure.Index(name: name, method: methods.first), "Add Index")
+            editor.add(\.indexes, Structure.Index(name: name, method: methods.contains("btree") ? "btree" : methods.first), "Add Index")
         } remove: {
             let primary = Set(editor.draft.indexes.filter(\.value.primary).map(\.id))
             editor.remove(\.indexes, selectedIndexes.subtracting(primary), "Remove Index")

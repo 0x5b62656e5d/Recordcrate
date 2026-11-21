@@ -22,7 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        let count = workspace.tabs.count { if case .browse(let tab) = $0 { tab.changeCount > 0 } else { false } }
+        let count = workspace.tabs.count { $0.pending > 0 }
         guard count > 0 else { return .terminateNow }
 
         let alert = NSAlert()

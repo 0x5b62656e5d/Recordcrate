@@ -63,8 +63,10 @@ import RecordcrateKit
     var referenced: [String: [String]] = [:]
     var isSaving = false
     var saveError: String?
+    var preview: String?
 
     @ObservationIgnored weak var undoManager: UndoManager?
+    @ObservationIgnored var saved: (() -> Void)?
     @ObservationIgnored private let process: DriverProcess
 
     init(id: Node, engine: String, safeMode: SavedConnection.SafeMode, process: DriverProcess) {
@@ -103,6 +105,56 @@ import RecordcrateKit
         Dictionary(draft.columns.compactMap { row in
             row.origin.flatMap { $0.name == row.value.name || row.isRemoved ? nil : ($0.name, row.value.name) }
         }, uniquingKeysWith: { first, _ in first })
+    }
+
+    var changeCount: Int {
+        guard let diff else { return 0 }
+        return diff.columns.count + diff.indexes.count + diff.foreignKeys.count + diff.checks.count + (diff.primaryKey ? 1 : 0) + (diff.comment ? 1 : 0)
+    }
+
+    var changes: [AlterChange] {
+        guard let diff else { return [] }
+        let alters = diff.columns.compactMap { row -> AlterChange? in
+            guard let origin = row.origin, !row.isRemoved else { return nil }
+            let value = row.value
+            return .alterColumn(
+                name: origin.name,
+                rename: value.name == origin.name ? nil : value.name,
+                type: value.type == origin.type ? nil : value.type,
+                nullable: value.nullable == origin.nullable ? nil : value.nullable,
+                default: value.default == origin.default ? nil : value.default ?? "",
+                comment: value.comment == origin.comment ? nil : value.comment ?? ""
+            )
+        }
+
+        var changes: [AlterChange] = diff.foreignKeys.compactMap(\.origin).map { .dropForeignKey($0.name) }
+        changes += diff.checks.compactMap(\.origin).map { .dropCheck($0.name) }
+        changes += diff.indexes.compactMap(\.origin).map { .dropIndex($0.name) }
+        changes += diff.columns.filter(\.isRemoved).compactMap(\.origin).map { .dropColumn($0.name) }
+        changes += diff.columns.filter { $0.origin == nil }.map { .addColumn($0.value) }
+        changes += alters
+        if diff.primaryKey { changes.append(.setPrimaryKey(draft.primaryKey)) }
+        changes += diff.indexes.filter { !$0.isRemoved }.map { .addIndex($0.value) }
+        changes += diff.foreignKeys.filter { !$0.isRemoved }.map { .addForeignKey($0.value) }
+        changes += diff.checks.filter { !$0.isRemoved }.map { .addCheck($0.value) }
+        if diff.comment { changes.append(.setComment(draft.comment)) }
+        return changes
+    }
+
+    private var diff: (columns: [Row<Structure.Column>], indexes: [Row<Structure.Index>], foreignKeys: [Row<Structure.ForeignKey>], checks: [Row<Structure.Check>], primaryKey: Bool, comment: Bool)? {
+        guard let original else { return nil }
+        func changed<Value>(_ rows: [Row<Value>], _ adjust: (Value) -> Value = { $0 }) -> [Row<Value>] {
+            rows.filter { $0.isRemoved || $0.origin.map(adjust) != $0.value }
+        }
+
+        return (
+            changed(draft.columns),
+            changed(draft.indexes) { index in var index = index; index.columns = renamed(index.columns); return index },
+            changed(draft.foreignKeys) { key in var key = key; key.columns = renamed(key.columns); return key },
+            changed(draft.checks),
+            draft.primaryKey != renamed(original.primaryKey),
+            draft.comment != original.comment ?? ""
+        )
     }
 
     func matches(_ name: String) -> Bool {
@@ -164,6 +216,65 @@ import RecordcrateKit
         (1...).lazy.map { $0 == 1 ? base : "\(base)\($0)" }.first { !names.contains($0) } ?? base
     }
 
+    func discard() {
+        stage("Discard Changes") { $0 = fresh }
+    }
+
+    func save(confirmed: Bool = false) async -> Bool {
+        guard !isSaving else { return false }
+        isSaving = true
+        defer { isSaving = false }
+
+        do {
+            if safeMode == .confirmWrites, !confirmed {
+                let statements = try await process.alter(request(preview: true)).statements
+                guard confirmWrites("Save \(plural(changeCount, "change")) to \(name)?", sql: statements.map { $0 + ";" }.joined(separator: "\n\n"), action: "Save") else { return false }
+            }
+            _ = try await process.alter(request(preview: false))
+            saved?()
+            return true
+        } catch {
+            saveError = error.localizedDescription
+            return false
+        }
+    }
+
+    func commit(confirmed: Bool = false) {
+        Task { if await save(confirmed: confirmed) { await load() } }
+    }
+
+    func showPreview() {
+        let request = request(preview: true)
+        Task {
+            do {
+                preview = try await process.alter(request).statements.map { $0 + ";" }.joined(separator: "\n\n")
+            } catch {
+                saveError = error.localizedDescription
+            }
+        }
+    }
+
+    func leave(then action: @escaping () -> Void) {
+        guard changeCount > 0 else { return action() }
+        let alert = NSAlert()
+        alert.messageText = "Save \(plural(changeCount, "structure change")) to \(name)?"
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Discard")
+        alert.addButton(withTitle: "Cancel")
+
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            Task { if await save() { action() } }
+        case .alertSecondButtonReturn:
+            draft = fresh
+            saveError = nil
+            undoManager?.removeAllActions(withTarget: self)
+            action()
+        default:
+            break
+        }
+    }
+
     func load() async {
         isLoading = true
         error = nil
@@ -178,6 +289,14 @@ import RecordcrateKit
         } catch {
             self.error = error.localizedDescription
         }
+    }
+
+    private var fresh: Draft {
+        original.map { Draft($0) } ?? Draft()
+    }
+
+    private func request(preview: Bool) -> AlterRequest {
+        AlterRequest(database: database, schema: schema, object: name, preview: preview, changes: changes)
     }
 
     private func stage(_ action: String, _ change: (inout Draft) -> Void) {

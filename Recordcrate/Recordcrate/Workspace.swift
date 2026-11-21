@@ -230,7 +230,11 @@ struct Editing: Identifiable {
     }
 
     func reloadCurrent() {
-        if case .browse(let tab)? = activeTab { tab.refetch() }
+        if let structure = activeStructure {
+            structure.leave { Task { await structure.load() } }
+        } else if case .browse(let tab)? = activeTab {
+            tab.refetch()
+        }
         if let current { refresh(.database(current.connection, current.database)) }
     }
 
@@ -398,6 +402,10 @@ struct Editing: Identifiable {
             tab.filterText = filter
             tab.undoManager = undoManager
             tab.structure.undoManager = undoManager
+            tab.structure.saved = { [weak self, weak tab] in
+                tab?.refetch()
+                self?.refresh(.database(node.connection, node.database ?? ""))
+            }
             tabs.append(.browse(tab))
             Task { await tab.load() }
         }
@@ -407,7 +415,7 @@ struct Editing: Identifiable {
     private func leave(_ tabs: [Tab], then action: @escaping () -> Void) {
         guard let tab = tabs.first else { return action() }
         let rest = Array(tabs.dropFirst())
-        if case .browse(let tab) = tab { tab.leave { self.leave(rest, then: action) } } else { leave(rest, then: action) }
+        if case .browse(let tab) = tab { tab.leave { tab.structure.leave { self.leave(rest, then: action) } } } else { leave(rest, then: action) }
     }
 
     private func closeTabs(where shouldClose: (Tab) -> Bool) {

@@ -28,6 +28,9 @@ struct TabArea: View {
         if tab.mode == .structure {
             StructureView(editor: tab.structure)
                 .id(tab.id)
+                .sheet(isPresented: Binding { tab.structure.preview != nil } set: { if !$0 { tab.structure.preview = nil } }) {
+                    preview(tab.structure.preview ?? "", dismiss: { tab.structure.preview = nil }) { tab.structure.commit(confirmed: true) }
+                }
         } else {
             if tab.isKeys {
                 filterField(tab)
@@ -37,7 +40,7 @@ struct TabArea: View {
             Divider()
             content(tab)
                 .sheet(isPresented: Binding { tab.preview != nil } set: { if !$0 { tab.preview = nil } }) {
-                    preview(tab)
+                    preview(tab.preview ?? "", dismiss: { tab.preview = nil }) { tab.commit(confirmed: true) }
                 }
         }
         Divider()
@@ -124,7 +127,9 @@ struct TabArea: View {
             .labelsHidden()
             .fixedSize()
             if tab.mode == .structure {
+                let editor = tab.structure
                 Spacer()
+                pending(editor.changeCount, error: editor.saveError, isSaving: editor.isSaving, discard: editor.discard, preview: editor.showPreview) { editor.commit() }
             } else {
                 dataBar(tab)
             }
@@ -159,27 +164,7 @@ struct TabArea: View {
             }
         }
         Spacer()
-        if let error = tab.saveError {
-            Text(error)
-                .foregroundStyle(.red)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .help(error)
-        }
-        if tab.changeCount > 0 {
-            Text(plural(tab.changeCount, "change"))
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
-            Group {
-                Button("Discard") { tab.discard() }
-                Button("Preview SQL") { tab.showPreview() }
-                Button("Save") { tab.commit() }
-                    .buttonStyle(.borderedProminent)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(tab.isSaving)
-        }
+        pending(tab.changeCount, error: tab.saveError, isSaving: tab.isSaving, discard: tab.discard, preview: tab.showPreview) { tab.commit() }
         if let page = tab.page, tab.error == nil {
             Text(status(tab, page))
                 .foregroundStyle(.secondary)
@@ -191,10 +176,32 @@ struct TabArea: View {
             .disabled(tab.page?.nextPage == nil || tab.isLoading)
     }
 
-    private func preview(_ tab: BrowseTab) -> some View {
-        let sql = tab.preview ?? ""
+    @ViewBuilder private func pending(_ count: Int, error: String?, isSaving: Bool, discard: @escaping () -> Void, preview: @escaping () -> Void, save: @escaping () -> Void) -> some View {
+        if let error {
+            Text(error)
+                .foregroundStyle(.red)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(error)
+        }
+        if count > 0 {
+            Text(plural(count, "change"))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+            Group {
+                Button("Discard", action: discard)
+                Button("Preview SQL", action: preview)
+                Button("Save", action: save)
+                    .buttonStyle(.borderedProminent)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(isSaving)
+        }
+    }
 
-        return VStack(alignment: .leading, spacing: 12) {
+    private func preview(_ sql: String, dismiss: @escaping () -> Void, save: @escaping () -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
             Text("Preview SQL")
                 .font(.headline)
             ScrollView {
@@ -211,11 +218,11 @@ struct TabArea: View {
                     NSPasteboard.general.setString(sql, forType: .string)
                 }
                 Spacer()
-                Button("Cancel", role: .cancel) { tab.preview = nil }
+                Button("Cancel", role: .cancel, action: dismiss)
                     .keyboardShortcut(.cancelAction)
                 Button("Save") {
-                    tab.preview = nil
-                    tab.commit(confirmed: true)
+                    dismiss()
+                    save()
                 }
                 .keyboardShortcut(.defaultAction)
             }

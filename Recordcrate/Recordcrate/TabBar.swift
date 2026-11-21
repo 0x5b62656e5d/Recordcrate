@@ -46,6 +46,12 @@ private struct TabItem: View {
                 .fontWeight(isActive ? .semibold : nil)
                 .foregroundStyle(isActive ? .primary : .secondary)
                 .lineLimit(1)
+            if tab.pending > 0 {
+                Circle()
+                    .fill(.secondary)
+                    .frame(width: 6, height: 6)
+                    .help("Unsaved changes")
+            }
             if let ref = tab.ref, workspace.connection(ref.connection)?.safeMode == .readOnly {
                 Image(systemName: "lock.fill")
                     .font(.caption)

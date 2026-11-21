@@ -31,16 +31,17 @@ import Truss
             }
 
             CommandGroup(replacing: .saveItem) {
+                let structure = delegate.workspace.activeStructure
                 let browse = delegate.workspace.activeBrowse
-                let isPending = browse.map { $0.changeCount > 0 && !$0.isSaving } ?? false
+                let isPending = structure.map { $0.changeCount > 0 && !$0.isSaving } ?? browse.map { $0.changeCount > 0 && !$0.isSaving } ?? false
 
-                Button("Save Changes") { browse?.commit() }
+                Button("Save Changes") { if let structure { structure.commit() } else { browse?.commit() } }
                     .keyboardShortcut("s")
                     .disabled(!isPending)
-                Button("Preview SQL") { browse?.showPreview() }
+                Button("Preview SQL") { if let structure { structure.showPreview() } else { browse?.showPreview() } }
                     .keyboardShortcut("p", modifiers: [.command, .shift])
                     .disabled(!isPending)
-                Button("Discard Changes") { browse?.discard() }
+                Button("Discard Changes") { if let structure { structure.discard() } else { browse?.discard() } }
                     .disabled(!isPending)
                 Divider()
                 Button("Export…") { delegate.workspace.export() }
@@ -50,7 +51,7 @@ import Truss
 
             CommandGroup(after: .pasteboard) {
                 let browse = delegate.workspace.activeBrowse
-                let rows = browse?.isEditable == true ? browse?.selection ?? [] : []
+                let rows = browse?.isEditable == true && browse?.mode != .structure ? browse?.selection ?? [] : []
 
                 Divider()
                 Button("Duplicate Row") { browse?.duplicate(rows) }
