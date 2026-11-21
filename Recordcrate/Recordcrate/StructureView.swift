@@ -8,7 +8,6 @@ struct StructureView: View {
     @Environment(Workspace.self) private var workspace
     @State private var expanded: UUID?
     @State private var selectedTrigger: UUID?
-    @State private var collapsed: Set<String> = []
 
     var body: some View {
         Group {
@@ -179,108 +178,6 @@ struct StructureView: View {
         }
     }
 
-    private var columnNames: [String] {
-        editor.draft.columns.filter { !$0.isRemoved }.map(\.value.name)
-    }
-
-    private func isEditable<Value>(_ row: StructureEditor.Row<Value>) -> Bool {
-        editor.isEditable && !row.isRemoved
-    }
-
-    private func commit<Value>(_ row: StructureEditor.Row<Value>, isLocked: Bool = false, _ action: @escaping (String) -> Void) -> ((String) -> Void)? {
-        isEditable(row) && !isLocked ? action : nil
-    }
-
-    private func edited<Value, Field: Equatable>(_ row: StructureEditor.Row<Value>, _ field: KeyPath<Value, Field>) -> Bool {
-        row.origin.map { $0[keyPath: field] != row.value[keyPath: field] } ?? false
-    }
-
-    private func tint<Value>(_ row: StructureEditor.Row<Value>, _ isEdited: Bool) -> Color? {
-        row.isRemoved ? .red : row.origin == nil ? (editor.isNew ? nil : .green) : isEdited ? .accentColor : nil
-    }
-
-    private func check(_ isOn: Bool, tint: Color?, isEnabled: Bool, set: @escaping (Bool) -> Void) -> some View {
-        Toggle("Value", isOn: Binding(get: { isOn }, set: set))
-            .labelsHidden()
-            .disabled(!isEnabled)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 2)
-            .background(tint?.opacity(0.18) ?? .clear, in: .rect(cornerRadius: 4))
-    }
-
-    private func columnsMenu(_ selected: [String], from names: [String], tint: Color?, isStruck: Bool, isEnabled: Bool, set: @escaping ([String]) -> Void) -> some View {
-        Menu {
-            ForEach(names, id: \.self) { name in
-                Toggle(name, isOn: Binding(get: { selected.contains(name) }, set: { set($0 ? selected + [name] : selected.filter { $0 != name }) }))
-            }
-        } label: {
-            Text(selected.isEmpty ? "Choose…" : selected.joined(separator: ", "))
-                .strikethrough(isStruck)
-        }
-        .menuStyle(.button)
-        .buttonStyle(.borderless)
-        .disabled(!isEnabled || names.isEmpty)
-        .font(.system(size: 12, design: .monospaced))
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 4)
-        .padding(.vertical, 2)
-        .background(tint?.opacity(0.18) ?? .clear, in: .rect(cornerRadius: 4))
-    }
-
-    private func popup(_ value: String, _ choices: [String], tint: Color?, isEnabled: Bool, set: @escaping (String) -> Void) -> some View {
-        Picker("Value", selection: Binding(get: { value }, set: set)) {
-            ForEach(choices.contains(value) ? choices : [value] + choices, id: \.self) { choice in
-                Text(choice.isEmpty ? "Choose…" : choice).tag(choice)
-            }
-        }
-        .labelsHidden()
-        .pickerStyle(.menu)
-        .buttonStyle(.borderless)
-        .disabled(!isEnabled)
-        .font(.system(size: 12, design: .monospaced))
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(tint?.opacity(0.18) ?? .clear, in: .rect(cornerRadius: 4))
-    }
-
-    private func section(_ title: String, count: Int, selection: Binding<Set<UUID>>? = nil, add: (() -> Void)? = nil, remove: (() -> Void)? = nil, @ViewBuilder content: () -> some View) -> some View {
-        let isExpanded = !collapsed.contains(title)
-
-        return VStack(alignment: .leading, spacing: 6) {
-            Button {
-                if isExpanded { collapsed.insert(title) } else { collapsed.remove(title) }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                    Text(title).bold()
-                    Text("\(count)").foregroundStyle(.secondary)
-                }
-                .contentShape(.rect)
-            }
-            .buttonStyle(.plain)
-            if isExpanded {
-                if count == 0 {
-                    Text("No \(title)")
-                        .foregroundStyle(.secondary)
-                        .padding(.leading, 18)
-                } else {
-                    content()
-                }
-                if editor.isEditable, let add, let remove {
-                    ControlGroup {
-                        Button("Add", systemImage: "plus", action: add)
-                        Button("Remove", systemImage: "minus", action: remove)
-                            .disabled(selection?.wrappedValue.isEmpty != false)
-                    }
-                    .labelStyle(.iconOnly)
-                    .controlSize(.small)
-                    .fixedSize()
-                }
-            }
-        }
-    }
     private func cell(_ text: String, _ row: StructureEditor.Row<Structure.Trigger>) -> some View {
         Text(text)
             .font(.system(size: 12, design: .monospaced))
@@ -326,68 +223,5 @@ private struct CommentLine: View {
         guard let draft else { return }
         self.draft = nil
         editor.setComment(draft)
-    }
-}
-
-private struct Cell: View {
-    let text: String
-    var prompt = ""
-    var tint: Color?
-    var isStruck = false
-    var suggestions: [String] = []
-    var commit: ((String) -> Void)?
-
-    @State private var draft = ""
-    @FocusState private var isFocused: Bool
-
-    var body: some View {
-        HStack(spacing: 2) {
-            if let commit {
-                TextField("Value", text: $draft, prompt: Text(prompt))
-                    .labelsHidden()
-                    .textFieldStyle(.plain)
-                    .focused($isFocused)
-                    .onSubmit(save)
-                    .onChange(of: isFocused) { if !isFocused { save() } }
-                    .onChange(of: text, initial: true) { draft = text }
-                if !suggestions.isEmpty {
-                    Menu {
-                        ForEach(suggestions, id: \.self) { suggestion in
-                            Button(suggestion) { commit(suggestion) }
-                        }
-                    } label: {
-                        Image(systemName: "chevron.up.chevron.down")
-                    }
-                    .menuStyle(.button)
-                    .menuIndicator(.hidden)
-                    .buttonStyle(.borderless)
-                    .fixedSize()
-                }
-            } else {
-                Text(text.isEmpty ? prompt : text)
-                    .foregroundStyle(text.isEmpty ? .tertiary : .primary)
-                    .strikethrough(isStruck)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .help(text)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
-        .font(.system(size: 12, design: .monospaced))
-        .padding(.horizontal, 4)
-        .padding(.vertical, 2)
-        .background(tint?.opacity(0.18) ?? .clear, in: .rect(cornerRadius: 4))
-    }
-
-    private func save() {
-        if draft != text { commit?(draft) }
-    }
-}
-
-private extension View {
-    func structureTable(rows: Int) -> some View {
-        tableStyle(.bordered(alternatesRowBackgrounds: true))
-            .scrollDisabled(true)
-            .frame(height: CGFloat(rows) * 29 + 30)
     }
 }
