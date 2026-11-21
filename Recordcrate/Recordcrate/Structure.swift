@@ -291,7 +291,7 @@ import RecordcrateKit
         do {
             if safeMode == .confirmWrites, !confirmed {
                 let statements = try await process.alter(request(preview: true)).statements
-                guard confirmWrites("Save \(plural(changeCount, "change")) to \(title)?", sql: statements.map { $0 + ";" }.joined(separator: "\n\n"), action: "Save") else { return false }
+                guard confirmWrites("Save \(plural(changeCount, "change")) to \(title)?", sql: statements.map { $0 + ";" }.joined(separator: "\n\n"), dialect: Dialect(engine: engine), action: "Save") else { return false }
             }
             _ = try await process.alter(request(preview: false))
             saved?()

@@ -21,7 +21,7 @@ final class Editor: NSObject, NSTextViewDelegate {
         scroll.documentView as? NSTextView ?? NSTextView()
     }
 
-    init(dialect: Dialect, string: String = "") {
+    init(dialect: Dialect, string: String = "", isEditable: Bool = true) {
         lexer = SQLLexer(dialect: dialect)
         super.init()
 
@@ -47,6 +47,7 @@ final class Editor: NSObject, NSTextViewDelegate {
         text.isGrammarCheckingEnabled = false
         text.textContainerInset = NSSize(width: 6, height: 8)
         text.string = string
+        text.isEditable = isEditable
         highlight()
     }
 
@@ -103,9 +104,7 @@ struct SQLView: NSViewRepresentable {
     let dialect: Dialect
 
     func makeCoordinator() -> Editor {
-        let editor = Editor(dialect: dialect)
-        editor.text.isEditable = false
-        return editor
+        Editor(dialect: dialect, isEditable: false)
     }
 
     func makeNSView(context: Context) -> NSScrollView {

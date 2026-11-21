@@ -45,7 +45,7 @@ struct TabArea: View {
             Divider()
             content(tab)
                 .sheet(isPresented: Binding { tab.preview != nil } set: { if !$0 { tab.preview = nil } }) {
-                    preview(tab.preview ?? "", dismiss: { tab.preview = nil }) { tab.commit(confirmed: true) }
+                    preview(tab.preview ?? "", dialect: Dialect(engine: tab.engine), dismiss: { tab.preview = nil }) { tab.commit(confirmed: true) }
                 }
         }
         Divider()
@@ -56,7 +56,7 @@ struct TabArea: View {
         StructureView(editor: editor)
             .id(editor.id)
             .sheet(isPresented: Binding { editor.preview != nil } set: { if !$0 { editor.preview = nil } }) {
-                preview(editor.preview ?? "", dismiss: { editor.preview = nil }) { editor.commit(confirmed: true) }
+                preview(editor.preview ?? "", dialect: Dialect(engine: editor.engine), dismiss: { editor.preview = nil }) { editor.commit(confirmed: true) }
             }
     }
 
@@ -214,18 +214,12 @@ struct TabArea: View {
         }
     }
 
-    private func preview(_ sql: String, dismiss: @escaping () -> Void, save: @escaping () -> Void) -> some View {
+    private func preview(_ sql: String, dialect: Dialect, dismiss: @escaping () -> Void, save: @escaping () -> Void) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Preview SQL")
                 .font(.headline)
-            ScrollView {
-                Text(sql)
-                    .font(.system(size: 12, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(8)
-            }
-            .background(Color(nsColor: .textBackgroundColor), in: .rect(cornerRadius: 6))
+            SQLView(text: sql, dialect: dialect)
+                .clipShape(.rect(cornerRadius: 6))
             HStack {
                 Button("Copy", systemImage: "doc.on.doc") {
                     NSPasteboard.general.clearContents()

@@ -89,7 +89,7 @@ import RecordcrateKit
             let writes = ranges.map { text.substring(with: $0) }.filter { editor.lexer.isWrite($0) }
             let sql = editor.lexer.dialect == .redis ? writes.joined(separator: "\n") : writes.map { $0 + ";" }.joined(separator: "\n\n")
             let message = "Run \(plural(writes.count, "statement")) that \(writes.count == 1 ? "changes" : "change") data on \(connectionName)?"
-            guard writes.isEmpty || confirmWrites(message, sql: sql, action: "Run") else { return }
+            guard writes.isEmpty || confirmWrites(message, sql: sql, dialect: editor.lexer.dialect, action: "Run") else { return }
         }
         results = []
         messages = []
@@ -195,19 +195,14 @@ struct Message: Identifiable {
     var isError = false
 }
 
-func confirmWrites(_ message: String, sql: String, action: String) -> Bool {
-    let scroll = NSTextView.scrollableTextView()
-    scroll.frame = NSRect(x: 0, y: 0, width: 520, height: 180)
-    scroll.borderType = .bezelBorder
-    if let text = scroll.documentView as? NSTextView {
-        text.string = sql
-        text.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        text.isEditable = false
-    }
+func confirmWrites(_ message: String, sql: String, dialect: Dialect, action: String) -> Bool {
+    let editor = Editor(dialect: dialect, string: sql, isEditable: false)
+    editor.scroll.frame = NSRect(x: 0, y: 0, width: 520, height: 180)
+    editor.scroll.borderType = .bezelBorder
 
     let alert = NSAlert()
     alert.messageText = message
-    alert.accessoryView = scroll
+    alert.accessoryView = editor.scroll
     alert.addButton(withTitle: action)
     alert.addButton(withTitle: "Cancel")
     return alert.runModal() == .alertFirstButtonReturn
