@@ -169,7 +169,7 @@ struct TabArea: View {
         Button("Export", systemImage: "square.and.arrow.up") { workspace.export() }
             .disabled(tab.page == nil)
             .help("Export (⇧⌘E)")
-        if tab.kind == .table {
+        if tab.kind == .table, tab.mode == .data {
             Button("Row", systemImage: "plus") { tab.addRow() }
                 .labelStyle(.titleAndIcon)
                 .disabled(!tab.isEditable || tab.page == nil)
