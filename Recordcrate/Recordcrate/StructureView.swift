@@ -9,9 +9,6 @@ struct StructureView: View {
     @State private var expanded: UUID?
     @State private var selectedTrigger: UUID?
     @State private var collapsed: Set<String> = []
-    @State private var selectedIndexes: Set<UUID> = []
-    @State private var selectedForeignKeys: Set<UUID> = []
-    @State private var selectedChecks: Set<UUID> = []
 
     var body: some View {
         Group {
@@ -19,7 +16,11 @@ struct StructureView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 28) {
                         header
-                        definition
+                        HStack(alignment: .top, spacing: 24) {
+                            StructureColumns(editor: editor, expanded: $expanded)
+                            StructureCards(editor: editor, expanded: $expanded, selectedTrigger: $selectedTrigger)
+                                .frame(width: 340)
+                        }
                     }
                     .padding(30)
                     .background {
@@ -175,146 +176,6 @@ struct StructureView: View {
             }
             .padding(.horizontal, 10)
             .frame(height: 38)
-        }
-    }
-
-    private var definition: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            StructureColumns(editor: editor, expanded: $expanded)
-            if !editor.isNew {
-                indexes
-                foreignKeys
-                checks
-            }
-        }
-    }
-
-    private var indexes: some View {
-        let rows = editor.draft.indexes.filter { editor.matches($0.value.name) }
-        let methods = editor.original?.options.indexMethods ?? []
-
-        return section("Indexes", count: rows.count, selection: $selectedIndexes) {
-            let name = editor.uniqueName("\(editor.name)_idx", in: editor.draft.indexes.map(\.value.name))
-            editor.add(\.indexes, Structure.Index(name: name, method: methods.contains("btree") ? "btree" : methods.first), "Add Index")
-        } remove: {
-            let primary = Set(editor.draft.indexes.filter(\.value.primary).map(\.id))
-            editor.remove(\.indexes, selectedIndexes.subtracting(primary), "Remove Index")
-        } content: {
-            Table(rows, selection: $selectedIndexes) {
-                TableColumn("#") { row in
-                    Text("\((editor.draft.indexes.firstIndex { $0.id == row.id } ?? 0) + 1)")
-                        .foregroundStyle(.secondary)
-                }
-                .width(28)
-                TableColumn("Name") { row in
-                    Cell(text: row.value.name, tint: tint(row, edited(row, \.name)), isStruck: row.isRemoved, commit: commit(row, isLocked: row.value.primary) { name in
-                        editor.update(\.indexes, row.id, "Rename Index") { $0.name = name }
-                    })
-                }
-                TableColumn("Columns") { row in
-                    columnsMenu(row.value.columns, from: columnNames, tint: tint(row, row.origin.map { editor.renamed($0.columns) != row.value.columns } ?? false), isStruck: row.isRemoved, isEnabled: isEditable(row) && !row.value.primary) { columns in
-                        editor.update(\.indexes, row.id, "Change Index Columns") { $0.columns = columns }
-                    }
-                }
-                if !methods.isEmpty {
-                    TableColumn("Type") { row in
-                        popup(row.value.method ?? "", methods, tint: tint(row, edited(row, \.method)), isEnabled: isEditable(row) && !row.value.primary) { method in
-                            editor.update(\.indexes, row.id, "Change Index Type") { $0.method = method }
-                        }
-                    }
-                    .width(90)
-                }
-                TableColumn("Unique") { row in
-                    check(row.value.unique, tint: tint(row, edited(row, \.unique)), isEnabled: isEditable(row) && !row.value.primary) { isOn in
-                        editor.update(\.indexes, row.id, "Change Unique") { $0.unique = isOn }
-                    }
-                }
-                .width(52)
-                TableColumn("Condition") { row in
-                    Cell(text: row.value.condition ?? "", tint: tint(row, edited(row, \.condition)), isStruck: row.isRemoved, commit: commit(row, isLocked: row.value.primary) { condition in
-                        editor.update(\.indexes, row.id, "Change Condition") { $0.condition = condition.isEmpty ? nil : condition }
-                    })
-                }
-            }
-            .structureTable(rows: rows.count)
-        }
-    }
-
-    private var foreignKeys: some View {
-        let rows = editor.draft.foreignKeys.filter { editor.matches($0.value.name) }
-        let actions = editor.original?.options.actions ?? []
-        let tables = workspace.objects[editor.parent]?.filter { $0.kind == .table }.map(\.name) ?? []
-
-        return section("Foreign Keys", count: rows.count, selection: $selectedForeignKeys) {
-            let name = editor.uniqueName("\(editor.name)_fkey", in: editor.draft.foreignKeys.map(\.value.name))
-            editor.add(\.foreignKeys, Structure.ForeignKey(name: name, references: .init(schema: editor.schema)), "Add Foreign Key")
-        } remove: {
-            editor.remove(\.foreignKeys, selectedForeignKeys, "Remove Foreign Key")
-        } content: {
-            Table(rows, selection: $selectedForeignKeys) {
-                TableColumn("Name") { row in
-                    Cell(text: row.value.name, tint: tint(row, edited(row, \.name)), isStruck: row.isRemoved, commit: commit(row) { name in
-                        editor.update(\.foreignKeys, row.id, "Rename Foreign Key") { $0.name = name }
-                    })
-                }
-                TableColumn("Columns") { row in
-                    columnsMenu(row.value.columns, from: columnNames, tint: tint(row, row.origin.map { editor.renamed($0.columns) != row.value.columns } ?? false), isStruck: row.isRemoved, isEnabled: isEditable(row)) { columns in
-                        editor.update(\.foreignKeys, row.id, "Change Foreign Key Columns") { $0.columns = columns }
-                    }
-                }
-                TableColumn("References") { row in
-                    let target = row.value.references
-                    let rowTint = tint(row, edited(row, \.references))
-                    HStack(spacing: 4) {
-                        popup(target.table, tables, tint: rowTint, isEnabled: isEditable(row)) { table in
-                            editor.update(\.foreignKeys, row.id, "Change Referenced Table") { $0.references = .init(schema: target.schema, table: table) }
-                        }
-                        columnsMenu(target.columns, from: editor.referenced[target.table] ?? [], tint: rowTint, isStruck: row.isRemoved, isEnabled: isEditable(row)) { columns in
-                            editor.update(\.foreignKeys, row.id, "Change Referenced Columns") { $0.references.columns = columns }
-                        }
-                    }
-                    .task(id: target.table) { await editor.loadReferenced(target.table) }
-                }
-                .width(min: 220, ideal: 280)
-                TableColumn("On Update") { row in
-                    popup(row.value.onUpdate, actions, tint: tint(row, edited(row, \.onUpdate)), isEnabled: isEditable(row)) { action in
-                        editor.update(\.foreignKeys, row.id, "Change On Update") { $0.onUpdate = action }
-                    }
-                }
-                .width(110)
-                TableColumn("On Delete") { row in
-                    popup(row.value.onDelete, actions, tint: tint(row, edited(row, \.onDelete)), isEnabled: isEditable(row)) { action in
-                        editor.update(\.foreignKeys, row.id, "Change On Delete") { $0.onDelete = action }
-                    }
-                }
-                .width(110)
-            }
-            .structureTable(rows: rows.count)
-        }
-    }
-
-    private var checks: some View {
-        let rows = editor.draft.checks.filter { editor.matches($0.value.name) }
-
-        return section("Check Constraints", count: rows.count, selection: $selectedChecks) {
-            let name = editor.uniqueName("\(editor.name)_check", in: editor.draft.checks.map(\.value.name))
-            editor.add(\.checks, Structure.Check(name: name), "Add Check")
-        } remove: {
-            editor.remove(\.checks, selectedChecks, "Remove Check")
-        } content: {
-            Table(rows, selection: $selectedChecks) {
-                TableColumn("Name") { row in
-                    Cell(text: row.value.name, tint: tint(row, edited(row, \.name)), isStruck: row.isRemoved, commit: commit(row) { name in
-                        editor.update(\.checks, row.id, "Rename Check") { $0.name = name }
-                    })
-                }
-                TableColumn("Expression") { row in
-                    Cell(text: row.value.expression, tint: tint(row, edited(row, \.expression)), isStruck: row.isRemoved, commit: commit(row) { expression in
-                        editor.update(\.checks, row.id, "Change Check") { $0.expression = expression }
-                    })
-                }
-            }
-            .structureTable(rows: rows.count)
         }
     }
 
