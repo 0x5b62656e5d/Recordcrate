@@ -17,9 +17,9 @@ final class GraphContainer: NSView {
         scrollView.allowsMagnification = true
         scrollView.minMagnification = 0.1
         scrollView.maxMagnification = 3
-        scrollView.hasHorizontalScroller = true
-        scrollView.hasVerticalScroller = true
-        scrollView.autohidesScrollers = true
+        scrollView.usesPredominantAxisScrolling = false
+        scrollView.hasHorizontalScroller = false
+        scrollView.hasVerticalScroller = false
         scrollView.backgroundColor = GraphCanvas.background
         scrollView.contentView.postsBoundsChangedNotifications = true
         addSubview(scrollView)
