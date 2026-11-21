@@ -862,6 +862,15 @@ CREATE VIEW shapes_view AS SELECT a, label FROM shapes;
 CREATE TRIGGER "view insert" INSTEAD OF INSERT ON shapes_view BEGIN SELECT 1; END;
 "#;
 
+const NOTES_SQL: &str = r#"
+CREATE TABLE notes (
+    id INTEGER PRIMARY KEY,
+    pa INTEGER,
+    pb TEXT,
+    FOREIGN KEY (pa, pb) REFERENCES Parents ON UPDATE CASCADE
+);
+"#;
+
 fn shapes() -> Scratch {
     let scratch: Scratch = scratch();
     Connection::open(&scratch.path)
@@ -885,6 +894,10 @@ async fn structure(state: &State, object: &str) -> Value {
 #[tokio::test]
 async fn structure_of_table_and_view() {
     let scratch: Scratch = shapes();
+    Connection::open(&scratch.path)
+        .expect("open scratch file")
+        .execute_batch(NOTES_SQL)
+        .expect("setup notes");
     let state: State = connected(&scratch).await;
 
     let shape: Value = structure(&state, "shapes").await;
@@ -984,6 +997,30 @@ async fn structure_of_table_and_view() {
     let parents: Value = structure(&state, "parents").await;
     assert_eq!(parents["checks"], json!([]));
     assert_eq!(parents["foreign_keys"], json!([]));
+    assert_eq!(
+        parents["referenced_by"],
+        json!([
+            {
+                "name": "fk_notes_pa_pb",
+                "schema": null,
+                "table": "notes",
+                "columns": ["pa", "pb"],
+                "references": ["pa", "pb"],
+                "on_update": "cascade",
+                "on_delete": "no action",
+            },
+            {
+                "name": "fk_shapes_pa_pb",
+                "schema": null,
+                "table": "shapes",
+                "columns": ["pa", "pb"],
+                "references": ["pa", "pb"],
+                "on_update": "no action",
+                "on_delete": "cascade",
+            },
+        ])
+    );
+    assert_eq!(shape["referenced_by"], json!([]));
 
     let view: Value = structure(&state, "shapes_view").await;
     assert_eq!(view["kind"], "view");

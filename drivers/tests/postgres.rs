@@ -1693,6 +1693,20 @@ async fn structure_of_table_and_view() {
             shape["checks"],
             json!([{ "name": "shapes_size_check", "expression": "size >= 0::numeric" }])
         );
+        assert_eq!(shape["referenced_by"], json!([]));
+        let parents: Value = structure(&state, db, &schema, "parents").await;
+        assert_eq!(
+            parents["referenced_by"],
+            json!([{
+                "name": "shapes_parent_fkey",
+                "schema": schema,
+                "table": "shapes",
+                "columns": ["pa", "pb"],
+                "references": ["pa", "pb"],
+                "on_update": "no action",
+                "on_delete": "cascade",
+            }])
+        );
         let trigger: &Value = &shape["triggers"][0];
         assert_eq!(shape["triggers"].as_array().unwrap().len(), 1);
         assert_eq!(trigger["name"], "shapes_touch");
@@ -1750,6 +1764,7 @@ async fn structure_of_table_and_view() {
         assert_eq!(view["indexes"], json!([]));
         assert_eq!(view["foreign_keys"], json!([]));
         assert_eq!(view["checks"], json!([]));
+        assert_eq!(view["referenced_by"], json!([]));
         assert_eq!(view["size"], Value::Null);
         let ddl: &str = view["ddl"].as_str().unwrap();
         assert!(ddl.starts_with(&format!("CREATE VIEW \"{schema}\".\"shapes_view\" AS\n")), "{}", ddl);
