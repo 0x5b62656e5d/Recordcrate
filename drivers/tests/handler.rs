@@ -12,7 +12,7 @@ async fn call(method: &str) -> Value {
 async fn ping() {
     let result: Value = call("ping").await;
     assert_eq!(result["name"], "recordcrate-drivers");
-    assert_eq!(result["protocol"], 4);
+    assert_eq!(result["protocol"], 5);
 }
 
 #[tokio::test]
