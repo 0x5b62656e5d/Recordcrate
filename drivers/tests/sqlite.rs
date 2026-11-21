@@ -1012,3 +1012,426 @@ async fn structure_of_table_and_view() {
     .unwrap_err();
     assert_eq!(err, "No such table: nope");
 }
+
+async fn alter(
+    state: &State,
+    object: &str,
+    changes: Value,
+    preview: bool,
+) -> Result<Value, String> {
+    call(
+        state,
+        "alter",
+        json!({
+            "database": "main",
+            "schema": null,
+            "object": object,
+            "preview": preview,
+            "changes": changes,
+        }),
+    )
+    .await
+}
+
+fn names(list: &Value) -> Vec<String> {
+    list.as_array()
+        .expect("list")
+        .iter()
+        .map(|item| item["name"].as_str().expect("name").to_string())
+        .collect()
+}
+
+fn kinds(scratch: &Scratch) {
+    Connection::open(&scratch.path)
+        .expect("open scratch file")
+        .execute_batch(
+            "CREATE TABLE kinds (id INTEGER PRIMARY KEY); INSERT INTO kinds VALUES (1), (2);",
+        )
+        .expect("setup kinds");
+}
+
+#[tokio::test]
+async fn alter_natively() {
+    let scratch: Scratch = shapes();
+    let state: State = connected(&scratch).await;
+
+    let altered: Value = alter(
+        &state,
+        "shapes",
+        json!([
+            { "op": "add_column", "column": { "name": "weight", "type": "INTEGER", "nullable": false, "default": "0", "comment": null } },
+            { "op": "alter_column", "name": "label", "rename": "title", "type": null, "nullable": null, "default": null, "comment": null },
+            { "op": "add_index", "index": { "name": "shapes_pa_idx", "columns": ["pa"], "unique": false, "method": null, "condition": "pa > 0" } },
+            { "op": "drop_index", "name": "shapes_lower_idx" },
+            { "op": "drop_column", "name": "weight" },
+            { "op": "drop_trigger", "name": "shapes_touch" },
+        ]),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        altered["statements"],
+        json!([
+            "ALTER TABLE \"shapes\" ADD COLUMN \"weight\" INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE \"shapes\" RENAME COLUMN \"label\" TO \"title\"",
+            "CREATE INDEX \"shapes_pa_idx\" ON \"shapes\" (\"pa\") WHERE pa > 0",
+            "DROP INDEX \"shapes_lower_idx\"",
+            "ALTER TABLE \"shapes\" DROP COLUMN \"weight\"",
+            "DROP TRIGGER \"shapes_touch\"",
+        ])
+    );
+
+    let shape: Value = structure(&state, "shapes").await;
+    assert_eq!(
+        names(&shape["columns"]),
+        ["a", "b", "title", "size", "pa", "pb"]
+    );
+    assert_eq!(
+        names(&shape["indexes"]),
+        [
+            "sqlite_autoindex_shapes_1",
+            "shapes_label_idx",
+            "shapes_pa_idx"
+        ]
+    );
+    assert_eq!(shape["indexes"][1]["columns"], json!(["title"]));
+    assert_eq!(shape["indexes"][2]["condition"], "pa > 0");
+    assert_eq!(shape["triggers"], json!([]));
+    assert_eq!(
+        shape["checks"][1]["expression"],
+        "length(\"title\") > 1 AND \"title\" <> ')'"
+    );
+    let page: Value = rows(&state, "shapes", "a").await;
+    assert_eq!(page["total"]["count"], 2);
+    assert_eq!(column(&page, 0, "title"), "first");
+
+    let preview: Value = alter(
+        &state,
+        "shapes",
+        json!([{ "op": "add_column", "column": { "name": "made", "type": "DATETIME", "nullable": true, "default": "CURRENT_TIMESTAMP", "comment": null } }]),
+        true,
+    )
+    .await
+    .unwrap();
+    let statements: &Vec<Value> = preview["statements"].as_array().unwrap();
+    assert_eq!(statements[0], "PRAGMA foreign_keys = OFF");
+    assert!(
+        statements[3]
+            .as_str()
+            .unwrap()
+            .contains("\"made\" DATETIME DEFAULT (CURRENT_TIMESTAMP)"),
+        "{:?}",
+        statements
+    );
+    let shape: Value = structure(&state, "shapes").await;
+    assert_eq!(
+        names(&shape["columns"]),
+        ["a", "b", "title", "size", "pa", "pb"]
+    );
+}
+
+#[tokio::test]
+async fn alter_rebuilds() {
+    let scratch: Scratch = shapes();
+    kinds(&scratch);
+    let state: State = connected(&scratch).await;
+
+    let altered: Value = alter(
+        &state,
+        "shapes",
+        json!([
+            { "op": "alter_column", "name": "b", "rename": null, "type": "VARCHAR(10)", "nullable": null, "default": null, "comment": null },
+            { "op": "alter_column", "name": "pa", "rename": null, "type": "BIGINT", "nullable": false, "default": null, "comment": null },
+            { "op": "alter_column", "name": "label", "rename": "title", "type": null, "nullable": null, "default": null, "comment": null },
+            { "op": "add_foreign_key", "foreign_key": { "name": "", "columns": ["a"], "references": { "schema": null, "table": "kinds", "columns": ["id"] }, "on_update": "cascade", "on_delete": "set null" } },
+            { "op": "add_check", "check": { "name": "pa_positive", "expression": "pa > 0" } },
+            { "op": "drop_column", "name": "size" },
+            { "op": "add_index", "index": { "name": "shapes_pb_idx", "columns": ["pb"], "unique": false, "method": null, "condition": null } },
+        ]),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        altered["statements"],
+        json!([
+            "PRAGMA foreign_keys = OFF",
+            "PRAGMA legacy_alter_table = ON",
+            "BEGIN",
+            "CREATE TABLE \"recordcrate_rebuild_shapes\" (\n    \"a\" INTEGER,\n    \"b\" VARCHAR(10),\n    \"title\" VARCHAR(40) NOT NULL DEFAULT 'none',\n    \"pa\" BIGINT NOT NULL,\n    \"pb\" TEXT,\n    PRIMARY KEY (\"a\", \"b\"),\n    FOREIGN KEY (\"pa\", \"pb\") REFERENCES \"parents\" (\"pa\", \"pb\") ON UPDATE NO ACTION ON DELETE CASCADE,\n    FOREIGN KEY (\"a\") REFERENCES \"kinds\" (\"id\") ON UPDATE CASCADE ON DELETE SET NULL,\n    CONSTRAINT \"label_long\" CHECK (length(\"title\") > 1 AND \"title\" <> ')'),\n    CONSTRAINT \"pa_positive\" CHECK (pa > 0)\n)",
+            "INSERT INTO \"recordcrate_rebuild_shapes\" (\"a\", \"b\", \"title\", \"pa\", \"pb\") SELECT \"a\", \"b\", \"label\", \"pa\", \"pb\" FROM \"shapes\"",
+            "DROP TABLE \"shapes\"",
+            "ALTER TABLE \"recordcrate_rebuild_shapes\" RENAME TO \"shapes\"",
+            "-- Dropped check \"check_1\" because it uses a dropped column",
+            "-- Dropped index \"shapes_label_idx\" because it uses a dropped column",
+            "CREATE INDEX shapes_lower_idx ON shapes (lower(\"title\"), a)",
+            "CREATE INDEX \"shapes_pb_idx\" ON \"shapes\" (\"pb\")",
+            "CREATE TRIGGER shapes_touch AFTER UPDATE OF \"title\" ON shapes\nBEGIN\n    INSERT INTO shape_log VALUES (NEW.a, NEW.\"title\");\nEND",
+            "PRAGMA foreign_key_check",
+            "COMMIT",
+            "PRAGMA legacy_alter_table = OFF",
+            "PRAGMA foreign_keys = ON",
+        ])
+    );
+
+    let shape: Value = structure(&state, "shapes").await;
+    assert_eq!(
+        shape["columns"],
+        json!([
+            { "name": "a", "type": "INTEGER", "nullable": true, "default": null, "comment": null },
+            { "name": "b", "type": "VARCHAR(10)", "nullable": true, "default": null, "comment": null },
+            { "name": "title", "type": "VARCHAR(40)", "nullable": false, "default": "'none'", "comment": null },
+            { "name": "pa", "type": "BIGINT", "nullable": false, "default": null, "comment": null },
+            { "name": "pb", "type": "TEXT", "nullable": true, "default": null, "comment": null },
+        ])
+    );
+    assert_eq!(shape["primary_key"], json!(["a", "b"]));
+    assert_eq!(
+        names(&shape["indexes"]),
+        [
+            "sqlite_autoindex_shapes_1",
+            "shapes_lower_idx",
+            "shapes_pb_idx"
+        ]
+    );
+    assert_eq!(
+        names(&shape["foreign_keys"]),
+        ["fk_shapes_pa_pb", "fk_shapes_a"]
+    );
+    assert_eq!(shape["foreign_keys"][1]["on_delete"], "set null");
+    assert_eq!(names(&shape["checks"]), ["label_long", "pa_positive"]);
+    assert_eq!(names(&shape["triggers"]), ["shapes_touch"]);
+
+    let page: Value = rows(&state, "shapes", "a").await;
+    assert_eq!(page["total"]["count"], 2);
+    assert_eq!(column(&page, 0, "title"), "first");
+    assert_eq!(column(&page, 1, "b"), "two");
+    assert_eq!(column(&page, 1, "pa"), "2");
+
+    execute(
+        &state,
+        "s",
+        "UPDATE shapes SET title = 'renamed' WHERE a = 1",
+        10,
+    )
+    .await
+    .unwrap();
+    let logged: Value = execute(&state, "s", "SELECT a, label FROM shape_log", 10)
+        .await
+        .unwrap();
+    assert_eq!(logged["rows"], json!([["1", "renamed"]]));
+    let pragma: Value = execute(&state, "s", "PRAGMA foreign_keys", 10)
+        .await
+        .unwrap();
+    assert_eq!(pragma["rows"], json!([["1"]]));
+    let err: String = execute(
+        &state,
+        "s",
+        "INSERT INTO shapes VALUES (9, 'z', 'zz', 1, 'x')",
+        10,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("FOREIGN KEY constraint failed"), "{}", err);
+
+    let altered: Value = alter(
+        &state,
+        "shapes",
+        json!([
+            { "op": "drop_foreign_key", "name": "fk_shapes_a" },
+            { "op": "drop_check", "name": "pa_positive" },
+            { "op": "set_primary_key", "columns": ["a"] },
+        ]),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(altered["statements"].as_array().unwrap().len(), 14);
+    let shape: Value = structure(&state, "shapes").await;
+    assert_eq!(shape["primary_key"], json!(["a"]));
+    assert_eq!(names(&shape["foreign_keys"]), ["fk_shapes_pa_pb"]);
+    assert_eq!(names(&shape["checks"]), ["label_long"]);
+    assert_eq!(rows(&state, "shapes", "a").await["total"]["count"], 2);
+}
+
+#[tokio::test]
+async fn alter_rebuild_rolls_back() {
+    let scratch: Scratch = shapes();
+    kinds(&scratch);
+    let state: State = connected(&scratch).await;
+    execute(&state, "s", "DELETE FROM kinds WHERE id = 2", 10)
+        .await
+        .unwrap();
+    let before: Value = structure(&state, "shapes").await;
+
+    let err: String = alter(
+        &state,
+        "shapes",
+        json!([
+            { "op": "alter_column", "name": "label", "rename": "title", "type": "TEXT", "nullable": null, "default": null, "comment": null },
+            { "op": "add_foreign_key", "foreign_key": { "name": "", "columns": ["a"], "references": { "schema": null, "table": "kinds", "columns": ["id"] }, "on_update": "no action", "on_delete": "no action" } },
+        ]),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err,
+        "Rebuilding shapes: foreign key check failed: 1 rows have no match, the first in shapes referencing kinds"
+    );
+    let after: Value = structure(&state, "shapes").await;
+    assert_eq!(after["ddl"], before["ddl"]);
+    let page: Value = rows(&state, "shapes", "a").await;
+    assert_eq!(page["total"]["count"], 2);
+    assert_eq!(column(&page, 1, "label"), "second");
+    let pragma: Value = execute(&state, "s", "PRAGMA foreign_keys", 10)
+        .await
+        .unwrap();
+    assert_eq!(pragma["rows"], json!([["1"]]));
+
+    let err: String = alter(
+        &state,
+        "shapes",
+        json!([{ "op": "add_check", "check": { "name": "sneaky", "expression": "1); DROP TABLE parents; --" } }]),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.starts_with("Rebuilding shapes: "), "{}", err);
+    assert_eq!(structure(&state, "parents").await["kind"], "table");
+    assert_eq!(structure(&state, "shapes").await["ddl"], before["ddl"]);
+
+    let err: String = alter(
+        &state,
+        "shapes",
+        json!([
+            { "op": "add_column", "column": { "name": "x", "type": "TEXT", "nullable": true, "default": null, "comment": null } },
+            { "op": "add_column", "column": { "name": "x", "type": "TEXT", "nullable": true, "default": null, "comment": null } },
+        ]),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, "Change 2: The column x already exists");
+}
+
+#[tokio::test]
+async fn alter_refusals() {
+    let scratch: Scratch = shapes();
+    let state: State = connected(&scratch).await;
+
+    let cases: [(Value, &str); 7] = [
+        (
+            json!([{ "op": "set_comment", "comment": "Shapes" }]),
+            "Change 1: SQLite has no comments",
+        ),
+        (
+            json!([{ "op": "add_column", "column": { "name": "x", "type": "TEXT", "nullable": true, "default": null, "comment": "Note" } }]),
+            "Change 1: SQLite has no comments",
+        ),
+        (
+            json!([{ "op": "alter_column", "name": "label", "rename": null, "type": null, "nullable": null, "default": null, "comment": "Note" }]),
+            "Change 1: SQLite has no comments",
+        ),
+        (
+            json!([{ "op": "add_column", "column": { "name": "x", "type": "TEXT); DROP TABLE parents", "nullable": true, "default": null, "comment": null } }]),
+            "Change 1: Invalid type: TEXT); DROP TABLE parents",
+        ),
+        (
+            json!([{ "op": "add_index", "index": { "name": "i", "columns": ["a"], "unique": false, "method": "btree", "condition": null } }]),
+            "Change 1: SQLite has only one kind of index",
+        ),
+        (
+            json!([{ "op": "drop_column", "name": "a" }]),
+            "Change 1: a is part of the primary key, change the primary key first",
+        ),
+        (
+            json!([{ "op": "drop_table" }, { "op": "drop_column", "name": "b" }]),
+            "drop_table must be the only change",
+        ),
+    ];
+    for (changes, expected) in cases {
+        let err: String = alter(&state, "shapes", changes, false).await.unwrap_err();
+        assert_eq!(err, expected);
+    }
+    let err: String = alter(
+        &state,
+        "shapes_view",
+        json!([{ "op": "drop_table" }]),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, "Views can't be altered");
+
+    let state: State = State::default();
+    call(
+        &state,
+        "connect",
+        json!({ "engine": "sqlite", "path": scratch.path.to_str().unwrap(), "read_only": true }),
+    )
+    .await
+    .expect("connect");
+    let changes: Value = json!([{ "op": "drop_column", "name": "pb" }]);
+    let err: String = alter(&state, "shapes", changes.clone(), false)
+        .await
+        .unwrap_err();
+    assert_eq!(err, "This connection is read-only");
+    let preview: Value = alter(&state, "shapes", changes, true).await.unwrap();
+    assert_eq!(preview["statements"][2], "BEGIN");
+}
+
+#[tokio::test]
+async fn alter_whole_tables() {
+    let scratch: Scratch = scratch();
+    let state: State = connected(&scratch).await;
+
+    let altered: Value = alter(
+        &state,
+        "fresh",
+        json!([{
+            "op": "create_table",
+            "columns": [
+                { "name": "id", "type": "INTEGER", "nullable": false, "default": null, "comment": null },
+                { "name": "label", "type": "TEXT", "nullable": true, "default": "'x'", "comment": null },
+            ],
+            "primary_key": ["id"],
+        }]),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        altered["statements"],
+        json!([
+            "CREATE TABLE \"fresh\" (\n    \"id\" INTEGER NOT NULL,\n    \"label\" TEXT DEFAULT 'x',\n    PRIMARY KEY (\"id\")\n)"
+        ])
+    );
+    assert_eq!(
+        structure(&state, "fresh").await["primary_key"],
+        json!(["id"])
+    );
+
+    execute(&state, "s", "INSERT INTO fresh (id) VALUES (1), (2)", 10)
+        .await
+        .unwrap();
+    let altered: Value = alter(&state, "fresh", json!([{ "op": "truncate_table" }]), false)
+        .await
+        .unwrap();
+    assert_eq!(altered["statements"], json!(["DELETE FROM \"fresh\""]));
+    assert_eq!(rows(&state, "fresh", "id").await["total"]["count"], 0);
+
+    let altered: Value = alter(&state, "fresh", json!([{ "op": "drop_table" }]), false)
+        .await
+        .unwrap();
+    assert_eq!(altered["statements"], json!(["DROP TABLE \"fresh\""]));
+    let err: String = call(
+        &state,
+        "structure",
+        json!({ "database": "main", "schema": null, "object": "fresh" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, "No such table: fresh");
+}
