@@ -61,7 +61,7 @@ Opens the connection. Must succeed before any method below; until then they fail
   "password": "secret",
   "database": "omnivault",
   "path": null,
-  "tls": { "mode": "require", "ca_file": null, "cert_file": null, "key_file": null },
+  "tls": { "mode": "require", "ca_file": null, "cert_file": null, "key_file": null, "server_name": null },
   "read_only": false
 }
 ```
@@ -79,6 +79,8 @@ TLS modes:
 | `require` | TLS, certificate not checked |
 | `verify-ca` | TLS, certificate must chain to `ca_file` when given, otherwise to the system roots |
 | `verify-full` | As `verify-ca`, and the certificate must match `host` |
+
+`server_name`, when set, replaces `host` for the certificate check and for SNI. The app sets it to the real database host when it connects through an SSH tunnel, where `host` is `127.0.0.1`. Engines that can't do this return an error for `verify-full` with a `server_name` instead of silently checking the wrong name.
 
 Result:
 
