@@ -290,7 +290,7 @@ struct Editing: Identifiable {
     }
 
     func newConnection() {
-        editing = Editing(connection: SavedConnection(engine: engines.first?.id ?? "postgres"), isNew: true)
+        editing = Editing(connection: SavedConnection(engine: engines.first { $0.connection == .network }?.id ?? "postgres"), isNew: true)
     }
 
     func edit(_ id: UUID) {
