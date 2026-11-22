@@ -50,7 +50,7 @@ async fn describe() {
                     "tls": true,
                     "schemas": false,
                     "dialect": "mysql",
-                    "features": ["browse", "execute", "cancel", "sessions"],
+                    "features": ["browse", "execute", "cancel", "sessions", "apply"],
                 },
                 {
                     "id": "mariadb",
@@ -60,7 +60,7 @@ async fn describe() {
                     "tls": true,
                     "schemas": false,
                     "dialect": "mysql",
-                    "features": ["browse", "execute", "cancel", "sessions"],
+                    "features": ["browse", "execute", "cancel", "sessions", "apply"],
                 },
                 {
                     "id": "sqlite",

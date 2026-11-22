@@ -62,6 +62,24 @@ CREATE VIEW {p}meta_view AS SELECT * FROM {p}meta;
 CREATE TABLE {p}loose (x int, y text);
 "#;
 
+const EDITS_SQL: &str = r#"
+CREATE TABLE {p}edits (
+    id int PRIMARY KEY,
+    name varchar(20) NOT NULL,
+    note text,
+    flag tinyint(1),
+    bit1 bit(1),
+    data varbinary(10),
+    label varchar(3),
+    created timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    mood varchar(10) DEFAULT 'calm'
+);
+INSERT INTO {p}edits (id, name, note) VALUES (1, 'one', 'first'), (2, 'two', NULL), (3, 'three', 'x');
+CREATE TABLE {p}logs (msg varchar(10), doc json, n int, ratio float);
+INSERT INTO {p}logs VALUES ('a', '{"x": 1}', 1, 0.1), ('dup', NULL, 2, NULL), ('dup', NULL, 2, NULL);
+CREATE TABLE {p}bare (n int);
+"#;
+
 struct Server {
     database: String,
     engine: &'static str,
@@ -1174,4 +1192,310 @@ async fn execute_cancel(server: Server) {
         .await
         .unwrap();
     assert_eq!(unknown, json!({}));
+}
+
+async fn apply(
+    state: &State,
+    scratch: &Scratch,
+    object: &str,
+    changes: Value,
+    preview: bool,
+) -> Result<Value, String> {
+    call(
+        state,
+        "apply",
+        json!({
+            "database": scratch.database,
+            "schema": null,
+            "object": scratch.name(object),
+            "preview": preview,
+            "changes": changes,
+        }),
+    )
+    .await
+}
+
+async fn rows(state: &State, scratch: &Scratch, object: &str, sort: &str) -> Value {
+    call(
+        state,
+        "browse",
+        browse(
+            scratch,
+            object,
+            json!({ "sort": [{ "column": sort, "descending": false }] }),
+        ),
+    )
+    .await
+    .unwrap()
+}
+
+both!(apply_changes);
+async fn apply_changes(server: Server) {
+    with_scratch(server, EDITS_SQL, |server, scratch| async move {
+        let state: State = connected(&server, &scratch).await;
+
+        let applied: Value = apply(
+            &state,
+            &scratch,
+            "edits",
+            json!([
+                { "op": "update", "match": { "id": "1" }, "values": { "name": "uno", "note": null }, "defaults": [] },
+                { "op": "insert", "match": null, "values": { "id": "4", "name": "four" }, "defaults": ["created", "mood"] },
+                { "op": "delete", "match": { "id": "3" }, "values": {}, "defaults": [] },
+                { "op": "update", "match": { "id": "2", "note": null }, "values": { "note": "was null" }, "defaults": [] },
+                { "op": "update", "match": { "id": "4" }, "values": { "name": "four" }, "defaults": [] },
+            ]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied["affected"], 5);
+        assert_eq!(applied["statements"].as_array().unwrap().len(), 5);
+
+        let page: Value = rows(&state, &scratch, "edits", "id").await;
+        assert_eq!(page["total"]["count"], 3);
+        assert_eq!(column(&page, 0, "name"), "uno");
+        assert_eq!(column(&page, 0, "note"), Value::Null);
+        assert_eq!(column(&page, 1, "note"), "was null");
+        assert_eq!(column(&page, 2, "id"), "4");
+        assert_eq!(column(&page, 2, "mood"), "calm");
+        assert!(column(&page, 2, "created").is_string());
+
+        let applied: Value = apply(
+            &state,
+            &scratch,
+            "edits",
+            json!([
+                { "op": "update", "match": { "id": "1" }, "values": { "data": "\\xdeadbeef", "flag": "true", "bit1": "true" } },
+                { "op": "update", "match": { "id": "2" }, "values": { "data": "\\x", "flag": "false", "bit1": "\\x00" }, "defaults": ["mood"] },
+            ]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied["affected"], 2);
+        let page: Value = rows(&state, &scratch, "edits", "id").await;
+        assert_eq!(column(&page, 0, "data"), "\\xdeadbeef");
+        assert_eq!(column(&page, 0, "flag"), "true");
+        assert_eq!(column(&page, 0, "bit1"), "\\x01");
+        assert_eq!(column(&page, 1, "data"), "\\x");
+        assert_eq!(column(&page, 1, "flag"), "false");
+        assert_eq!(column(&page, 1, "bit1"), "\\x00");
+
+        let applied: Value = apply(
+            &state,
+            &scratch,
+            "logs",
+            json!([
+                { "op": "update", "match": { "msg": "a", "doc": "{\"x\": 1}", "n": "1", "ratio": "0.1" }, "values": { "n": "10" } },
+            ]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied["affected"], 1);
+
+        let err: String = apply(
+            &state,
+            &scratch,
+            "logs",
+            json!([
+                { "op": "update", "match": { "msg": "a", "doc": "{\"x\": 1}", "n": "10", "ratio": "0.1" }, "values": { "n": "99" } },
+                { "op": "delete", "match": { "msg": "dup", "doc": null, "n": "2", "ratio": null } },
+            ]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Change 2 matched 2 rows");
+        let page: Value = rows(&state, &scratch, "logs", "msg").await;
+        assert_eq!(page["rows"][0], json!(["a", "{\"x\": 1}", "10", "0.1"]));
+        assert_eq!(page["total"]["count"], 3);
+
+        let err: String = apply(
+            &state,
+            &scratch,
+            "edits",
+            json!([{ "op": "update", "match": { "id": "99" }, "values": { "name": "x" } }]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Change 1 matched 0 rows");
+
+        let err: String = apply(
+            &state,
+            &scratch,
+            "edits",
+            json!([
+                { "op": "update", "match": { "id": "1" }, "values": { "name": "kept?" } },
+                { "op": "update", "match": { "id": "2" }, "values": { "nope": "x" } },
+            ]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Change 2: Unknown column: nope");
+
+        let err: String = apply(
+            &state,
+            &scratch,
+            "edits",
+            json!([
+                { "op": "update", "match": { "id": "1" }, "values": { "name": "kept?" } },
+                { "op": "insert", "values": { "id": "2", "name": "again" } },
+            ]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.starts_with("Change 2: Duplicate entry '2' for key"),
+            "{}",
+            err
+        );
+        let err: String = apply(
+            &state,
+            &scratch,
+            "edits",
+            json!([{ "op": "update", "match": { "id": "1" }, "values": { "label": "toolong" } }]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Change 1: Data too long for column 'label' at row 1");
+        let page: Value = rows(&state, &scratch, "edits", "id").await;
+        assert_eq!(column(&page, 0, "name"), "uno");
+
+        let applied: Value = apply(
+            &state,
+            &scratch,
+            "bare",
+            json!([{ "op": "insert", "values": {}, "defaults": [] }]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied["affected"], 1);
+        let table: String = format!("`{}`.`{}`", scratch.database, scratch.name("bare"));
+        assert_eq!(
+            applied["statements"],
+            json!([format!("INSERT INTO {table} () VALUES ()")])
+        );
+
+        let preview: Value = apply(
+            &state,
+            &scratch,
+            "edits",
+            json!([
+                { "op": "update", "match": { "id": "1" }, "values": { "name": "it's \\ back", "note": null, "flag": "true" } },
+                { "op": "insert", "values": { "id": "5", "name": "five", "data": "\\x00ff", "bit1": "false" }, "defaults": ["mood"] },
+                { "op": "delete", "match": { "id": "2" } },
+            ]),
+            true,
+        )
+        .await
+        .unwrap();
+        let table: String = format!("`{}`.`{}`", scratch.database, scratch.name("edits"));
+        assert_eq!(
+            preview,
+            json!({
+                "affected": null,
+                "statements": [
+                    format!("UPDATE {table} SET `name` = 'it''s \\\\ back', `note` = NULL, `flag` = 1 WHERE `id` = 1"),
+                    format!("INSERT INTO {table} (`id`, `name`, `bit1`, `data`, `mood`) VALUES (5, 'five', 0, X'00ff', DEFAULT)"),
+                    format!("DELETE FROM {table} WHERE `id` = 2"),
+                ],
+            })
+        );
+        let preview: Value = apply(
+            &state,
+            &scratch,
+            "logs",
+            json!([{ "op": "delete", "match": { "msg": "dup", "doc": null, "n": "2", "ratio": "0.5" } }]),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            preview["statements"][0],
+            format!(
+                "DELETE FROM `{}`.`{}` WHERE `msg` = 'dup' AND CAST(`doc` AS CHAR) IS NULL AND `n` = 2 AND CAST(`ratio` AS CHAR) = '0.5'",
+                scratch.database,
+                scratch.name("logs")
+            )
+        );
+        let page: Value = rows(&state, &scratch, "edits", "id").await;
+        assert_eq!(column(&page, 0, "name"), "uno");
+        assert_eq!(page["total"]["count"], 3);
+    })
+    .await;
+}
+
+both!(read_only);
+async fn read_only(server: Server) {
+    with_scratch(server, SETUP_SQL, |server, scratch| async move {
+        fill_items(&server, &scratch).await;
+        let state: State = State::default();
+        let mut params: Value = connect_params(&server, &scratch.database, "prefer");
+        params["read_only"] = json!(true);
+        call(&state, "connect", params).await.expect("connect");
+        let db: &str = &scratch.database;
+        let items: String = format!("`{}`", scratch.name("items"));
+
+        let err: String = apply(
+            &state,
+            &scratch,
+            "items",
+            json!([{ "op": "delete", "match": { "id": "1" } }]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "This connection is read-only");
+
+        let preview: Value = apply(
+            &state,
+            &scratch,
+            "items",
+            json!([{ "op": "delete", "match": { "id": "1" } }]),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(preview["statements"].as_array().unwrap().len(), 1);
+
+        for session in [Some("a"), None] {
+            for statement in [
+                format!("INSERT INTO {items} VALUES (100, 'nope')"),
+                format!("CREATE TABLE `{}` (id int)", scratch.name("nope")),
+            ] {
+                let err: String = execute(&state, db, session, &statement, 10)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    err.starts_with("Cannot execute statement in a READ ONLY transaction"),
+                    "{}",
+                    err
+                );
+            }
+
+            let select: Value = execute(
+                &state,
+                db,
+                session,
+                &format!("SELECT COUNT(*) FROM {items}"),
+                10,
+            )
+            .await
+            .unwrap();
+            assert_eq!(select["rows"], json!([["25"]]));
+        }
+
+        let page: Value = call(&state, "browse", browse(&scratch, "items", json!({})))
+            .await
+            .unwrap();
+        assert_eq!(page["total"]["count"], 25);
+    })
+    .await;
 }

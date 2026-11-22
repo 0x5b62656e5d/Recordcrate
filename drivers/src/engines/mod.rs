@@ -176,7 +176,7 @@ impl Session {
 
     pub async fn apply(&self, params: Apply) -> Result<Applied, Error> {
         match self {
-            Session::Mysql(_) => Err("MySQL row editing isn't supported yet".into()),
+            Session::Mysql(session) => session.apply(params).await,
             Session::Postgres(session) => session.apply(params).await,
             Session::Redis(_) => Err("Redis key editing isn't supported yet".into()),
             Session::Sqlite(session) => session.apply(params).await,

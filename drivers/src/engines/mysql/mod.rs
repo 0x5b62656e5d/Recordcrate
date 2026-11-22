@@ -1,12 +1,13 @@
 pub mod tls;
 
 use crate::Error;
+use crate::engines::changes::{self, Dialect, Write};
 use crate::engines::queries::{CANCELLED, Queries};
 use crate::engines::{
-    Column, Connected, Editing, Named, Object, Outcome, Page, Reference, TlsMode, Total, hex,
-    keyword, offset, order_by, required, tls_mode, where_clause,
+    Applied, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, Reference,
+    TlsMode, Total, hex, keyword, offset, order_by, required, tls_mode, unhex, where_clause,
 };
-use crate::params::{Browse, Connect, Execute, Objects};
+use crate::params::{Apply, Browse, Connect, Execute, Objects};
 use mysql_async::consts::{ColumnFlags, ColumnType, StatusFlags};
 use mysql_async::prelude::Queryable;
 use mysql_async::{
@@ -71,6 +72,16 @@ const PRIMARY_KEY_SQL: &str = "SELECT COLUMN_NAME FROM information_schema.STATIS
 const JSON_CHECKS_SQL: &str = "SELECT CONSTRAINT_NAME, CHECK_CLAUSE \
     FROM information_schema.CHECK_CONSTRAINTS \
     WHERE CONSTRAINT_SCHEMA = ? AND TABLE_NAME = ? AND LEVEL = 'Column'";
+
+const DIALECT: Dialect = Dialect {
+    default,
+    default_values: "() VALUES ()",
+    literal,
+    omits_defaults: false,
+    placeholder,
+    quote,
+    target,
+};
 
 type Key = (String, Option<String>);
 
@@ -267,6 +278,52 @@ impl Session {
         })
     }
 
+    pub async fn apply(&self, params: Apply) -> Result<Applied, Error> {
+        if self.read_only && !params.preview {
+            return Err(READ_ONLY.into());
+        }
+
+        let object: &str = required(&params.object, "object")?;
+        let database: &str = &params.database;
+        let link: Arc<Link> = self.link(database, None).await?;
+        let mut conn: MutexGuard<'_, Conn> = link.conn.lock().await;
+
+        relation(&mut conn, database, object).await?;
+        let columns: Vec<Column> = self.columns(&mut conn, database, object).await?;
+        let primary_key: Vec<String> = primary_key(&mut conn, database, object).await?;
+        let table: String = format!("{}.{}", quote(database), quote(object));
+        let writes: Vec<Write> =
+            changes::plan(&table, &columns, &primary_key, &params.changes, &DIALECT)?;
+        let statements: Vec<String> = writes.iter().map(|write| write.preview.clone()).collect();
+        if params.preview {
+            return Ok(Applied {
+                affected: None,
+                statements,
+            });
+        }
+
+        conn.query_drop("START TRANSACTION")
+            .await
+            .map_err(db_error)?;
+        let affected: u64 = match write(&mut conn, &writes, &columns).await {
+            Ok(affected) => affected,
+            Err(err) => {
+                if let Err(rollback) = conn.query_drop("ROLLBACK").await {
+                    log::warn!("Could not roll back changes: {}", rollback);
+                }
+
+                return Err(err);
+            }
+        };
+        conn.query_drop("COMMIT").await.map_err(db_error)?;
+        log::info!("Applied {} changes to {}", writes.len(), table);
+
+        Ok(Applied {
+            affected: Some(affected),
+            statements,
+        })
+    }
+
     pub async fn execute(&self, params: Execute) -> Result<Outcome, Error> {
         self.queries.register(&params.query_id)?;
         let link: Arc<Link> = match self.link(&params.database, params.session.as_deref()).await {
@@ -378,7 +435,12 @@ impl Session {
 
                 Column {
                     editing: Some(Editing {
-                        default: default(self.mariadb, text(row, 4), &string(row, 5), &data_type),
+                        default: expression(
+                            self.mariadb,
+                            text(row, 4),
+                            &string(row, 5),
+                            &data_type,
+                        ),
                         nullable: flag(row, 3),
                         references: references.remove(&name),
                         values: values(&r#type),
@@ -570,6 +632,76 @@ pub async fn primary_key(
     Ok(rows.iter().map(|row| string(row, 0)).collect())
 }
 
+async fn write(conn: &mut Conn, writes: &[Write], columns: &[Column]) -> Result<u64, Error> {
+    let mut affected: u64 = 0;
+    for (index, write) in writes.iter().enumerate() {
+        let number: usize = index + 1;
+        let values: Vec<Value> = write
+            .parameters
+            .iter()
+            .map(|parameter| bound(&parameter.value, &columns[parameter.column]))
+            .collect();
+        conn.exec_drop(write.sql.as_str(), values)
+            .await
+            .map_err(|err| format!("Change {}: {}", number, db_error(err)))?;
+        let count: u64 = conn.affected_rows();
+        if write.checked && count != 1 {
+            return Err(format!("Change {} matched {} rows", number, count).into());
+        }
+        affected += count;
+    }
+
+    Ok(affected)
+}
+
+fn bound(value: &str, column: &Column) -> Value {
+    let bit: bool = column.r#type.to_ascii_lowercase().starts_with("bit");
+    match (column.kind.as_str(), value) {
+        ("boolean", "true") => Value::Int(1),
+        ("boolean", "false") => Value::Int(0),
+        ("bytes", "true") if bit => Value::Int(1),
+        ("bytes", "false") if bit => Value::Int(0),
+        ("bytes", _) => match unhex(value) {
+            Some(bytes) if bit && bytes.len() <= 8 => Value::UInt(
+                bytes
+                    .iter()
+                    .fold(0, |number, byte| (number << 8) | u64::from(*byte)),
+            ),
+            Some(bytes) => Value::Bytes(bytes),
+            None => Value::Bytes(value.as_bytes().to_vec()),
+        },
+        ("integer", _) => match value.parse::<i64>() {
+            Ok(number) => Value::Int(number),
+            Err(_) => Value::Bytes(value.as_bytes().to_vec()),
+        },
+        _ => Value::Bytes(value.as_bytes().to_vec()),
+    }
+}
+
+fn placeholder(_position: usize, _column: &Column, _typed: bool) -> String {
+    "?".to_string()
+}
+
+fn literal(value: &str, column: &Column, _typed: bool) -> String {
+    match bound(value, column) {
+        Value::Int(number) => number.to_string(),
+        Value::UInt(number) => number.to_string(),
+        Value::Bytes(bytes) if column.kind == "bytes" => format!("X'{}'", &hex(&bytes)[2..]),
+        _ => text_literal(value),
+    }
+}
+
+fn target(column: &Column, typed: bool) -> String {
+    match column.kind.as_str() {
+        "float" | "json" if !typed => format!("CAST({} AS CHAR)", quote(&column.name)),
+        _ => quote(&column.name),
+    }
+}
+
+fn default(_column: &Column) -> String {
+    "DEFAULT".to_string()
+}
+
 async fn single(conn: &mut Conn, sql: &str) -> Result<(), Error> {
     let statement: Statement = conn.prep(sql).await.map_err(db_error)?;
 
@@ -685,7 +817,7 @@ fn describe(column: &mysql_async::Column) -> Column {
     }
 }
 
-pub fn default(
+pub fn expression(
     mariadb: bool,
     value: Option<String>,
     extra: &str,
@@ -711,7 +843,7 @@ pub fn default(
         return Some(value);
     }
 
-    Some(literal(&value))
+    Some(text_literal(&value))
 }
 
 fn values(column_type: &str) -> Option<Vec<String>> {
@@ -774,7 +906,7 @@ pub fn quote(identifier: &str) -> String {
     format!("`{}`", identifier.replace('`', "``"))
 }
 
-pub fn literal(value: &str) -> String {
+pub fn text_literal(value: &str) -> String {
     format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
 }
 
