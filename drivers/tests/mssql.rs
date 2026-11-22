@@ -1659,7 +1659,14 @@ async fn structure_of_table_and_view() {
         assert_eq!(options["comments"], true);
         assert_eq!(
             options["sections"],
-            json!(["primary_key", "indexes", "foreign_keys", "checks", "triggers"])
+            json!([
+                "columns",
+                "primary_key",
+                "indexes",
+                "foreign_keys",
+                "checks",
+                "triggers"
+            ])
         );
         assert_eq!(
             options["actions"],

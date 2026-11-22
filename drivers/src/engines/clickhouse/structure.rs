@@ -2,7 +2,7 @@ use super::{Session, TYPES, Table, cell, object_kind, quote};
 use crate::Error;
 use crate::engines::structure::{Definition, Field, Index, Options, Size};
 
-const INDEXES_SECTION: &str = "indexes";
+const SECTIONS: [&str; 2] = ["columns", "indexes"];
 pub const INDEX_METHODS: [&str; 5] = ["minmax", "set", "bloom_filter", "ngrambf_v1", "tokenbf_v1"];
 pub const PRIMARY: &str = "primary";
 
@@ -87,7 +87,7 @@ pub async fn inspect(session: &Session, database: &str, object: &str) -> Result<
                 .iter()
                 .map(|method| method.to_string())
                 .collect(),
-            sections: vec![INDEXES_SECTION.to_string()],
+            sections: SECTIONS.iter().map(|section| section.to_string()).collect(),
             types: TYPES.iter().map(|name| name.to_string()).collect(),
         },
         primary_key,

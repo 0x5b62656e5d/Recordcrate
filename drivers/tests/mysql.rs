@@ -378,7 +378,7 @@ async fn not_connected() {
     assert_eq!(err, "Not connected");
 
     let ping: Value = call(&state, "ping", json!({})).await.unwrap();
-    assert_eq!(ping["protocol"], 6);
+    assert_eq!(ping["protocol"], 7);
 }
 
 #[tokio::test]
@@ -1686,7 +1686,14 @@ async fn structure_of_table_and_view(server: Server) {
         assert_eq!(options["comments"], true);
         assert_eq!(
             options["sections"],
-            json!(["primary_key", "indexes", "foreign_keys", "checks", "triggers"])
+            json!([
+                "columns",
+                "primary_key",
+                "indexes",
+                "foreign_keys",
+                "checks",
+                "triggers"
+            ])
         );
         assert_eq!(
             options["actions"],

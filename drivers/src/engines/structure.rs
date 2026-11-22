@@ -13,7 +13,8 @@ pub const ACTIONS: [&str; 5] = [
     "set null",
     "set default",
 ];
-pub const SECTIONS: [&str; 5] = [
+pub const SECTIONS: [&str; 6] = [
+    "columns",
     "primary_key",
     "indexes",
     "foreign_keys",

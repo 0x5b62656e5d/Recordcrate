@@ -979,6 +979,7 @@ async fn structure_of_table_and_view() {
     assert_eq!(
         options["sections"],
         json!([
+            "columns",
             "primary_key",
             "indexes",
             "foreign_keys",
