@@ -394,6 +394,7 @@ enum Tab: Identifiable {
     }
 
     func addFilter(_ condition: String) {
+        if dialect == .mongo { return reload(filter: filter.isEmpty ? condition : "{ $and: [\(filter), \(condition)] }") }
         let current = filter.contains(/(?i)\bor\b/) ? "(\(filter))" : filter
         reload(filter: filter.isEmpty ? condition : "\(current) AND \(condition)")
     }

@@ -93,7 +93,7 @@ struct TabArea: View {
         return HStack {
             Image(systemName: "line.3.horizontal.decrease")
                 .foregroundStyle(tab.filter.isEmpty ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tint))
-            TextField("Filter", text: $tab.filterText, prompt: Text("WHERE …"))
+            TextField("Filter", text: $tab.filterText, prompt: Text(tab.dialect == .mongo ? "{ field: value }" : "WHERE …"))
                 .textFieldStyle(.plain)
                 .font(.system(size: 12, design: .monospaced))
                 .onSubmit { tab.reload(filter: tab.filterText) }
