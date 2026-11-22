@@ -1,14 +1,16 @@
+pub mod alter;
 pub mod http;
+pub mod structure;
 
 use crate::Error;
 use crate::engines::clickhouse::http::{FORMAT, Header, Reader};
 use crate::engines::queries::{CANCELLED, Queries};
-use crate::engines::structure::{self, Field};
+use crate::engines::structure::{Altered, Definition, Field, Token, closing, split, tokens};
 use crate::engines::{
-    Column, Connected, Editing, Named, Object, Outcome, Page, TlsMode, Total, keyword, offset,
-    order_by, required, tls, tls_mode, where_clause,
+    Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, TlsMode, Total, keyword,
+    offset, order_by, required, tls, tls_mode, where_clause,
 };
-use crate::params::{Browse, Connect, Execute, Objects};
+use crate::params::{Alter, Browse, Connect, Execute, Objects, Structure};
 use reqwest::{Client, ClientBuilder, Response, Url};
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
@@ -278,6 +280,46 @@ impl Session {
             rows,
             total,
         })
+    }
+
+    pub async fn structure(&self, params: Structure) -> Result<Definition, Error> {
+        let object: &str = required(&params.object, "object")?;
+
+        structure::inspect(self, &params.database, object).await
+    }
+
+    pub async fn alter(&self, params: Alter) -> Result<Altered, Error> {
+        if self.read_only && !params.preview {
+            return Err(READ_ONLY.into());
+        }
+
+        let object: &str = required(&params.object, "object")?;
+        let database: &str = &params.database;
+        let creating: bool = params
+            .changes
+            .first()
+            .is_some_and(|change| change.op == "create_table");
+        let current: Option<Definition> = if creating {
+            None
+        } else {
+            Some(structure::inspect(self, database, object).await?)
+        };
+        let steps: Vec<alter::Step> =
+            alter::plan(database, object, current.as_ref(), &params.changes)?;
+        let statements: Vec<String> = steps.iter().map(|step| step.sql.clone()).collect();
+        if params.preview {
+            return Ok(Altered { statements });
+        }
+
+        alter::run(self, database, &steps).await?;
+        log::info!(
+            "Altered {}.{} with {} statements",
+            database,
+            object,
+            steps.len()
+        );
+
+        Ok(Altered { statements })
     }
 
     pub async fn execute(&self, params: Execute) -> Result<Outcome, Error> {
@@ -578,9 +620,9 @@ pub fn object_kind(engine: &str) -> &'static str {
 
 pub fn key_columns(key: &str) -> Vec<String> {
     let mut key: &str = key.trim();
-    let tokens: Vec<structure::Token> = structure::tokens(key);
-    if tokens.first().is_some_and(|token| token.symbol(key, '('))
-        && structure::closing(key, &tokens, 0) == Some(tokens.len() - 1)
+    let parsed: Vec<Token> = tokens(key);
+    if parsed.first().is_some_and(|token| token.symbol(key, '('))
+        && closing(key, &parsed, 0) == Some(parsed.len() - 1)
     {
         key = key[1..key.len() - 1].trim();
     }
@@ -588,9 +630,9 @@ pub fn key_columns(key: &str) -> Vec<String> {
         return Vec::new();
     }
 
-    structure::split(key)
+    split(key)
         .into_iter()
-        .map(|part| match structure::tokens(part).as_slice() {
+        .map(|part| match tokens(part).as_slice() {
             [token] => token.identifier(part).unwrap_or_else(|| part.to_string()),
             _ => part.to_string(),
         })

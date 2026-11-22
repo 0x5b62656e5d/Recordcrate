@@ -1238,3 +1238,397 @@ async fn result_stream_errors() {
         err
     );
 }
+
+const META_SQL: &[&str] = &[
+    "CREATE TABLE {db}.meta (
+        id UInt64,
+        name String DEFAULT 'none' COMMENT 'the name',
+        note Nullable(String),
+        created DateTime MATERIALIZED now(),
+        INDEX name_idx name TYPE bloom_filter GRANULARITY 1
+    ) ENGINE = MergeTree ORDER BY (id, name) COMMENT 'table comment'",
+    "INSERT INTO {db}.meta (id, name, note) SELECT number, toString(number), NULL FROM numbers(100)",
+    "CREATE VIEW {db}.meta_view AS SELECT id FROM {db}.meta",
+    "CREATE TABLE {db}.edits (
+        id UInt32,
+        name String,
+        flag UInt8 DEFAULT 1,
+        gone String,
+        label Nullable(String)
+    ) ENGINE = MergeTree ORDER BY id",
+    "INSERT INTO {db}.edits (id, name, gone) VALUES (1, 'one', 'x'), (2, 'two', 'y')",
+];
+
+async fn structure(state: &State, scratch: &Scratch, object: &str) -> Value {
+    call(
+        state,
+        "structure",
+        json!({ "database": scratch.database, "schema": null, "object": object }),
+    )
+    .await
+    .unwrap()
+}
+
+async fn alter(
+    state: &State,
+    scratch: &Scratch,
+    object: &str,
+    preview: bool,
+    changes: Value,
+) -> Result<Value, String> {
+    call(
+        state,
+        "alter",
+        json!({
+            "database": scratch.database,
+            "schema": null,
+            "object": object,
+            "preview": preview,
+            "changes": changes,
+        }),
+    )
+    .await
+}
+
+fn field(definition: &Value, name: &str) -> Value {
+    definition["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|column| column["name"] == name)
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+fn names(list: &Value) -> Vec<String> {
+    list.as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn structure_of_table_and_view() {
+    with_scratch(META_SQL, |server, scratch| async move {
+        let state: State = connected(&server, &scratch).await;
+        let table: Value = structure(&state, &scratch, "meta").await;
+        assert_eq!(table["kind"], "table");
+        assert_eq!(table["comment"], "table comment");
+        assert_eq!(
+            table["columns"],
+            json!([
+                { "name": "id", "type": "UInt64", "nullable": false, "default": null, "comment": null },
+                { "name": "name", "type": "String", "nullable": false, "default": "'none'", "comment": "the name" },
+                { "name": "note", "type": "Nullable(String)", "nullable": true, "default": null, "comment": null },
+                { "name": "created", "type": "DateTime", "nullable": false, "default": "MATERIALIZED now()", "comment": null },
+            ])
+        );
+        assert_eq!(table["primary_key"], json!(["id", "name"]));
+        assert_eq!(
+            table["indexes"],
+            json!([
+                { "name": "primary", "columns": ["id", "name"], "unique": false, "primary": true, "method": null, "condition": null },
+                { "name": "name_idx", "columns": ["name"], "unique": false, "primary": false, "method": "bloom_filter", "condition": null },
+            ])
+        );
+        for empty in ["foreign_keys", "checks", "triggers", "referenced_by"] {
+            assert_eq!(table[empty], json!([]), "{}", empty);
+        }
+        let ddl: &str = table["ddl"].as_str().unwrap();
+        println!("ddl: {}", ddl);
+        assert!(ddl.starts_with("CREATE TABLE"), "{}", ddl);
+        assert!(ddl.contains("INDEX name_idx name TYPE bloom_filter GRANULARITY 1"), "{}", ddl);
+        assert!(ddl.contains("COMMENT 'table comment'"), "{}", ddl);
+        assert!(ddl.ends_with(';'), "{}", ddl);
+        println!("size: {}", table["size"]);
+        assert!(table["size"]["data"].as_i64().unwrap() > 0);
+        assert!(table["size"]["indexes"].as_i64().unwrap() > 0);
+        assert!(
+            table["size"]["total"].as_i64().unwrap()
+                >= table["size"]["data"].as_i64().unwrap()
+                    + table["size"]["indexes"].as_i64().unwrap()
+        );
+        assert_eq!(table["options"]["comments"], true);
+        assert_eq!(table["options"]["actions"], json!([]));
+        assert_eq!(
+            table["options"]["index_methods"],
+            json!(["minmax", "set", "bloom_filter", "ngrambf_v1", "tokenbf_v1"])
+        );
+        assert!(
+            table["options"]["types"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("LowCardinality(String)"))
+        );
+
+        let view: Value = structure(&state, &scratch, "meta_view").await;
+        assert_eq!(view["kind"], "view");
+        assert_eq!(view["primary_key"], json!([]));
+        assert_eq!(view["indexes"], json!([]));
+        assert_eq!(view["size"], Value::Null);
+        assert!(view["ddl"].as_str().unwrap().starts_with("CREATE VIEW"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn alter_every_op() {
+    with_scratch(META_SQL, |server, scratch| async move {
+        let state: State = connected(&server, &scratch).await;
+        let changes: Value = json!([
+            { "op": "add_column", "column": { "name": "extra", "type": "String", "nullable": true, "default": "'x'", "comment": "added" } },
+            { "op": "add_column", "column": { "name": "tags", "type": "Array(String)", "nullable": true, "default": null, "comment": null } },
+            { "op": "alter_column", "name": "name", "rename": "title", "type": "LowCardinality(String)", "nullable": null, "default": "'untitled'", "comment": "the title" },
+            { "op": "alter_column", "name": "label", "rename": null, "type": null, "nullable": false, "default": "''", "comment": null },
+            { "op": "alter_column", "name": "flag", "rename": null, "type": null, "nullable": null, "default": "", "comment": null },
+            { "op": "drop_column", "name": "gone" },
+            { "op": "set_comment", "comment": "edited table" },
+            { "op": "add_index", "index": { "name": "title_idx", "columns": ["title"], "unique": false, "method": "bloom_filter", "condition": null } },
+            { "op": "add_index", "index": { "name": "ngram_idx", "columns": ["lower(title)"], "unique": false, "method": "ngrambf_v1", "condition": null } },
+        ]);
+        let previewed: Value = alter(&state, &scratch, "edits", true, changes.clone())
+            .await
+            .unwrap();
+        let statements: Vec<&str> = previewed["statements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|statement| statement.as_str().unwrap())
+            .collect();
+        println!("{}", statements.join("\n---\n"));
+        assert_eq!(statements.len(), 3);
+        assert!(statements[1].contains("RENAME COLUMN `name` TO `title`"));
+        assert!(statements[0].contains("ADD COLUMN `extra` Nullable(String) DEFAULT 'x' COMMENT 'added'"));
+        assert!(statements[0].contains("ADD COLUMN `tags` Array(String)"));
+        assert!(statements[2].contains("MODIFY COLUMN `label` String DEFAULT ''"));
+        assert!(statements[2].contains("TYPE ngrambf_v1(3, 256, 2, 0) GRANULARITY 1"));
+        let untouched: Value = structure(&state, &scratch, "edits").await;
+        assert_eq!(field(&untouched, "extra"), Value::Null);
+
+        alter(&state, &scratch, "edits", false, changes).await.unwrap();
+        let edited: Value = structure(&state, &scratch, "edits").await;
+        assert_eq!(edited["comment"], "edited table");
+        assert_eq!(
+            field(&edited, "extra"),
+            json!({ "name": "extra", "type": "Nullable(String)", "nullable": true, "default": "'x'", "comment": "added" })
+        );
+        assert_eq!(field(&edited, "tags")["type"], "Array(String)");
+        assert_eq!(
+            field(&edited, "title"),
+            json!({ "name": "title", "type": "LowCardinality(String)", "nullable": false, "default": "'untitled'", "comment": "the title" })
+        );
+        assert_eq!(field(&edited, "name"), Value::Null);
+        assert_eq!(field(&edited, "label")["type"], "String");
+        assert_eq!(field(&edited, "label")["nullable"], false);
+        assert_eq!(field(&edited, "flag")["default"], Value::Null);
+        assert_eq!(field(&edited, "gone"), Value::Null);
+        assert_eq!(names(&edited["indexes"]), vec!["primary", "ngram_idx", "title_idx"]);
+        let ngram: &Value = &edited["indexes"][1];
+        assert_eq!(ngram["columns"], json!(["lower(title)"]));
+        assert_eq!(ngram["method"], "ngrambf_v1");
+
+        alter(
+            &state,
+            &scratch,
+            "edits",
+            false,
+            json!([
+                { "op": "alter_column", "name": "label", "rename": null, "type": null, "nullable": true, "default": null, "comment": "" },
+                { "op": "drop_index", "name": "ngram_idx" },
+            ]),
+        )
+        .await
+        .unwrap();
+        let toggled: Value = structure(&state, &scratch, "edits").await;
+        assert_eq!(field(&toggled, "label")["type"], "Nullable(String)");
+        assert_eq!(names(&toggled["indexes"]), vec!["primary", "title_idx"]);
+
+        for (change, expected) in [
+            (json!({ "op": "set_primary_key", "columns": ["title"] }), "Change 1: ClickHouse can't change a table's primary key"),
+            (json!({ "op": "drop_index", "name": "primary" }), "Change 1: ClickHouse can't change a table's primary key"),
+            (json!({ "op": "add_foreign_key", "foreign_key": { "name": "fk", "columns": ["id"], "references": { "schema": null, "table": "meta", "columns": ["id"] }, "on_update": "no action", "on_delete": "cascade" } }), "Change 1: ClickHouse has no foreign keys"),
+            (json!({ "op": "drop_foreign_key", "name": "fk" }), "Change 1: ClickHouse has no foreign keys"),
+            (json!({ "op": "add_check", "check": { "name": "c", "expression": "id > 0" } }), "Change 1: ClickHouse check constraints aren't supported"),
+            (json!({ "op": "drop_trigger", "name": "t" }), "Change 1: ClickHouse has no triggers"),
+            (json!({ "op": "add_index", "index": { "name": "u", "columns": ["id"], "unique": true, "method": null, "condition": null } }), "Change 1: ClickHouse indexes can't be unique"),
+            (json!({ "op": "add_column", "column": { "name": "bad", "type": "String; DROP TABLE meta", "nullable": false, "default": null, "comment": null } }), "Change 1: Invalid type: String; DROP TABLE meta"),
+        ] {
+            let err: String = alter(&state, &scratch, "edits", false, json!([change]))
+                .await
+                .unwrap_err();
+            assert_eq!(err, expected);
+        }
+
+        let err: String = alter(
+            &state,
+            &scratch,
+            "edits",
+            false,
+            json!([
+                { "op": "add_column", "column": { "name": "z", "type": "UInt8", "nullable": false, "default": null, "comment": null } },
+                { "op": "alter_column", "name": "title", "rename": "heading", "type": null, "nullable": null, "default": null, "comment": null },
+                { "op": "alter_column", "name": "z", "rename": null, "type": "NotAType", "nullable": null, "default": null, "comment": null },
+            ]),
+        )
+        .await
+        .unwrap_err();
+        println!("partial: {}", err);
+        assert!(err.starts_with("Change 3: Code: 50."), "{}", err);
+        assert!(err.ends_with("(changes 1, 2 already applied)"), "{}", err);
+        let partial: Value = structure(&state, &scratch, "edits").await;
+        assert_eq!(field(&partial, "z")["type"], "UInt8");
+        assert_eq!(field(&partial, "heading")["type"], "LowCardinality(String)");
+
+        let truncated: Value = alter(&state, &scratch, "edits", false, json!([{ "op": "truncate_table" }]))
+            .await
+            .unwrap();
+        assert_eq!(
+            truncated["statements"],
+            json!([format!("TRUNCATE TABLE `{}`.`edits`", scratch.database)])
+        );
+        let empty: Value = call(&state, "browse", browse(&scratch, "edits", json!({})))
+            .await
+            .unwrap();
+        assert_eq!(empty["rows"], json!([]));
+
+        let created: Value = alter(
+            &state,
+            &scratch,
+            "fresh",
+            false,
+            json!([{
+                "op": "create_table",
+                "columns": [
+                    { "name": "id", "type": "INTEGER", "nullable": false, "default": null, "comment": null },
+                    { "name": "body", "type": "String", "nullable": true, "default": null, "comment": "text" },
+                ],
+                "primary_key": ["id"],
+            }]),
+        )
+        .await
+        .unwrap();
+        println!("{}", created["statements"][0].as_str().unwrap());
+        let fresh: Value = structure(&state, &scratch, "fresh").await;
+        assert_eq!(fresh["primary_key"], json!(["id"]));
+        assert_eq!(field(&fresh, "body")["type"], "Nullable(String)");
+        assert_eq!(field(&fresh, "body")["comment"], "text");
+
+        alter(
+            &state,
+            &scratch,
+            "keyless",
+            false,
+            json!([{ "op": "create_table", "columns": [{ "name": "x", "type": "UInt8", "nullable": false, "default": null, "comment": null }], "primary_key": [] }]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(structure(&state, &scratch, "keyless").await["primary_key"], json!([]));
+
+        let err: String = alter(
+            &state,
+            &scratch,
+            "fresh",
+            false,
+            json!([{ "op": "drop_table" }, { "op": "truncate_table" }]),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "drop_table must be the only change");
+
+        alter(&state, &scratch, "fresh", false, json!([{ "op": "drop_table" }]))
+            .await
+            .unwrap();
+        let err: String = call(
+            &state,
+            "structure",
+            json!({ "database": scratch.database, "schema": null, "object": "fresh" }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, format!("No such table: {}.fresh", scratch.database));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn read_only() {
+    with_scratch(META_SQL, |server, scratch| async move {
+        let state: State = State::default();
+        let mut params: Value = connect_params(&server, &scratch.database, mode(&server));
+        params["read_only"] = json!(true);
+        call(&state, "connect", params).await.expect("connect");
+        let database: &str = &scratch.database;
+
+        let page: Value = call(&state, "browse", browse(&scratch, "meta", json!({ "limit": 5 })))
+            .await
+            .unwrap();
+        assert_eq!(page["rows"].as_array().unwrap().len(), 5);
+        let selected: Value = execute(&state, database, Some("ro"), "SELECT count() FROM meta", 10)
+            .await
+            .unwrap();
+        assert_eq!(selected["rows"], json!([["100"]]));
+        let shown: Value = execute(&state, database, Some("ro"), "SHOW TABLES", 10)
+            .await
+            .unwrap();
+        assert!(!shown["rows"].as_array().unwrap().is_empty());
+        execute(&state, database, Some("ro"), "SET max_threads = 2", 10)
+            .await
+            .unwrap();
+        call(&state, "structure", json!({ "database": database, "schema": null, "object": "meta" }))
+            .await
+            .unwrap();
+
+        for statement in [
+            "INSERT INTO meta (id) VALUES (999)",
+            "CREATE TABLE nope (x UInt8) ENGINE = Memory",
+            "DROP TABLE meta",
+            "ALTER TABLE meta DELETE WHERE 1",
+        ] {
+            let err: String = execute(&state, database, Some("ro"), statement, 10)
+                .await
+                .unwrap_err();
+            println!("read-only {}: {}", statement, err);
+            assert!(err.starts_with("Code: 164."), "{}: {}", statement, err);
+        }
+
+        execute(
+            &state,
+            database,
+            Some("ro"),
+            "CREATE TEMPORARY TABLE tmp (x UInt8)",
+            10,
+        )
+        .await
+        .expect("ClickHouse allows session temporary tables in read-only mode");
+
+        let change: Value = json!([{ "op": "drop_column", "name": "note" }]);
+        let err: String = alter(&state, &scratch, "meta", false, change.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err, "This connection is read-only");
+        let previewed: Value = alter(&state, &scratch, "meta", true, change).await.unwrap();
+        assert_eq!(
+            previewed["statements"],
+            json!([format!("ALTER TABLE `{}`.`meta`\n    DROP COLUMN `note`", database)])
+        );
+
+        let err: String = call(
+            &state,
+            "apply",
+            json!({ "database": database, "schema": null, "object": "meta", "preview": true, "changes": [] }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "ClickHouse row editing isn't supported");
+
+        let after: String = admin(
+            &server,
+            &format!("SELECT count() FROM `{}`.meta", database),
+        )
+        .await
+        .unwrap();
+        assert_eq!(after.trim(), "100");
+    })
+    .await;
+}
