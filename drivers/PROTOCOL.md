@@ -22,7 +22,7 @@ Errors use JSON-RPC error objects:
 ### `ping`
 
 ```json
-{ "name": "recordcrate-drivers", "version": "0.1.0", "protocol": 5 }
+{ "name": "recordcrate-drivers", "version": "0.1.0", "protocol": 6 }
 ```
 
 ### `describe`
@@ -38,7 +38,9 @@ What the driver can connect to.
       "connection": "network",
       "default_port": 5432,
       "tls": true,
-      "schemas": true
+      "schemas": true,
+      "dialect": "postgres",
+      "features": ["browse", "execute", "cancel", "sessions", "apply", "structure", "alter", "comments", "graph"]
     }
   ]
 }
@@ -47,6 +49,21 @@ What the driver can connect to.
 - `connection` is `"network"` (host, port, user, password, database) or `"file"` (path).
 - `tls` says whether the SSL tab applies.
 - `schemas` says whether a database contains schemas. Without them, objects sit directly under the database.
+- `dialect` names the language the query editor speaks, which picks its highlighting, statement splitting and quoting: `postgres`, `mysql`, `sqlite`, `tsql`, `clickhouse`, `redis`, `mongo` or `partiql`.
+- `features` lists what the engine supports, and the app shows only those parts:
+
+| Feature | Meaning |
+|---|---|
+| `browse` | Tables or keys can be browsed page by page |
+| `execute` | The query editor can run statements |
+| `cancel` | A running statement can be cancelled |
+| `sessions` | Query tabs get their own server sessions |
+| `apply` | Rows can be edited and saved |
+| `structure` | The Structure tab can show a table |
+| `alter` | The Structure tab can change a table |
+| `comments` | Tables and columns take comments |
+| `graph` | The relationship graph is available |
+| `keys` | The database is a key-value store browsed as a whole, without tables |
 
 ### `connect`
 
