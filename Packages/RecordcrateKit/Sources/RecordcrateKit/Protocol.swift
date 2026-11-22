@@ -16,6 +16,7 @@ public nonisolated struct Engine: Codable, Hashable, Identifiable, Sendable {
     public let tls: Bool
     public let schemas: Bool
     public let dialect: Dialect
+    public let types: [String]
     public let features: Set<Feature>
 
     public init(from decoder: any Decoder) throws {
@@ -27,6 +28,7 @@ public nonisolated struct Engine: Codable, Hashable, Identifiable, Sendable {
         tls = try container.decode(Bool.self, forKey: .tls)
         schemas = try container.decode(Bool.self, forKey: .schemas)
         dialect = try container.decode(Dialect.self, forKey: .dialect)
+        types = try container.decodeIfPresent([String].self, forKey: .types) ?? []
         features = Set(try container.decode([String].self, forKey: .features).compactMap(Feature.init))
     }
 

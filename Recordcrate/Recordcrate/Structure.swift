@@ -55,11 +55,6 @@ import RecordcrateKit
         }
     }
 
-    static let newTypes: [Dialect: [String]] = [
-        .postgres: ["bigint", "integer", "smallint", "numeric", "real", "double precision", "boolean", "text", "varchar(255)", "uuid", "date", "timestamp", "timestamptz", "jsonb", "bytea"],
-        .sqlite: ["INTEGER", "REAL", "NUMERIC", "TEXT", "BLOB"],
-        .mysql: ["bigint", "int", "smallint", "tinyint(1)", "decimal(10,2)", "double", "varchar(255)", "text", "char(36)", "date", "datetime", "timestamp", "json", "blob"],
-    ]
     static let newDefaults: [Dialect: [String]] = [
         .postgres: ["now()", "CURRENT_TIMESTAMP", "gen_random_uuid()", "true", "false", "0", "''"],
         .sqlite: ["CURRENT_TIMESTAMP", "0", "1", "''"],
@@ -124,7 +119,7 @@ import RecordcrateKit
     }
 
     var types: [String] {
-        original?.options.types ?? Self.newTypes[engine.dialect] ?? []
+        original?.options.types ?? engine.types
     }
 
     var defaults: [String] {
