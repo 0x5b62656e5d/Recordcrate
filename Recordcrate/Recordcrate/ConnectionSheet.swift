@@ -13,7 +13,7 @@ struct ConnectionSheet: View {
         case failed(String)
     }
 
-    private static let aliases: [String: [String]] = ["mssql": ["mssql", "ms sql", "sql server", "azure"]]
+    private static let aliases: [String: [String]] = ["mssql": ["mssql", "ms sql", "sql server", "azure"], "mongodb": ["mongo", "atlas"]]
 
     let isNew: Bool
 
