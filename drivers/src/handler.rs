@@ -176,7 +176,7 @@ fn describe() -> Value {
             },
             {
                 "id": "mssql",
-                "name": "SQL Server",
+                "name": "Microsoft SQL Server",
                 "connection": "network",
                 "default_port": mssql::DEFAULT_PORT,
                 "tls": true,

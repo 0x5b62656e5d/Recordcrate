@@ -20,7 +20,7 @@ const ENDED_TRANSACTION: &str =
     "The statement ended the read-only transaction, so its changes may have been committed";
 const TRANSACTION_CONTROL: [&str; 2] = ["COMMIT", "ROLLBACK"];
 const TRANSACTION_CONTROL_REFUSED: &str =
-    "Read-only SQL Server connections can't commit or roll back";
+    "Read-only Microsoft SQL Server connections can't commit or roll back";
 
 enum Ending {
     Cancelled,

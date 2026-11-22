@@ -151,7 +151,7 @@ async fn describe() {
                 },
                 {
                     "id": "mssql",
-                    "name": "SQL Server",
+                    "name": "Microsoft SQL Server",
                     "connection": "network",
                     "default_port": 1433,
                     "tls": true,

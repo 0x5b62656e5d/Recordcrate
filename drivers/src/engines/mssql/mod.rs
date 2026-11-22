@@ -180,7 +180,7 @@ impl Session {
         let edition: String = text(row, 1).unwrap_or_default();
         let database: String = text(row, 2).unwrap_or(requested);
         let edition: &str = edition.split(" (").next().unwrap_or_default();
-        let server: String = format!("SQL Server {} {}", version, edition)
+        let server: String = format!("Microsoft SQL Server {} {}", version, edition)
             .trim_end()
             .to_string();
         log::info!("Connected to {} on {}", database, server);

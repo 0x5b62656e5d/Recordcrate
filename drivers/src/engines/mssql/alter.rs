@@ -8,7 +8,8 @@ use crate::engines::structure::{
 };
 use crate::params::Edit;
 
-const IDENTITY_FIXED: &str = "SQL Server can't add or remove IDENTITY on an existing column";
+const IDENTITY_FIXED: &str =
+    "Microsoft SQL Server can't add or remove IDENTITY on an existing column";
 
 pub struct Step {
     pub change: usize,

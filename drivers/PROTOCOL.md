@@ -89,7 +89,7 @@ Fields an engine doesn't use are ignored. `tls` may be omitted, which means `dis
 
 `read_only: true` makes the driver refuse every write, enforced as close to the server as the engine allows, so it holds for query tabs too. `apply` fails with `"This connection is read-only"`.
 
-SQL Server has no read-only session. There `read_only` refuses `apply` and `alter`, rejects `COMMIT` and `ROLLBACK`, and runs each `execute` inside a transaction that is always rolled back, failing if a statement ended that transaction early. Dynamic SQL, procedures and non-transactional commands can still write, so on SQL Server it is a safeguard, not a guarantee.
+Microsoft SQL Server has no read-only session. There `read_only` refuses `apply` and `alter`, rejects `COMMIT` and `ROLLBACK`, and runs each `execute` inside a transaction that is always rolled back, failing if a statement ended that transaction early. Dynamic SQL, procedures and non-transactional commands can still write, so on Microsoft SQL Server it is a safeguard, not a guarantee.
 
 TLS modes:
 
@@ -103,7 +103,7 @@ TLS modes:
 
 `server_name`, when set, replaces `host` for the certificate check and for SNI. The app sets it to the real database host when it connects through an SSH tunnel, where `host` is `127.0.0.1`. Engines that can't do this return an error for `verify-full` with a `server_name` instead of silently checking the wrong name.
 
-SQL Server can't check a certificate's chain without also checking its name, so its `verify-ca` behaves like `verify-full`. Its `disable` turns encryption off entirely, which only works when the server allows it.
+Microsoft SQL Server can't check a certificate's chain without also checking its name, so its `verify-ca` behaves like `verify-full`. Its `disable` turns encryption off entirely, which only works when the server allows it.
 
 Result:
 
@@ -275,7 +275,7 @@ A key-value reply becomes rows: a list is one row per item in a `value` column, 
 
 Params `{ "query_id": "9F2D…" }`, result `{}`. Stops that `execute` if it is still running; its response is then the error `"Query cancelled"`. Cancelling something that already finished does nothing. Engines that can't cancel return an error.
 
-SQL Server cancels with a TDS attention, after which its client library can't reuse the connection, so the driver closes it and the session's next statement reconnects. The session loses its temporary tables, `SET` options and open transaction. A result cut off at `limit` is read to the end inside a transaction, and otherwise for up to a second before it is cancelled the same way.
+Microsoft SQL Server cancels with a TDS attention, after which its client library can't reuse the connection, so the driver closes it and the session's next statement reconnects. The session loses its temporary tables, `SET` options and open transaction. A result cut off at `limit` is read to the end inside a transaction, and otherwise for up to a second before it is cancelled the same way.
 
 ### `end_session`
 
@@ -363,7 +363,7 @@ Changes a table's structure in one go, in the order given. With `"preview": true
 - MySQL and MariaDB can't roll back DDL, so they put every change except trigger drops into one `ALTER TABLE` statement, which InnoDB applies as a whole. Trigger drops run after it, and if one fails the error also says what already applied, e.g. `"Change 3: … (changes 1, 2 already applied)"`.
 - CockroachDB commits schema changes outside the surrounding transaction, so it runs the statements one by one. If one fails, the error says what already applied, as for MySQL. It changes a primary key with `ALTER PRIMARY KEY`, which keeps the old key as a unique index, and can't drop one, since every CockroachDB table has a primary key.
 - ClickHouse can't roll back DDL either. It puts column changes into one `ALTER TABLE`, except renames, which run as statements of their own because ClickHouse won't rename and change a column at once; an error says what already applied, as for MySQL. Nullability is part of a ClickHouse type, so `nullable` wraps or unwraps `Nullable(…)`. An index's single `columns` entry is its expression and `method` its type. ClickHouse has no foreign keys, checks or triggers, can't change a primary key, and `create_table` makes a `MergeTree` ordered by the primary key.
-- SQL Server runs everything in one transaction. Defaults are named constraints: changing or dropping one drops the existing constraint by its real name, and new ones are named `DF_<table>_<column>`. A new nullable column with a default fills existing rows. An identity column reports its default as `IDENTITY(seed,increment)`; it can be given when a column is created but not added to or removed from an existing one. Comments are `MS_Description` extended properties.
+- Microsoft SQL Server runs everything in one transaction. Defaults are named constraints: changing or dropping one drops the existing constraint by its real name, and new ones are named `DF_<table>_<column>`. A new nullable column with a default fills existing rows. An identity column reports its default as `IDENTITY(seed,increment)`; it can be given when a column is created but not added to or removed from an existing one. Comments are `MS_Description` extended properties.
 - An error rolls everything back and names the change, e.g. `"Change 2: column \"url\" contains null values"`.
 - A rebuild that fails as a whole, such as on the final foreign key check, names the table instead, e.g. `"Rebuilding file_urls: foreign key check failed: …"`.
 

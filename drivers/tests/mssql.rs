@@ -259,7 +259,7 @@ async fn catalog_and_browse() {
             result["server"]
                 .as_str()
                 .unwrap()
-                .starts_with("SQL Server 1"),
+                .starts_with("Microsoft SQL Server 1"),
             "{}",
             result["server"]
         );
@@ -680,7 +680,12 @@ async fn tls_modes() {
         )
         .await
         .unwrap_or_else(|err| panic!("{} failed: {}", mode, err));
-        assert!(result["server"].as_str().unwrap().starts_with("SQL Server"));
+        assert!(
+            result["server"]
+                .as_str()
+                .unwrap()
+                .starts_with("Microsoft SQL Server")
+        );
         let encrypted: Value = call(
             &state,
             "execute",
@@ -1165,7 +1170,7 @@ async fn read_only() {
             let err: String = execute(&state, &db, Some("a"), statement, 10)
                 .await
                 .unwrap_err();
-            assert_eq!(err, "Read-only SQL Server connections can't commit or roll back");
+            assert_eq!(err, "Read-only Microsoft SQL Server connections can't commit or roll back");
         }
 
         let err: String = execute(
@@ -1880,7 +1885,7 @@ async fn alter_every_op() {
         )
         .await
         .unwrap_err();
-        assert_eq!(err, "Change 1: SQL Server can't add or remove IDENTITY on an existing column");
+        assert_eq!(err, "Change 1: Microsoft SQL Server can't add or remove IDENTITY on an existing column");
         let renamed: Value = alter(
             &state,
             &db,
