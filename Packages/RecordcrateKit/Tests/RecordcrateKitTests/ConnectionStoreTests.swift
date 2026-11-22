@@ -9,6 +9,11 @@ struct ConnectionStoreTests {
         #expect(try store.load().isEmpty)
     }
 
+    @Test(arguments: [("postgres", TLSMode.prefer), ("mysql", .prefer), ("mariadb", .prefer), ("redis", .disable), ("sqlite", .disable)])
+    func picksADefaultTLSMode(engine: String, mode: TLSMode) {
+        #expect(SavedConnection(engine: engine).tls.mode == mode)
+    }
+
     @Test func roundTripsConnections() throws {
         var postgres = SavedConnection(engine: "postgres")
         postgres.name = "local"
