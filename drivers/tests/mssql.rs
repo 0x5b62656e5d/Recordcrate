@@ -1517,3 +1517,586 @@ async fn apply_read_only() {
     })
     .await;
 }
+
+const SHAPES: [&str; 6] = [
+    "CREATE SCHEMA shop",
+    "CREATE TABLE shop.parents (pa int NOT NULL, pb nvarchar(10) NOT NULL, \
+        CONSTRAINT parents_pk PRIMARY KEY (pa, pb)); \
+        INSERT INTO shop.parents VALUES (1, N'x'), (2, N'y'); \
+        CREATE TABLE shop.shapes (a int NOT NULL, b nvarchar(20) NOT NULL, \
+        label nvarchar(40) NOT NULL CONSTRAINT shapes_label_default DEFAULT N'none', \
+        size decimal(10, 2), pa int, pb nvarchar(10), serial int IDENTITY(5, 2) NOT NULL, \
+        doubled AS (a * 2), \
+        CONSTRAINT shapes_pk PRIMARY KEY CLUSTERED (a, b), \
+        CONSTRAINT shapes_size_check CHECK (size >= 0), \
+        CONSTRAINT shapes_parent_fk FOREIGN KEY (pa, pb) REFERENCES shop.parents (pa, pb) \
+            ON UPDATE NO ACTION ON DELETE CASCADE, \
+        CONSTRAINT shapes_b_unique UNIQUE (b)); \
+        INSERT INTO shop.shapes (a, b, label, size, pa, pb) VALUES \
+        (1, N'one', N'first', 1.5, 1, N'x'), (2, N'two', N'second', NULL, 2, N'y'); \
+        CREATE UNIQUE NONCLUSTERED INDEX shapes_label_idx ON shop.shapes (label) WHERE size > 0; \
+        CREATE INDEX shapes_pair_idx ON shop.shapes (pb, pa)",
+    "CREATE TRIGGER shop.shapes_touch ON shop.shapes AFTER INSERT, UPDATE AS SET NOCOUNT ON",
+    "CREATE VIEW shop.shapes_view AS SELECT a, label FROM shop.shapes",
+    "EXEC sys.sp_addextendedproperty @name = N'MS_Description', @value = N'All the shapes', \
+        @level0type = N'SCHEMA', @level0name = N'shop', @level1type = N'TABLE', @level1name = N'shapes'; \
+        EXEC sys.sp_addextendedproperty @name = N'MS_Description', @value = N'What it''s called', \
+        @level0type = N'SCHEMA', @level0name = N'shop', @level1type = N'TABLE', @level1name = N'shapes', \
+        @level2type = N'COLUMN', @level2name = N'label'; \
+        EXEC sys.sp_addextendedproperty @name = N'MS_Description', @value = N'Labels', \
+        @level0type = N'SCHEMA', @level0name = N'shop', @level1type = N'VIEW', @level1name = N'shapes_view'",
+    "CREATE TABLE shop.notes (body nvarchar(max))",
+];
+
+async fn structure(state: &State, database: &str, schema: &str, object: &str) -> Value {
+    call(
+        state,
+        "structure",
+        json!({ "database": database, "schema": schema, "object": object }),
+    )
+    .await
+    .unwrap()
+}
+
+fn names(list: &Value) -> Vec<String> {
+    list.as_array()
+        .expect("list")
+        .iter()
+        .map(|item| item["name"].as_str().expect("name").to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn structure_of_table_and_view() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+    with_scratch(server, &SHAPES, |server, db| async move {
+        let state: State = connected(&server, &db).await;
+        let shape: Value = structure(&state, &db, "shop", "shapes").await;
+        assert_eq!(shape["kind"], "table");
+        assert_eq!(shape["comment"], "All the shapes");
+        assert_eq!(
+            shape["columns"],
+            json!([
+                { "name": "a", "type": "int", "nullable": false, "default": null, "comment": null },
+                { "name": "b", "type": "nvarchar(20)", "nullable": false, "default": null, "comment": null },
+                { "name": "label", "type": "nvarchar(40)", "nullable": false, "default": "N'none'", "comment": "What it's called" },
+                { "name": "size", "type": "decimal(10,2)", "nullable": true, "default": null, "comment": null },
+                { "name": "pa", "type": "int", "nullable": true, "default": null, "comment": null },
+                { "name": "pb", "type": "nvarchar(10)", "nullable": true, "default": null, "comment": null },
+                { "name": "serial", "type": "int", "nullable": false, "default": "IDENTITY(5,2)", "comment": null },
+                { "name": "doubled", "type": "int", "nullable": true, "default": null, "comment": null },
+            ])
+        );
+        assert_eq!(shape["primary_key"], json!(["a", "b"]));
+        assert_eq!(
+            shape["indexes"],
+            json!([
+                { "name": "shapes_pk", "columns": ["a", "b"], "unique": true, "primary": true, "method": "clustered", "condition": null },
+                { "name": "shapes_b_unique", "columns": ["b"], "unique": true, "primary": false, "method": "nonclustered", "condition": null },
+                { "name": "shapes_label_idx", "columns": ["label"], "unique": true, "primary": false, "method": "nonclustered", "condition": "[size]>(0)" },
+                { "name": "shapes_pair_idx", "columns": ["pb", "pa"], "unique": false, "primary": false, "method": "nonclustered", "condition": null },
+            ])
+        );
+        assert_eq!(
+            shape["foreign_keys"],
+            json!([{
+                "name": "shapes_parent_fk",
+                "columns": ["pa", "pb"],
+                "references": { "schema": "shop", "table": "parents", "columns": ["pa", "pb"] },
+                "on_update": "no action",
+                "on_delete": "cascade",
+            }])
+        );
+        assert_eq!(
+            shape["checks"],
+            json!([{ "name": "shapes_size_check", "expression": "[size]>=(0)" }])
+        );
+        let trigger: &Value = &shape["triggers"][0];
+        assert_eq!(shape["triggers"].as_array().unwrap().len(), 1);
+        assert_eq!(trigger["name"], "shapes_touch");
+        assert_eq!(trigger["timing"], "after");
+        assert_eq!(trigger["events"], json!(["insert", "update"]));
+        assert_eq!(trigger["enabled"], true);
+        assert!(trigger["definition"].as_str().unwrap().starts_with("CREATE TRIGGER shop.shapes_touch"));
+
+        let ddl: &str = shape["ddl"].as_str().unwrap();
+        println!("{}", ddl);
+        for part in [
+            "CREATE TABLE [shop].[shapes] (",
+            "[label] nvarchar(40) NOT NULL CONSTRAINT [shapes_label_default] DEFAULT (N'none')",
+            "[serial] int IDENTITY(5,2) NOT NULL",
+            "[doubled] AS ([a]*(2))",
+            "CONSTRAINT [shapes_pk] PRIMARY KEY CLUSTERED ([a], [b])",
+            "CONSTRAINT [shapes_b_unique] UNIQUE NONCLUSTERED ([b])",
+            "CONSTRAINT [shapes_size_check] CHECK ([size]>=(0))",
+            "CONSTRAINT [shapes_parent_fk] FOREIGN KEY ([pa], [pb]) REFERENCES [shop].[parents] ([pa], [pb]) ON UPDATE NO ACTION ON DELETE CASCADE",
+            "CREATE UNIQUE NONCLUSTERED INDEX [shapes_label_idx] ON [shop].[shapes] ([label]) WHERE [size]>(0);",
+            "CREATE NONCLUSTERED INDEX [shapes_pair_idx] ON [shop].[shapes] ([pb], [pa]);",
+            "\nGO\n",
+            "CREATE TRIGGER shop.shapes_touch",
+            "EXEC sys.sp_addextendedproperty @name = N'MS_Description', @value = N'What it''s called', @level0type = N'SCHEMA', @level0name = N'shop', @level1type = N'TABLE', @level1name = N'shapes', @level2type = N'COLUMN', @level2name = N'label';",
+        ] {
+            assert!(ddl.contains(part), "missing {:?} in {}", part, ddl);
+        }
+
+        let size: &Value = &shape["size"];
+        assert!(size["data"].as_i64().unwrap() > 0, "{}", size);
+        assert!(size["indexes"].as_i64().unwrap() > 0, "{}", size);
+        assert_eq!(
+            size["total"].as_i64().unwrap(),
+            size["data"].as_i64().unwrap() + size["indexes"].as_i64().unwrap()
+        );
+
+        let options: &Value = &shape["options"];
+        assert_eq!(options["comments"], true);
+        assert_eq!(
+            options["sections"],
+            json!(["primary_key", "indexes", "foreign_keys", "checks", "triggers"])
+        );
+        assert_eq!(
+            options["actions"],
+            json!(["no action", "cascade", "set null", "set default"])
+        );
+        assert_eq!(options["index_methods"], json!(["clustered", "nonclustered"]));
+        let types: &Vec<Value> = options["types"].as_array().unwrap();
+        for name in ["int", "nvarchar(255)", "datetime2", "uniqueidentifier"] {
+            assert!(types.contains(&json!(name)), "{:?}", types);
+        }
+
+        let parents: Value = structure(&state, &db, "shop", "parents").await;
+        assert_eq!(
+            parents["referenced_by"],
+            json!([{
+                "name": "shapes_parent_fk",
+                "schema": "shop",
+                "table": "shapes",
+                "columns": ["pa", "pb"],
+                "references": ["pa", "pb"],
+                "on_update": "no action",
+                "on_delete": "cascade",
+            }])
+        );
+
+        let view: Value = structure(&state, &db, "shop", "shapes_view").await;
+        assert_eq!(view["kind"], "view");
+        assert_eq!(view["comment"], "Labels");
+        assert_eq!(names(&view["columns"]), ["a", "label"]);
+        assert_eq!(view["primary_key"], json!([]));
+        assert_eq!(view["indexes"], json!([]));
+        assert_eq!(view["size"], Value::Null);
+        assert!(view["ddl"].as_str().unwrap().starts_with("CREATE VIEW shop.shapes_view"));
+
+        let notes: Value = structure(&state, &db, "shop", "notes").await;
+        assert_eq!(notes["primary_key"], json!([]));
+        assert_eq!(notes["indexes"], json!([]));
+        assert_eq!(notes["columns"][0]["type"], "nvarchar(max)");
+
+        let err: String = call(
+            &state,
+            "structure",
+            json!({ "database": db, "schema": "shop", "object": "missing" }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "No such table: shop.missing");
+    })
+    .await;
+}
+
+const GADGETS: [&str; 2] = [
+    "CREATE TABLE dbo.owners (id int PRIMARY KEY, code nvarchar(10) CONSTRAINT owners_code_key UNIQUE); \
+        INSERT INTO dbo.owners VALUES (1, N'a'), (2, N'b'); \
+        CREATE TABLE dbo.gadgets (id int NOT NULL CONSTRAINT gadgets_pk PRIMARY KEY, \
+        name nvarchar(20) NOT NULL, amount int CONSTRAINT gadgets_amount_default DEFAULT 10, \
+        note nvarchar(max) CONSTRAINT gadgets_note_default DEFAULT N'n', owner int, \
+        counter int IDENTITY(1,1)); \
+        INSERT INTO dbo.gadgets (id, name, amount, owner) VALUES (1, N'one', 10, 1), \
+        (2, N'two', 20, 2); \
+        CREATE INDEX gadgets_name_idx ON dbo.gadgets (name)",
+    "CREATE TRIGGER dbo.gadget_touch ON dbo.gadgets AFTER UPDATE AS SET NOCOUNT ON",
+];
+
+async fn alter(
+    state: &State,
+    database: &str,
+    object: &str,
+    changes: Value,
+    preview: bool,
+) -> Result<Value, String> {
+    call(
+        state,
+        "alter",
+        json!({
+            "database": database,
+            "schema": "dbo",
+            "object": object,
+            "preview": preview,
+            "changes": changes,
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn alter_every_op() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+    with_scratch(server, &GADGETS, |server, db| async move {
+        let state: State = connected(&server, &db).await;
+        let table: &str = "[dbo].[gadgets]";
+        let comment = |column: Option<&str>, procedure: &str, value: Option<&str>| {
+            let value: String = value
+                .map(|value| format!(", @value = N'{}'", value))
+                .unwrap_or_default();
+            let column: String = column
+                .map(|column| format!(", @level2type = N'COLUMN', @level2name = N'{}'", column))
+                .unwrap_or_default();
+            format!(
+                "EXEC sys.{procedure} @name = N'MS_Description'{value}, @level0type = N'SCHEMA', \
+                 @level0name = N'dbo', @level1type = N'TABLE', @level1name = N'gadgets'{column}"
+            )
+        };
+
+        let altered: Value = alter(
+            &state,
+            &db,
+            "gadgets",
+            json!([
+                { "op": "add_column", "column": { "name": "size", "type": "bigint", "nullable": true, "default": "0", "comment": "Bytes" } },
+                { "op": "alter_column", "name": "amount", "rename": "price", "type": "bigint", "nullable": false, "default": "1", "comment": "Cost" },
+                { "op": "drop_column", "name": "note" },
+                { "op": "set_primary_key", "columns": ["id", "name"] },
+                { "op": "add_index", "index": { "name": "gadgets_price_idx", "columns": ["price"], "unique": true, "method": "nonclustered", "condition": "[price] > 0" } },
+                { "op": "drop_index", "name": "gadgets_name_idx" },
+                { "op": "add_foreign_key", "foreign_key": { "name": "gadgets_owner_fk", "columns": ["owner"], "references": { "schema": null, "table": "owners", "columns": ["id"] }, "on_update": "no action", "on_delete": "cascade" } },
+                { "op": "add_check", "check": { "name": "price_positive", "expression": "price >= 0" } },
+                { "op": "drop_trigger", "name": "gadget_touch" },
+                { "op": "set_comment", "comment": "Gadgets" },
+            ]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            altered["statements"],
+            json!([
+                format!("ALTER TABLE {table} ADD [size] bigint NULL CONSTRAINT [DF_gadgets_size] DEFAULT 0 WITH VALUES"),
+                comment(Some("size"), "sp_addextendedproperty", Some("Bytes")),
+                format!("EXEC sp_rename N'{table}.[amount]', N'price', N'COLUMN'"),
+                format!("ALTER TABLE {table} DROP CONSTRAINT [gadgets_amount_default]"),
+                format!("ALTER TABLE {table} ALTER COLUMN [price] bigint NOT NULL"),
+                format!("ALTER TABLE {table} ADD CONSTRAINT [gadgets_amount_default] DEFAULT 1 FOR [price]"),
+                comment(Some("price"), "sp_addextendedproperty", Some("Cost")),
+                format!("ALTER TABLE {table} DROP CONSTRAINT [gadgets_note_default]"),
+                format!("ALTER TABLE {table} DROP COLUMN [note]"),
+                format!("ALTER TABLE {table} DROP CONSTRAINT [gadgets_pk]"),
+                format!("ALTER TABLE {table} ADD CONSTRAINT [gadgets_pk] PRIMARY KEY ([id], [name])"),
+                format!("CREATE UNIQUE NONCLUSTERED INDEX [gadgets_price_idx] ON {table} ([price]) WHERE [price] > 0"),
+                format!("DROP INDEX [gadgets_name_idx] ON {table}"),
+                format!("ALTER TABLE {table} ADD CONSTRAINT [gadgets_owner_fk] FOREIGN KEY ([owner]) REFERENCES [dbo].[owners] ([id]) ON UPDATE NO ACTION ON DELETE CASCADE"),
+                format!("ALTER TABLE {table} ADD CONSTRAINT [price_positive] CHECK (price >= 0)"),
+                "DROP TRIGGER [dbo].[gadget_touch]".to_string(),
+                comment(None, "sp_addextendedproperty", Some("Gadgets")),
+            ])
+        );
+
+        let shape: Value = structure(&state, &db, "dbo", "gadgets").await;
+        assert_eq!(names(&shape["columns"]), ["id", "name", "price", "owner", "counter", "size"]);
+        assert_eq!(
+            shape["columns"][2],
+            json!({ "name": "price", "type": "bigint", "nullable": false, "default": "1", "comment": "Cost" })
+        );
+        assert_eq!(shape["columns"][5]["comment"], "Bytes");
+        assert_eq!(shape["columns"][5]["default"], "0");
+        assert_eq!(shape["primary_key"], json!(["id", "name"]));
+        assert_eq!(names(&shape["indexes"]), ["gadgets_pk", "gadgets_price_idx"]);
+        assert_eq!(shape["indexes"][1]["condition"], "[price]>(0)");
+        assert_eq!(shape["foreign_keys"][0]["on_delete"], "cascade");
+        assert_eq!(
+            shape["checks"],
+            json!([{ "name": "price_positive", "expression": "[price]>=(0)" }])
+        );
+        assert_eq!(shape["triggers"], json!([]));
+        assert_eq!(shape["comment"], "Gadgets");
+        let page: Value = rows(&state, &db, "gadgets", "id").await;
+        assert_eq!(column(&page, 0, "price"), "10");
+        assert_eq!(column(&page, 1, "size"), "0");
+
+        let altered: Value = alter(
+            &state,
+            &db,
+            "gadgets",
+            json!([
+                { "op": "drop_index", "name": "gadgets_price_idx" },
+                { "op": "drop_check", "name": "price_positive" },
+                { "op": "alter_column", "name": "price", "rename": null, "type": "int", "nullable": null, "default": null, "comment": "Price" },
+                { "op": "alter_column", "name": "price", "rename": null, "type": null, "nullable": true, "default": "", "comment": "" },
+                { "op": "drop_foreign_key", "name": "gadgets_owner_fk" },
+                { "op": "set_primary_key", "columns": [] },
+                { "op": "set_comment", "comment": "" },
+            ]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            altered["statements"],
+            json!([
+                format!("DROP INDEX [gadgets_price_idx] ON {table}"),
+                format!("ALTER TABLE {table} DROP CONSTRAINT [price_positive]"),
+                format!("ALTER TABLE {table} DROP CONSTRAINT [gadgets_amount_default]"),
+                format!("ALTER TABLE {table} ALTER COLUMN [price] int NOT NULL"),
+                format!("ALTER TABLE {table} ADD CONSTRAINT [gadgets_amount_default] DEFAULT 1 FOR [price]"),
+                comment(Some("price"), "sp_updateextendedproperty", Some("Price")),
+                format!("ALTER TABLE {table} DROP CONSTRAINT [gadgets_amount_default]"),
+                format!("ALTER TABLE {table} ALTER COLUMN [price] int NULL"),
+                comment(Some("price"), "sp_dropextendedproperty", None),
+                format!("ALTER TABLE {table} DROP CONSTRAINT [gadgets_owner_fk]"),
+                format!("ALTER TABLE {table} DROP CONSTRAINT [gadgets_pk]"),
+                comment(None, "sp_dropextendedproperty", None),
+            ])
+        );
+        let shape: Value = structure(&state, &db, "dbo", "gadgets").await;
+        assert_eq!(
+            shape["columns"][2],
+            json!({ "name": "price", "type": "int", "nullable": true, "default": null, "comment": null })
+        );
+        assert_eq!(shape["primary_key"], json!([]));
+        assert_eq!(shape["foreign_keys"], json!([]));
+        assert_eq!(shape["checks"], json!([]));
+        assert_eq!(shape["comment"], Value::Null);
+
+        let err: String = alter(
+            &state,
+            &db,
+            "gadgets",
+            json!([{ "op": "alter_column", "name": "counter", "rename": null, "type": null, "nullable": null, "default": "", "comment": null }]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Change 1: SQL Server can't add or remove IDENTITY on an existing column");
+        let renamed: Value = alter(
+            &state,
+            &db,
+            "gadgets",
+            json!([{ "op": "alter_column", "name": "counter", "rename": "ticket", "type": null, "nullable": null, "default": "IDENTITY(1,1)", "comment": null }]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            renamed["statements"],
+            json!([format!("EXEC sp_rename N'{table}.[counter]', N'ticket', N'COLUMN'")])
+        );
+
+        let altered: Value = alter(
+            &state,
+            &db,
+            "owners",
+            json!([{ "op": "drop_index", "name": "owners_code_key" }]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            altered["statements"],
+            json!(["ALTER TABLE [dbo].[owners] DROP CONSTRAINT [owners_code_key]"])
+        );
+        let owners: Value = structure(&state, &db, "dbo", "owners").await;
+        assert_eq!(owners["indexes"].as_array().unwrap().len(), 1);
+        assert_eq!(owners["indexes"][0]["primary"], true);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn alter_rolls_back() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+    with_scratch(server, &GADGETS, |server, db| async move {
+        let state: State = connected(&server, &db).await;
+        let err: String = alter(
+            &state,
+            &db,
+            "gadgets",
+            json!([
+                { "op": "add_column", "column": { "name": "extra", "type": "nvarchar(10)", "nullable": true, "default": null, "comment": null } },
+                { "op": "alter_column", "name": "owner", "rename": "holder", "type": null, "nullable": null, "default": null, "comment": null },
+                { "op": "add_column", "column": { "name": "required", "type": "int", "nullable": false, "default": null, "comment": null } },
+            ]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.starts_with("Change 3: "), "{}", err);
+        assert!(err.contains("(error 4901)"), "{}", err);
+        let shape: Value = structure(&state, &db, "dbo", "gadgets").await;
+        assert_eq!(
+            names(&shape["columns"]),
+            ["id", "name", "amount", "note", "owner", "counter"]
+        );
+
+        let err: String = alter(
+            &state,
+            &db,
+            "gadgets",
+            json!([{ "op": "alter_column", "name": "missing", "rename": null, "type": null, "nullable": true, "default": null, "comment": null }]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Change 1: No such column: missing");
+
+        for (change, message) in [
+            (
+                json!({ "op": "add_column", "column": { "name": "x", "type": "int; DROP TABLE gadgets", "nullable": true, "default": null, "comment": null } }),
+                "Change 1: Invalid type: int; DROP TABLE gadgets",
+            ),
+            (
+                json!({ "op": "add_foreign_key", "foreign_key": { "name": "fk", "columns": ["owner"], "references": { "schema": null, "table": "owners", "columns": ["id"] }, "on_update": "restrict", "on_delete": "cascade" } }),
+                "Change 1: Invalid action: restrict",
+            ),
+            (
+                json!({ "op": "add_index", "index": { "name": "ix", "columns": ["name"], "unique": false, "method": "hash", "condition": null } }),
+                "Change 1: Unknown index method: hash",
+            ),
+        ] {
+            let err: String = alter(&state, &db, "gadgets", json!([change]), false)
+                .await
+                .unwrap_err();
+            assert_eq!(err, message);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn alter_whole_tables() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+    with_scratch(server, &GADGETS, |server, db| async move {
+        let state: State = connected(&server, &db).await;
+        let created: Value = alter(
+            &state,
+            &db,
+            "fresh",
+            json!([{
+                "op": "create_table",
+                "columns": [
+                    { "name": "id", "type": "int", "nullable": false, "default": "IDENTITY(1,1)", "comment": null },
+                    { "name": "label", "type": "nvarchar(20)", "nullable": true, "default": "N'x'", "comment": "Name" },
+                ],
+                "primary_key": ["id"],
+            }]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            created["statements"],
+            json!([
+                "CREATE TABLE [dbo].[fresh] (\n    [id] int IDENTITY(1,1) NOT NULL,\n    [label] nvarchar(20) NULL CONSTRAINT [DF_fresh_label] DEFAULT N'x',\n    CONSTRAINT [PK_fresh] PRIMARY KEY ([id])\n)",
+                "EXEC sys.sp_addextendedproperty @name = N'MS_Description', @value = N'Name', @level0type = N'SCHEMA', @level0name = N'dbo', @level1type = N'TABLE', @level1name = N'fresh', @level2type = N'COLUMN', @level2name = N'label'",
+            ])
+        );
+        let shape: Value = structure(&state, &db, "dbo", "fresh").await;
+        assert_eq!(shape["columns"][0]["default"], "IDENTITY(1,1)");
+        assert_eq!(shape["columns"][1]["comment"], "Name");
+        assert_eq!(shape["primary_key"], json!(["id"]));
+
+        let err: String = alter(
+            &state,
+            &db,
+            "fresh",
+            json!([{ "op": "truncate_table" }, { "op": "drop_table" }]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "truncate_table must be the only change");
+
+        let truncated: Value = alter(&state, &db, "gadgets", json!([{ "op": "truncate_table" }]), false)
+            .await
+            .unwrap();
+        assert_eq!(truncated["statements"], json!(["TRUNCATE TABLE [dbo].[gadgets]"]));
+        let page: Value = rows(&state, &db, "gadgets", "id").await;
+        assert_eq!(page["rows"], json!([]));
+
+        let dropped: Value = alter(&state, &db, "fresh", json!([{ "op": "drop_table" }]), false)
+            .await
+            .unwrap();
+        assert_eq!(dropped["statements"], json!(["DROP TABLE [dbo].[fresh]"]));
+        let objects: Value = call(&state, "objects", json!({ "database": db, "schema": "dbo" }))
+            .await
+            .unwrap();
+        assert!(!objects.as_array().unwrap().contains(&json!({ "name": "fresh", "kind": "table" })));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn alter_keyless_primary_key() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+    let batches: [&str; 1] = ["CREATE TABLE dbo.loose (id int NOT NULL, note nvarchar(10))"];
+    with_scratch(server, &batches, |server, db| async move {
+        let state: State = connected(&server, &db).await;
+        let altered: Value = alter(
+            &state,
+            &db,
+            "loose",
+            json!([{ "op": "set_primary_key", "columns": ["id"] }]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            altered["statements"],
+            json!(["ALTER TABLE [dbo].[loose] ADD CONSTRAINT [PK_loose] PRIMARY KEY ([id])"])
+        );
+        let shape: Value = structure(&state, &db, "dbo", "loose").await;
+        assert_eq!(shape["primary_key"], json!(["id"]));
+        assert_eq!(shape["indexes"][0]["name"], "PK_loose");
+        assert_eq!(shape["indexes"][0]["method"], "clustered");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn alter_read_only() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+    with_scratch(server, &GADGETS, |server, db| async move {
+        let state: State = State::default();
+        let mut params: Value = connect_params(&server, &db, "require");
+        params["read_only"] = json!(true);
+        call(&state, "connect", params).await.expect("connect");
+        let changes: Value = json!([{ "op": "drop_column", "name": "owner" }]);
+        let err: String = alter(&state, &db, "gadgets", changes.clone(), false)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "This connection is read-only");
+        let preview: Value = alter(&state, &db, "gadgets", changes, true).await.unwrap();
+        assert_eq!(
+            preview["statements"],
+            json!(["ALTER TABLE [dbo].[gadgets] DROP COLUMN [owner]"])
+        );
+        let shape: Value = structure(&state, &db, "dbo", "gadgets").await;
+        assert!(names(&shape["columns"]).contains(&"owner".to_string()));
+    })
+    .await;
+}

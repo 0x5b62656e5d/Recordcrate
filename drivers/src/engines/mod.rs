@@ -211,7 +211,7 @@ impl Session {
     pub async fn structure(&self, params: Structure) -> Result<Definition, Error> {
         match self {
             Session::Clickhouse(session) => session.structure(params).await,
-            Session::Mssql(_) => Err("SQL Server table structure isn't supported yet".into()),
+            Session::Mssql(session) => session.structure(params).await,
             Session::Mysql(session) => session.structure(params).await,
             Session::Postgres(session) => session.structure(params).await,
             Session::Redis(_) => Err("Redis keys have no table structure".into()),
@@ -222,7 +222,7 @@ impl Session {
     pub async fn alter(&self, params: Alter) -> Result<Altered, Error> {
         match self {
             Session::Clickhouse(session) => session.alter(params).await,
-            Session::Mssql(_) => Err("SQL Server table structure isn't supported yet".into()),
+            Session::Mssql(session) => session.alter(params).await,
             Session::Mysql(session) => session.alter(params).await,
             Session::Postgres(session) => session.alter(params).await,
             Session::Redis(_) => Err("Redis keys have no table structure".into()),

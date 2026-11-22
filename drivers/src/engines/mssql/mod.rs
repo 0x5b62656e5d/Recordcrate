@@ -1,15 +1,17 @@
+pub mod alter;
 pub mod apply;
 pub mod execute;
+pub mod structure;
 pub mod values;
 
 use crate::Error;
 use crate::engines::queries::Queries;
-use crate::engines::structure::{Token, closing, tokens};
+use crate::engines::structure::{Altered, Definition, Token, closing, tokens};
 use crate::engines::{
     Applied, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, Reference,
     TlsMode, Total, offset, order_by, required, tls_mode, where_clause,
 };
-use crate::params::{Apply, Browse, Connect, Execute, Objects, Tls};
+use crate::params::{Alter, Apply, Browse, Connect, Execute, Objects, Structure, Tls};
 use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -247,6 +249,65 @@ impl Session {
         let mut client: MutexGuard<'_, Connection> = link.client.lock().await;
         let outcome: Result<Applied, Error> =
             apply::apply(&mut client, schema, object, &params).await;
+
+        link.settle(outcome)
+    }
+
+    pub async fn structure(&self, params: Structure) -> Result<Definition, Error> {
+        let schema: &str = required(&params.schema, "schema")?;
+        let object: &str = required(&params.object, "object")?;
+        let link: Arc<Link> = self.link(&params.database, None).await?;
+        let mut client: MutexGuard<'_, Connection> = link.client.lock().await;
+        let outcome: Result<Definition, Error> = async {
+            let id: i32 = relation(&mut client, schema, object).await?.id;
+            let inspected: structure::Inspected =
+                structure::inspect(&mut client, id, schema, object).await?;
+
+            Ok(inspected.definition)
+        }
+        .await;
+
+        link.settle(outcome)
+    }
+
+    pub async fn alter(&self, params: Alter) -> Result<Altered, Error> {
+        if self.read_only && !params.preview {
+            return Err(READ_ONLY.into());
+        }
+
+        let schema: &str = required(&params.schema, "schema")?;
+        let object: &str = required(&params.object, "object")?;
+        let link: Arc<Link> = self.link(&params.database, None).await?;
+        let mut client: MutexGuard<'_, Connection> = link.client.lock().await;
+        let outcome: Result<Altered, Error> = async {
+            let creating: bool = params
+                .changes
+                .first()
+                .is_some_and(|change| change.op == "create_table");
+            let current: Option<structure::Inspected> = if creating {
+                None
+            } else {
+                let id: i32 = relation(&mut client, schema, object).await?.id;
+                Some(structure::inspect(&mut client, id, schema, object).await?)
+            };
+            let steps: Vec<alter::Step> =
+                alter::plan(schema, object, current.as_ref(), &params.changes)?;
+            let statements: Vec<String> = steps.iter().map(|step| step.sql.clone()).collect();
+            if params.preview {
+                return Ok(Altered { statements });
+            }
+
+            alter::run(&mut client, &steps).await?;
+            log::info!(
+                "Altered {}.{} with {} statements",
+                schema,
+                object,
+                steps.len()
+            );
+
+            Ok(Altered { statements })
+        }
+        .await;
 
         link.settle(outcome)
     }
