@@ -113,7 +113,7 @@ impl Session {
 
                 Ok((Session::Mysql(session), connected))
             }
-            "postgres" => {
+            "postgres" | "cockroachdb" => {
                 let (session, connected) = postgres::Session::connect(params).await?;
 
                 Ok((Session::Postgres(session), connected))

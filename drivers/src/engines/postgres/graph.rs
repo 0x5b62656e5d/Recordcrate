@@ -8,8 +8,9 @@ use tokio_postgres::{Client, Row};
 
 const NODES_SQL: &str = "SELECT c.oid, n.nspname, c.relname, c.relkind IN ('v', 'm') \
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-    WHERE c.relkind IN ('r', 'p', 'f', 'v', 'm') AND NOT c.relispartition \
-    AND left(n.nspname, 3) <> 'pg_' AND n.nspname <> 'information_schema' \
+    WHERE c.relkind IN ('r', 'p', 'f', 'v', 'm') AND NOT coalesce(c.relispartition, false) \
+    AND left(n.nspname, 3) <> 'pg_' \
+    AND n.nspname NOT IN ('information_schema', 'crdb_internal') \
     AND ($1::text IS NULL OR n.nspname = $1::text)";
 
 const ATTRIBUTES_SQL: &str = "SELECT a.attrelid, a.attname, \
@@ -19,8 +20,9 @@ const ATTRIBUTES_SQL: &str = "SELECT a.attrelid, a.attname, \
     JOIN pg_class c ON c.oid = a.attrelid \
     JOIN pg_namespace n ON n.oid = c.relnamespace \
     LEFT JOIN pg_index p ON p.indrelid = a.attrelid AND p.indisprimary \
-    WHERE c.relkind IN ('r', 'p', 'f', 'v', 'm') AND NOT c.relispartition \
-    AND left(n.nspname, 3) <> 'pg_' AND n.nspname <> 'information_schema' \
+    WHERE c.relkind IN ('r', 'p', 'f', 'v', 'm') AND NOT coalesce(c.relispartition, false) \
+    AND left(n.nspname, 3) <> 'pg_' \
+    AND n.nspname NOT IN ('information_schema', 'crdb_internal') \
     AND ($1::text IS NULL OR n.nspname = $1::text) \
     AND a.attnum > 0 AND NOT a.attisdropped \
     ORDER BY a.attrelid, a.attnum";
@@ -32,7 +34,8 @@ const KEYS_SQL: &str = "SELECT n.nspname, c.relname, \
     JOIN pg_class c ON c.oid = i.indrelid \
     JOIN pg_namespace n ON n.oid = c.relnamespace \
     WHERE i.indisunique AND i.indpred IS NULL AND NOT 0 = ANY(i.indkey) \
-    AND left(n.nspname, 3) <> 'pg_' AND n.nspname <> 'information_schema' \
+    AND left(n.nspname, 3) <> 'pg_' \
+    AND n.nspname NOT IN ('information_schema', 'crdb_internal') \
     AND ($1::text IS NULL OR n.nspname = $1::text)";
 
 const EDGES_SQL: &str = "SELECT c.conname, sn.nspname, sc.relname, \
@@ -47,8 +50,9 @@ const EDGES_SQL: &str = "SELECT c.conname, sn.nspname, sc.relname, \
     JOIN pg_namespace sn ON sn.oid = sc.relnamespace \
     JOIN pg_class rc ON rc.oid = c.confrelid \
     JOIN pg_namespace rn ON rn.oid = rc.relnamespace \
-    WHERE c.contype = 'f' AND c.conparentid = 0 AND NOT sc.relispartition \
-    AND left(sn.nspname, 3) <> 'pg_' AND sn.nspname <> 'information_schema' \
+    WHERE c.contype = 'f' AND c.conparentid = 0 AND NOT coalesce(sc.relispartition, false) \
+    AND left(sn.nspname, 3) <> 'pg_' \
+    AND sn.nspname NOT IN ('information_schema', 'crdb_internal') \
     AND ($1::text IS NULL OR sn.nspname = $1::text)";
 
 pub async fn inspect(client: &Client, schema: Option<&str>) -> Result<Diagram, Error> {

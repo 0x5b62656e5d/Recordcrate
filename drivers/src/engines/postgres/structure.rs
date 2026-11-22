@@ -54,7 +54,8 @@ const FIELDS_SQL: &str = "SELECT a.attname, format_type(a.atttypid, a.atttypmod)
     WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped \
     ORDER BY a.attnum";
 
-const INDEXES_SQL: &str = "SELECT ic.relname, i.indisunique, i.indisprimary, am.amname, \
+const INDEXES_SQL: &str = "SELECT ic.relname, i.indisunique, i.indisprimary, \
+    CASE am.amname WHEN 'prefix' THEN 'btree' WHEN 'inverted' THEN 'gin' ELSE am.amname::text END, \
     pg_get_expr(i.indpred, i.indrelid, true), \
     ARRAY(SELECT CASE WHEN i.indkey[k.n - 1] = 0 \
             THEN pg_get_indexdef(i.indexrelid, k.n, true) ELSE a.attname::text END \
@@ -98,7 +99,7 @@ const REFERENCED_BY_SQL: &str = "SELECT c.conname, tn.nspname, tc.relname, \
 const CHECKS_SQL: &str = "SELECT conname, pg_get_constraintdef(oid, true) FROM pg_constraint \
     WHERE conrelid = $1 AND contype = 'c' ORDER BY conname";
 
-const TRIGGERS_SQL: &str = "SELECT tgname, tgtype::int, tgenabled <> 'D', \
+const TRIGGERS_SQL: &str = "SELECT tgname, tgtype::int4, tgenabled <> 'D', \
     pg_get_triggerdef(oid, true) FROM pg_trigger \
     WHERE tgrelid = $1 AND NOT tgisinternal ORDER BY tgname";
 
@@ -111,10 +112,13 @@ const TYPES_SQL: &str = "SELECT CASE WHEN n.nspname = 'public' THEN quote_ident(
     ELSE quote_ident(n.nspname) || '.' || quote_ident(t.typname) END \
     FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \
     WHERE t.typtype IN ('e', 'd') \
-    AND left(n.nspname, 3) <> 'pg_' AND n.nspname <> 'information_schema' \
+    AND left(n.nspname, 3) <> 'pg_' \
+    AND n.nspname NOT IN ('information_schema', 'crdb_internal') \
     ORDER BY 1";
 
-const METHODS_SQL: &str = "SELECT amname::text FROM pg_am WHERE amtype = 'i' ORDER BY amname";
+const METHODS_SQL: &str = "SELECT \
+    CASE amname WHEN 'prefix' THEN 'btree' WHEN 'inverted' THEN 'gin' ELSE amname::text END \
+    FROM pg_am WHERE amtype = 'i' ORDER BY 1";
 
 pub struct Inspected {
     pub constraints: Vec<(String, String)>,
@@ -134,13 +138,16 @@ pub async fn inspect(
     let relkind: String = relation.get(0);
     let comment: Option<String> = relation.get(1);
     let view: Option<String> = relation.get(5);
-    let size: Option<Size> = match relkind.as_str() {
-        "v" => None,
-        _ => Some(Size {
-            data: relation.get(2),
-            indexes: relation.get(3),
-            total: relation.get(4),
+    let sizes: (Option<i64>, Option<i64>, Option<i64>) =
+        (relation.get(2), relation.get(3), relation.get(4));
+    let size: Option<Size> = match (relkind.as_str(), sizes) {
+        ("v", _) => None,
+        (_, (Some(data), Some(indexes), Some(total))) => Some(Size {
+            data,
+            indexes,
+            total,
         }),
+        _ => None,
     };
 
     let rows: Vec<Row> = query(client, FIELDS_SQL, oid).await?;
@@ -385,9 +392,22 @@ fn unwrap_check(definition: String) -> String {
         return definition;
     }
 
-    match structure::parenthesized(&definition, &tokens, 1) {
-        Some((expression, _)) => expression.to_string(),
-        None => definition,
+    let expression: &str = match structure::parenthesized(&definition, &tokens, 1) {
+        Some((expression, _)) => expression,
+        None => return definition,
+    };
+    let inner: Vec<Token> = structure::tokens(expression);
+    let doubled: bool = inner
+        .first()
+        .is_some_and(|token| token.symbol(expression, '('))
+        && structure::closing(expression, &inner, 0) == Some(inner.len() - 1);
+    if !doubled {
+        return expression.to_string();
+    }
+
+    match structure::parenthesized(expression, &inner, 0) {
+        Some((unwrapped, _)) => unwrapped.to_string(),
+        None => expression.to_string(),
     }
 }
 

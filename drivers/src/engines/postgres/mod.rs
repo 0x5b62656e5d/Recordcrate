@@ -29,25 +29,28 @@ use tokio_postgres::{
 
 const APPLICATION_NAME: &str = "Recordcrate";
 const COCKROACH: &str = "CockroachDB";
+pub const COCKROACH_PORT: u16 = 26257;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const COUNTED_COMMANDS: [&str; 6] = ["COPY", "DELETE", "INSERT", "MERGE", "UPDATE", "WITH"];
 pub const DEFAULT_PORT: u16 = 5432;
 const DEFAULT_SCHEMA: &str = "public";
 const DRAIN_GRACE: Duration = Duration::from_millis(100);
-const EXACT_COUNT_THRESHOLD: f32 = 1_000_000.0;
+const EXACT_COUNT_LIMIT: i64 = 1_000_000;
 const UNKNOWN_TYPE: &str = "unknown";
 
 const DATABASES_SQL: &str =
     "SELECT datname FROM pg_database WHERE NOT datistemplate ORDER BY datname";
 
 const SCHEMAS_SQL: &str = "SELECT nspname FROM pg_namespace \
-    WHERE left(nspname, 3) <> 'pg_' AND nspname <> 'information_schema' \
+    WHERE left(nspname, 3) <> 'pg_' \
+    AND nspname NOT IN ('information_schema', 'crdb_internal') \
     ORDER BY nspname";
 
 const OBJECTS_SQL: &str = "SELECT c.relname, \
     CASE WHEN c.relkind IN ('v', 'm') THEN 'view' ELSE 'table' END \
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-    WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'f', 'v', 'm') AND NOT c.relispartition \
+    WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'f', 'v', 'm') \
+    AND NOT coalesce(c.relispartition, false) \
     ORDER BY c.relname";
 
 const RELATION_SQL: &str = "SELECT c.oid, c.relkind = 'v', c.reltuples \
@@ -81,7 +84,9 @@ const PRIMARY_KEY_SQL: &str = "SELECT a.attname FROM pg_index i \
     WHERE i.indrelid = $1 AND i.indisprimary \
     ORDER BY k.position";
 
-const TYPES_SQL: &str = "SELECT pg_catalog.now() <> pg_catalog.statement_timestamp(), c.n, \
+const TYPES_SQL: &str = "SELECT coalesce( \
+        pg_catalog.current_setting('transaction_status', true) = 'Open', \
+        pg_catalog.now() <> pg_catalog.statement_timestamp()), c.n, \
     pg_catalog.format_type(t.oid, c.typmod), coalesce(b.typname, t.typname), \
     coalesce(b.typcategory, t.typcategory)::text \
     FROM (VALUES $values) AS c(n, oid, typmod) \
@@ -103,7 +108,8 @@ const SIMILAR_SQL: &str = "SELECT n.nspname, c.relname \
     WHERE lower(c.relname) = lower($1::text) AND c.relname::text <> $1::text \
     AND ($2::text IS NULL OR lower(n.nspname) = lower($2::text)) \
     AND c.relkind IN ('r', 'p', 'f', 'v', 'm') \
-    AND left(n.nspname, 3) <> 'pg_' AND n.nspname <> 'information_schema' \
+    AND left(n.nspname, 3) <> 'pg_' \
+    AND n.nspname NOT IN ('information_schema', 'crdb_internal') \
     LIMIT 2";
 
 type Key = (String, Option<String>);
@@ -250,7 +256,7 @@ impl Session {
         let relation: Row = relation(client, schema, object).await?;
         let oid: u32 = relation.get(0);
         let is_view: bool = relation.get(1);
-        let estimate: f32 = relation.get(2);
+        let estimate: Option<f32> = relation.get(2);
 
         let columns: Vec<Column> = columns(client, oid, false).await?;
         let primary_key: Vec<String> = primary_key(client, oid).await?;
@@ -291,22 +297,28 @@ impl Session {
             .map(|row| (0..row.len()).map(|index| row.get(index)).collect())
             .collect();
 
-        let small: bool = estimate < EXACT_COUNT_THRESHOLD;
+        let small: bool = estimate.is_none_or(|estimate| estimate < EXACT_COUNT_LIMIT as f32);
         let total: Option<Total> = match (is_view, small, filter.is_empty()) {
             (true, _, _) | (false, false, false) => None,
             (false, true, _) => {
-                let count: Row = client
-                    .query_one(&format!("SELECT count(*) FROM {}{}", table, filter), &[])
+                let sql: String = format!(
+                    "SELECT count(*) FROM (SELECT 1 FROM {}{} LIMIT $1) AS counted",
+                    table, filter
+                );
+                let count: i64 = client
+                    .query_one(&sql, &[&(EXACT_COUNT_LIMIT + 1)])
                     .await
-                    .map_err(db_error)?;
+                    .map_err(db_error)?
+                    .get(0);
 
-                Some(Total {
-                    count: count.get(0),
-                    exact: true,
-                })
+                if count > EXACT_COUNT_LIMIT {
+                    None
+                } else {
+                    Some(Total { count, exact: true })
+                }
             }
             (false, false, true) => Some(Total {
-                count: estimate as i64,
+                count: estimate.unwrap_or_default() as i64,
                 exact: false,
             }),
         };
