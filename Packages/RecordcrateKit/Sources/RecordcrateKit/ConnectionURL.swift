@@ -10,6 +10,8 @@ public nonisolated struct ConnectionURL: Equatable, Sendable {
     public var path = ""
     public var tlsMode = TLSMode.disable
 
+    private static let mysqlModes: [TLSMode: String] = [.disable: "DISABLED", .prefer: "PREFERRED", .require: "REQUIRED", .verifyCA: "VERIFY_CA", .verifyFull: "VERIFY_IDENTITY"]
+
     public init?(_ string: String) {
         let string = string.trimmingCharacters(in: .whitespacesAndNewlines)
         if string.hasPrefix("/") || string.lowercased().hasPrefix("sqlite://") {
@@ -27,6 +29,11 @@ public nonisolated struct ConnectionURL: Equatable, Sendable {
             database = String(components.path.dropFirst())
             let sslmode = components.queryItems?.first { $0.name == "sslmode" }?.value
             tlsMode = sslmode == "allow" ? .prefer : sslmode.flatMap(TLSMode.init(rawValue:)) ?? .prefer
+        case "mysql", "mariadb":
+            engine = scheme
+            database = String(components.path.dropFirst())
+            let sslmode = components.queryItems?.first { ["ssl-mode", "sslmode"].contains($0.name.lowercased()) }?.value
+            tlsMode = sslmode.flatMap(Self.mysqlMode) ?? .prefer
         case "redis", "rediss":
             engine = "redis"
             database = Int(components.path.dropFirst()).map { "db\($0)" } ?? ""
@@ -63,12 +70,22 @@ public nonisolated struct ConnectionURL: Equatable, Sendable {
         if engine == "redis" {
             components.scheme = [.disable, .prefer].contains(tlsMode) ? "redis" : "rediss"
             if database.hasPrefix("db"), let index = Int(database.dropFirst(2)) { components.path = "/\(index)" }
+        } else if ["mysql", "mariadb"].contains(engine) {
+            components.scheme = engine
+            if !database.isEmpty { components.path = "/" + database }
+            if tlsMode != .prefer { components.queryItems = [URLQueryItem(name: "ssl-mode", value: Self.mysqlModes[tlsMode])] }
         } else {
             components.scheme = engine
             if !database.isEmpty { components.path = "/" + database }
             if tlsMode != .prefer { components.queryItems = [URLQueryItem(name: "sslmode", value: tlsMode.rawValue)] }
         }
         return components.string ?? ""
+    }
+
+    private static func mysqlMode(_ value: String) -> TLSMode? {
+        let value = value.uppercased().replacingOccurrences(of: "-", with: "_")
+        if let mode = mysqlModes.first(where: { $0.value == value })?.key { return mode }
+        return value == "ALLOW" ? .prefer : TLSMode(rawValue: value.lowercased().replacingOccurrences(of: "_", with: "-"))
     }
 }
 

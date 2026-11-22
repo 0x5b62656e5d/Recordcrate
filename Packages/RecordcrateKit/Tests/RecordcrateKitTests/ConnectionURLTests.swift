@@ -45,13 +45,49 @@ struct ConnectionURLTests {
         #expect(plain.tlsMode == .disable)
     }
 
+    @Test(arguments: ["mysql", "mariadb"])
+    func parsesMySQL(scheme: String) throws {
+        let url = try #require(ConnectionURL("\(scheme)://ro%40ot:p%40ss%3Aw%2F0rd@db.example.com:59118/railway?ssl-mode=REQUIRED"))
+
+        #expect(url.engine == scheme)
+        #expect(url.user == "ro@ot")
+        #expect(url.password == "p@ss:w/0rd")
+        #expect(url.host == "db.example.com")
+        #expect(url.port == 59118)
+        #expect(url.database == "railway")
+        #expect(url.tlsMode == .require)
+
+        let bare = try #require(ConnectionURL("\(scheme)://localhost"))
+        #expect(bare.port == nil)
+        #expect(bare.database == "")
+        #expect(bare.tlsMode == .prefer)
+    }
+
+    @Test(arguments: [
+        ("?ssl-mode=DISABLED", TLSMode.disable),
+        ("?ssl-mode=PREFERRED", .prefer),
+        ("?ssl-mode=required", .require),
+        ("?ssl-mode=VERIFY_CA", .verifyCA),
+        ("?ssl-mode=VERIFY_IDENTITY", .verifyFull),
+        ("?sslmode=disable", .disable),
+        ("?sslmode=allow", .prefer),
+        ("?sslmode=require", .require),
+        ("?sslmode=verify-ca", .verifyCA),
+        ("?sslmode=verify-full", .verifyFull),
+        ("?ssl-mode=bogus", .prefer),
+        ("", .prefer),
+    ])
+    func mapsMySQLSSLMode(query: String, mode: TLSMode) throws {
+        #expect(try #require(ConnectionURL("mysql://localhost/db\(query)")).tlsMode == mode)
+    }
+
     @Test func parsesSQLite() {
         #expect(ConnectionURL("sqlite:///Users/me/notes%20book.db")?.path == "/Users/me/notes book.db")
         #expect(ConnectionURL("/tmp/notes.db")?.engine == "sqlite")
         #expect(ConnectionURL("/tmp/notes.db")?.path == "/tmp/notes.db")
     }
 
-    @Test(arguments: ["mysql://localhost/db", "not a url", "sqlite://relative.db", ""])
+    @Test(arguments: ["oracle://localhost/db", "not a url", "sqlite://relative.db", ""])
     func rejectsUnsupportedURLs(string: String) {
         #expect(ConnectionURL(string) == nil)
     }
@@ -72,17 +108,35 @@ struct ConnectionURLTests {
         redis.tls.mode = .verifyFull
         #expect(redis.url == "rediss://default@cache/3")
 
+        var mysql = SavedConnection(engine: "mysql")
+        mysql.host = "db.example.com"
+        mysql.port = 3307
+        mysql.user = "root"
+        mysql.database = "shop"
+        mysql.tls.mode = .verifyFull
+        #expect(mysql.url == "mysql://root@db.example.com:3307/shop?ssl-mode=VERIFY_IDENTITY")
+
+        var mariadb = SavedConnection(engine: "mariadb")
+        mariadb.host = "maria"
+        mariadb.user = "railway"
+        mariadb.tls.mode = .prefer
+        #expect(mariadb.url == "mariadb://railway@maria")
+
         var sqlite = SavedConnection(engine: "sqlite")
         sqlite.path = "/Users/me/notes book.db"
         #expect(sqlite.url == "sqlite:///Users/me/notes%20book.db")
     }
 
-    @Test func roundTripsThroughSavedConnections() throws {
-        let string = "postgres://admin@db.example.com:6543/shop?sslmode=verify-ca"
+    @Test(arguments: [
+        ("postgres://admin@db.example.com:6543/shop?sslmode=verify-ca", "postgres"),
+        ("mysql://root@db.example.com:3306/shop?ssl-mode=VERIFY_CA", "mysql"),
+        ("mariadb://railway@db.example.com/railway?ssl-mode=DISABLED", "mariadb"),
+    ])
+    func roundTripsThroughSavedConnections(string: String, engine: String) throws {
         var connection = SavedConnection(engine: "sqlite")
         connection.apply(try #require(ConnectionURL(string)))
 
-        #expect(connection.engine == "postgres")
+        #expect(connection.engine == engine)
         #expect(connection.url == string)
     }
 }
