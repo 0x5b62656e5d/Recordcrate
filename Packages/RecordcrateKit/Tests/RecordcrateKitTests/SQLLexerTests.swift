@@ -12,12 +12,6 @@ struct SQLLexerTests {
     private let partiql = SQLLexer(dialect: .partiql)
     private let mongo = SQLLexer(dialect: .mongo)
 
-    @Test func picksDialectFromEngine() {
-        #expect(Dialect(engine: "postgres") == .postgres)
-        #expect(Dialect(engine: "sqlite") == .sqlite)
-        #expect(Dialect(engine: "redis") == .redis)
-    }
-
     @Test func classifiesReads() {
         #expect(!postgres.isWrite("SELECT 1"))
         #expect(!postgres.isWrite("-- latest\n  select * from t"))

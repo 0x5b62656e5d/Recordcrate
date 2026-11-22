@@ -3,14 +3,6 @@ import Foundation
 public nonisolated enum Dialect: String, Codable, Sendable {
     case postgres, mysql, sqlite, tsql, clickhouse, redis, mongo, partiql
 
-    public init(engine: String) {
-        self = switch engine {
-        case "postgres": .postgres
-        case "redis": .redis
-        default: .sqlite
-        }
-    }
-
     public func quote(_ identifier: String) -> String {
         switch self {
         case .mysql, .clickhouse: "`" + identifier.replacingOccurrences(of: "`", with: "``") + "`"
