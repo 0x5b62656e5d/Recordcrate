@@ -44,7 +44,7 @@ public nonisolated struct SavedConnection: Codable, Hashable, Identifiable, Send
 
     public init(engine: String) {
         self.engine = engine
-        tls = TLS(mode: ["postgres", "cockroachdb", "mysql", "mariadb", "mssql"].contains(engine) ? .prefer : .disable)
+        tls = TLS(mode: ["postgres", "cockroachdb", "mysql", "mariadb", "mssql", "mongodb"].contains(engine) ? .prefer : .disable)
     }
 
     public func connectParams(password: String?, tunnelPort: Int? = nil) -> ConnectParams {
