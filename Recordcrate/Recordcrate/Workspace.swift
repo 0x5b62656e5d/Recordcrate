@@ -78,7 +78,7 @@ struct Editing: Identifiable {
                 openTab(selection)
             case .newTable, .graph:
                 active = selection
-            case .database(let id, _) where connection(id)?.engine == "redis":
+            case .database(let id, _) where has(id, .keys):
                 openTab(selection)
             default:
                 break
@@ -127,6 +127,10 @@ struct Editing: Identifiable {
         activeQuery?.ref ?? current
     }
 
+    var canQuery: Bool {
+        target.map { has($0.connection, .execute) } == true
+    }
+
     private var processes: [UUID: DriverProcess] = [:]
     private var tunnels: [UUID: SSHTunnel] = [:]
     @ObservationIgnored private let store = ConnectionStore()
@@ -152,6 +156,14 @@ struct Editing: Identifiable {
 
     func engine(_ id: String) -> Engine? {
         engines.first { $0.id == id }
+    }
+
+    func engine(of id: UUID) -> Engine? {
+        connection(id).flatMap { engine($0.engine) }
+    }
+
+    func has(_ id: UUID, _ feature: Engine.Feature) -> Bool {
+        engine(of: id)?.has(feature) == true
     }
 
     func isOpen(_ id: UUID) -> Bool {
@@ -217,9 +229,9 @@ struct Editing: Identifiable {
     }
 
     func newQuery(_ text: String = "", on ref: DatabaseRef? = nil) {
-        guard let ref = ref ?? target, let process = processes[ref.connection], let connection = connection(ref.connection) else { return }
+        guard let ref = ref ?? target, let process = processes[ref.connection], let connection = connection(ref.connection), let engine = engine(connection.engine), engine.has(.execute) else { return }
         queries += 1
-        let tab = QueryTab(connection: connection, database: ref.database, number: queries, text: text, process: process, history: history)
+        let tab = QueryTab(connection: connection, engine: engine, database: ref.database, number: queries, text: text, process: process, history: history)
         tabs.append(.query(tab))
         selection = tab.id
     }
@@ -266,7 +278,7 @@ struct Editing: Identifiable {
             switch node {
             case .connection(let id):
                 databases[id] = try await process.databases()
-            case .database(let id, let database) where connection(id).flatMap { engine($0.engine) }?.schemas == true:
+            case .database(let id, let database) where engine(of: id)?.schemas == true:
                 let names = try await process.schemas(database: database)
                 try await withThrowingTaskGroup(of: (String, [DatabaseObject]).self) { group in
                     for name in names {
@@ -355,7 +367,7 @@ struct Editing: Identifiable {
 
     func export() {
         if let tab = activeBrowse, tab.page != nil {
-            guard let (url, format) = ExportFormat.choose(name: tab.name, from: tab.isKeys ? [.csv, .json] : ExportFormat.allCases) else { return }
+            guard let (url, format) = ExportFormat.choose(name: tab.name, from: tab.engine.has(.apply) ? ExportFormat.allCases : [.csv, .json]) else { return }
             let export = Export(name: tab.name, total: tab.page?.total.flatMap { $0.exact ? $0.count : nil })
             exporting = export
             export.task = Task {
@@ -423,9 +435,9 @@ struct Editing: Identifiable {
     }
 
     func follow(_ column: Page.Column, value: String, from id: Node) {
-        guard let reference = column.references, let database = id.database else { return }
+        guard let reference = column.references, let database = id.database, let dialect = engine(of: id.connection)?.dialect else { return }
         let node = Node.object(id.connection, database, reference.schema, reference.table)
-        let filter = "\(Formats.identifier(reference.column)) = \(Formats.literal(value, kind: column.kind))"
+        let filter = "\(dialect.quote(reference.column)) = \(Formats.literal(value, kind: column.kind, dialect: dialect))"
 
         if case .browse(let tab)? = tabs.first(where: { $0.id == node }) {
             tab.reload(filter: filter)
@@ -436,13 +448,13 @@ struct Editing: Identifiable {
     }
 
     func createTable(in node: Node) {
-        guard let process = processes[node.connection], let connection = connection(node.connection), let database = node.database else { return }
+        guard let process = processes[node.connection], let connection = connection(node.connection), let engine = engine(connection.engine), let database = node.database else { return }
         let schema: String? = switch node {
         case .schema(_, _, let schema): schema
         default: schemas[node].flatMap { $0.contains("public") ? "public" : $0.first }
         }
 
-        let editor = StructureEditor(id: .newTable(node.connection, database, schema, UUID()), engine: connection.engine, safeMode: connection.safeMode, process: process)
+        let editor = StructureEditor(id: .newTable(node.connection, database, schema, UUID()), engine: engine, safeMode: connection.safeMode, process: process)
         editor.undoManager = undoManager
         editor.saved = { [weak self, weak editor] in
             if let editor { self?.created(editor) }
@@ -452,8 +464,8 @@ struct Editing: Identifiable {
     }
 
     func showGraph(_ node: Node) {
-        guard let process = processes[node.connection], let database = node.database, let connection = connection(node.connection), connection.engine != "redis" else { return }
-        let hasSchemas = engine(connection.engine)?.schemas == true
+        guard let process = processes[node.connection], let database = node.database, let engine = engine(of: node.connection), engine.has(.graph) else { return }
+        let hasSchemas = engine.schemas
         let names = schemas[.database(node.connection, database)] ?? []
         let (schema, focus): (String?, TableKey?) = switch node {
         case .schema(_, _, let schema): (schema, nil)
@@ -524,8 +536,8 @@ struct Editing: Identifiable {
     }
 
     private func browseTab(_ node: Node, filter: String = "") -> BrowseTab? {
-        guard let process = processes[node.connection], let connection = connection(node.connection) else { return nil }
-        let tab = BrowseTab(id: node, kind: kind(of: node), engine: connection.engine, safeMode: connection.safeMode, process: process)
+        guard let process = processes[node.connection], let connection = connection(node.connection), let engine = engine(connection.engine) else { return nil }
+        let tab = BrowseTab(id: node, kind: kind(of: node), engine: engine, safeMode: connection.safeMode, process: process)
         tab.filter = filter
         tab.filterText = filter
         tab.undoManager = undoManager

@@ -22,7 +22,7 @@ import Truss
 
                 Button("New Query Tab") { delegate.workspace.newQuery() }
                     .keyboardShortcut(key(.newQueryTab))
-                    .disabled(delegate.workspace.target == nil)
+                    .disabled(!delegate.workspace.canQuery)
 
                 Button("Edit Connection…") {
                     if let id = delegate.workspace.selection?.connection { delegate.workspace.edit(id) }

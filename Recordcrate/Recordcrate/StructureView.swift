@@ -140,7 +140,7 @@ struct StructureView: View {
                     }
                 }
                 .frame(minHeight: 100)
-                SQLView(text: selected?.value.definition ?? "", dialect: Dialect(engine: editor.engine))
+                SQLView(text: selected?.value.definition ?? "", dialect: editor.engine.dialect)
                     .frame(minHeight: 100)
             }
             Divider()
@@ -166,7 +166,7 @@ struct StructureView: View {
         let ddl = editor.original?.ddl ?? ""
 
         return VStack(spacing: 0) {
-            SQLView(text: ddl, dialect: Dialect(engine: editor.engine))
+            SQLView(text: ddl, dialect: editor.engine.dialect)
             Divider()
             HStack {
                 Spacer()

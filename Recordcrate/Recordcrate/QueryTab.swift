@@ -14,6 +14,7 @@ import RecordcrateKit
     let session: String
     let connectionName: String
     let safeMode: SavedConnection.SafeMode
+    let engine: Engine
     var database: String
     var results: [ResultSet] = []
     var messages: [Message] = []
@@ -28,17 +29,18 @@ import RecordcrateKit
     @ObservationIgnored private var running: String?
     @ObservationIgnored private var stopped = false
 
-    init(connection: SavedConnection, database: String, number: Int, text: String, process: DriverProcess, history: QueryHistory) {
+    init(connection: SavedConnection, engine: Engine, database: String, number: Int, text: String, process: DriverProcess, history: QueryHistory) {
         let session = UUID()
         id = .query(connection.id, session)
         self.session = session.uuidString
         connectionName = connection.name
         safeMode = connection.safeMode
+        self.engine = engine
         self.number = number
         self.database = database
         self.process = process
         self.history = history
-        editor = Editor(dialect: Dialect(engine: connection.engine), string: text)
+        editor = Editor(dialect: engine.dialect, string: text)
     }
 
     var name: String {
@@ -68,7 +70,7 @@ import RecordcrateKit
 
     func stop() {
         stopped = true
-        guard let running else { return }
+        guard let running, engine.has(.cancel) else { return }
         Task {
             do {
                 try await process.cancel(queryId: running)
@@ -79,6 +81,7 @@ import RecordcrateKit
     }
 
     func endSession() {
+        guard engine.has(.sessions) else { return }
         Task { [process, session] in try? await process.endSession(session) }
     }
 
@@ -87,9 +90,9 @@ import RecordcrateKit
         let text = editor.text.string as NSString
         if safeMode == .confirmWrites {
             let writes = ranges.map { text.substring(with: $0) }.filter { editor.lexer.isWrite($0) }
-            let sql = editor.lexer.dialect == .redis ? writes.joined(separator: "\n") : writes.map { $0 + ";" }.joined(separator: "\n\n")
+            let sql = [.redis, .mongo].contains(engine.dialect) ? writes.joined(separator: "\n") : writes.map { $0 + ";" }.joined(separator: "\n\n")
             let message = "Run \(plural(writes.count, "statement")) that \(writes.count == 1 ? "changes" : "change") data on \(connectionName)?"
-            guard writes.isEmpty || confirmWrites(message, sql: sql, dialect: editor.lexer.dialect, action: "Run") else { return }
+            guard writes.isEmpty || confirmWrites(message, sql: sql, dialect: engine.dialect, action: "Run") else { return }
         }
         results = []
         messages = []
@@ -129,7 +132,7 @@ import RecordcrateKit
             let result = try await process.execute(ExecuteRequest(database: database, session: session, queryId: queryId, statement: statement, limit: Self.limit))
             let duration = ContinuousClock.now - start
             if !result.columns.isEmpty {
-                results.append(ResultSet(result, number: results.count + 1, duration: duration))
+                results.append(ResultSet(result, number: results.count + 1, duration: duration, dialect: engine.dialect))
                 record(.rows(count: result.rows.count, truncated: result.truncated))
             } else if let affected = result.affected {
                 messages.append(Message(text: "\(plural(affected, "row")) affected · \(milliseconds(duration))"))
@@ -169,11 +172,13 @@ import RecordcrateKit
     let duration: Duration
     let offset = 0
     let sort: Sort? = nil
+    let dialect: Dialect
     @ObservationIgnored var scroll: CGPoint?
     var selection = IndexSet()
 
-    init(_ result: QueryResult, number: Int, duration: Duration) {
+    init(_ result: QueryResult, number: Int, duration: Duration, dialect: Dialect) {
         self.number = number
+        self.dialect = dialect
         columns = result.columns
         rows = result.rows
         truncated = result.truncated

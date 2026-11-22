@@ -78,7 +78,7 @@ enum Tab: Identifiable {
 
     let id: Node
     let kind: DatabaseObject.Kind?
-    let engine: String
+    let engine: Engine
     let safeMode: SavedConnection.SafeMode
     let structure: StructureEditor
     var page: Page?
@@ -101,7 +101,7 @@ enum Tab: Identifiable {
     @ObservationIgnored weak var undoManager: UndoManager?
     @ObservationIgnored private let process: DriverProcess
 
-    init(id: Node, kind: DatabaseObject.Kind?, engine: String, safeMode: SavedConnection.SafeMode, process: DriverProcess) {
+    init(id: Node, kind: DatabaseObject.Kind?, engine: Engine, safeMode: SavedConnection.SafeMode, process: DriverProcess) {
         self.id = id
         self.kind = kind
         self.engine = engine
@@ -126,8 +126,12 @@ enum Tab: Identifiable {
         if case .object(_, _, let schema, _) = id { schema } else { nil }
     }
 
+    var dialect: Dialect {
+        engine.dialect
+    }
+
     var isKeys: Bool {
-        if case .database = id { true } else { false }
+        engine.has(.keys)
     }
 
     var offset: Int {
@@ -135,11 +139,11 @@ enum Tab: Identifiable {
     }
 
     var isEditable: Bool {
-        kind == .table && !isSaving && !isReadOnly
+        kind == .table && engine.has(.apply) && !isSaving && !isReadOnly
     }
 
     var hasStructure: Bool {
-        kind != nil && ["postgres", "sqlite"].contains(engine)
+        kind != nil && engine.has(.structure)
     }
 
     var isReadOnly: Bool {
@@ -230,7 +234,7 @@ enum Tab: Identifiable {
         do {
             if safeMode == .confirmWrites, !confirmed {
                 let statements = try await process.apply(request(preview: true)).statements
-                guard confirmWrites("Save \(plural(changeCount, "change")) to \(name)?", sql: statements.map { $0 + ";" }.joined(separator: "\n\n"), dialect: Dialect(engine: engine), action: "Save") else { return false }
+                guard confirmWrites("Save \(plural(changeCount, "change")) to \(name)?", sql: statements.map { $0 + ";" }.joined(separator: "\n\n"), dialect: dialect, action: "Save") else { return false }
             }
             _ = try await process.apply(request(preview: false))
             reset()

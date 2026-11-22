@@ -252,7 +252,7 @@ struct GraphTabView: View {
             workspace.selection = node
         case .structure:
             workspace.selection = node
-            workspace.activeBrowse?.mode = .structure
+            if let browse = workspace.activeBrowse, browse.hasStructure { browse.mode = .structure }
         case .around:
             tab.show(schema: tab.schema, focus: key)
         }

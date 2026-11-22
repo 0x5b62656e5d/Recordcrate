@@ -206,7 +206,7 @@ struct StructureColumns: View {
     }
 
     private func add() {
-        let type = editor.engine == "sqlite" ? "TEXT" : "text"
+        let type = editor.engine.dialect == .sqlite ? "TEXT" : "text"
         let name = editor.uniqueName("column", in: editor.draft.columns.map(\.value.name))
         editor.filter = ""
         editor.add(\.columns, Structure.Column(name: name, type: type), "Add Column")

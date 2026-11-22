@@ -48,7 +48,7 @@ struct TabArea: View {
             Divider()
             content(tab)
                 .sheet(isPresented: Binding { tab.preview != nil } set: { if !$0 { tab.preview = nil } }) {
-                    preview(tab.preview ?? "", dialect: Dialect(engine: tab.engine), dismiss: { tab.preview = nil }) { tab.commit(confirmed: true) }
+                    preview(tab.preview ?? "", dialect: tab.dialect, dismiss: { tab.preview = nil }) { tab.commit(confirmed: true) }
                 }
         }
         Divider()
@@ -59,7 +59,7 @@ struct TabArea: View {
         StructureView(editor: editor, total: total)
             .id(editor.id)
             .sheet(isPresented: Binding { editor.preview != nil } set: { if !$0 { editor.preview = nil } }) {
-                preview(editor.preview ?? "", dialect: Dialect(engine: editor.engine), dismiss: { editor.preview = nil }) { editor.commit(confirmed: true) }
+                preview(editor.preview ?? "", dialect: editor.engine.dialect, dismiss: { editor.preview = nil }) { editor.commit(confirmed: true) }
             }
     }
 
@@ -169,7 +169,7 @@ struct TabArea: View {
         Button("Export", systemImage: "square.and.arrow.up") { workspace.export() }
             .disabled(tab.page == nil)
             .help("Export (⇧⌘E)")
-        if tab.kind == .table, tab.mode == .data {
+        if tab.kind == .table, tab.mode == .data, tab.engine.has(.apply) {
             Button("Row", systemImage: "plus") { tab.addRow() }
                 .labelStyle(.titleAndIcon)
                 .disabled(!tab.isEditable || tab.page == nil)

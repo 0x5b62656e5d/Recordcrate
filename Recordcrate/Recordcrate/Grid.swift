@@ -7,6 +7,7 @@ protocol GridSource: AnyObject {
     var rows: [[String?]] { get }
     var offset: Int { get }
     var sort: Sort? { get }
+    var dialect: Dialect { get }
     var scroll: CGPoint? { get set }
     var selection: IndexSet { get set }
     func toggleSort(_ column: String)
@@ -227,8 +228,8 @@ struct Grid: NSViewRepresentable {
             if let tab, !tab.isKeys, let index, row < self.rows.count {
                 let column = columns[index]
                 let value = self.rows[row][index]
-                menu.addItem(Action.item("Filter by This Value") { tab.addFilter(Formats.condition(column, value, equal: true)) })
-                menu.addItem(Action.item("Exclude This Value") { tab.addFilter(Formats.condition(column, value, equal: false)) })
+                menu.addItem(Action.item("Filter by This Value") { tab.addFilter(Formats.condition(column, value, equal: true, dialect: tab.dialect)) })
+                menu.addItem(Action.item("Exclude This Value") { tab.addFilter(Formats.condition(column, value, equal: false, dialect: tab.dialect)) })
                 if let follow, column.references != nil, let value {
                     menu.addItem(Action.item("Open Referenced Row") { follow(column, value) })
                 }
@@ -258,7 +259,7 @@ struct Grid: NSViewRepresentable {
             formats.addItem(Action.item("CSV") { [weak self] in self?.copy(rows, as: .csv) })
             formats.addItem(Action.item("JSON") { [weak self] in self?.copy(rows, as: .json) })
             formats.addItem(Action.item("Markdown Table") { [weak self] in self?.copy(rows, as: .markdown) })
-            if let tab, !tab.isKeys {
+            if let tab, tab.engine.has(.apply) {
                 formats.addItem(.separator())
                 formats.addItem(Action.item("INSERT Statements") { tab.copyStatements(.insert, rows: rows) })
                 if !tab.primaryKey.isEmpty {
@@ -295,7 +296,7 @@ struct Grid: NSViewRepresentable {
             case .csv: ([names] + shown).map { Formats.csv($0) }.joined(separator: "\r\n")
             case .json: JSONView.json(columns: order.map { columns[$0] }, rows: shown)
             case .markdown: Formats.markdown(columns: names.compactMap { $0 }, rows: shown)
-            case .in(let index): values.compactMap { $0[index] }.map { Formats.literal($0, kind: columns[index].kind) }.joined(separator: ", ")
+            case .in(let index): values.compactMap { $0[index] }.map { Formats.literal($0, kind: columns[index].kind, dialect: source?.dialect ?? .postgres) }.joined(separator: ", ")
             }
             copyToPasteboard(text)
         }

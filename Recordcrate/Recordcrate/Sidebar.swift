@@ -75,7 +75,7 @@ struct Sidebar: View {
             }
         }
 
-        if connection.engine == "redis" {
+        if workspace.has(connection.id, .keys) {
             label.tag(node)
         } else {
             DisclosureGroup(isExpanded: expansion(node)) {
@@ -112,8 +112,7 @@ struct Sidebar: View {
             .modifier(DoubleClickToggle(node: node))
             .contextMenu {
                 createTable(node)
-                Button("Show Relationships") { workspace.showGraph(node) }
-                    .disabled(!workspace.isOpen(node.connection))
+                showGraph(node)
             }
         }
         .tag(node)
@@ -125,8 +124,8 @@ struct Sidebar: View {
             Label(object.name, systemImage: object.kind == .table ? "tablecells" : "eye")
                 .listItemTint(.monochrome)
                 .contextMenu {
-                    Button("Show Relationships") { workspace.showGraph(node) }
-                    if object.kind == .table, editsStructure(node.connection) {
+                    showGraph(node)
+                    if object.kind == .table, workspace.has(node.connection, .alter) {
                         Divider()
                         Button("Truncate Table…") { workspace.truncateTable(node) }
                             .disabled(isReadOnly(node.connection))
@@ -167,10 +166,7 @@ struct Sidebar: View {
         let id = node.connection
         if case .database = node {
             createTable(node)
-            if workspace.connection(id)?.engine != "redis" {
-                Button("Show Relationships") { workspace.showGraph(node) }
-                    .disabled(!workspace.isOpen(id))
-            }
+            showGraph(node)
             Divider()
         }
         Button("Edit Connection…") { workspace.edit(id) }
@@ -190,14 +186,17 @@ struct Sidebar: View {
     }
 
     @ViewBuilder private func createTable(_ node: Node) -> some View {
-        if editsStructure(node.connection) {
+        if workspace.has(node.connection, .alter) {
             Button("Create Table…") { workspace.createTable(in: node) }
                 .disabled(!workspace.isOpen(node.connection) || isReadOnly(node.connection))
         }
     }
 
-    private func editsStructure(_ id: UUID) -> Bool {
-        ["postgres", "sqlite"].contains(workspace.connection(id)?.engine ?? "")
+    @ViewBuilder private func showGraph(_ node: Node) -> some View {
+        if workspace.has(node.connection, .graph) {
+            Button("Show Relationships") { workspace.showGraph(node) }
+                .disabled(!workspace.isOpen(node.connection))
+        }
     }
 
     private func isReadOnly(_ id: UUID) -> Bool {

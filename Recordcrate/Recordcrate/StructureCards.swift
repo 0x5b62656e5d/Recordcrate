@@ -80,10 +80,12 @@ struct StructureCards: View {
         let incoming = editor.original?.referencedBy ?? []
 
         return card("Relations", accessory: {
-            Button("Show in Graph", systemImage: "point.3.connected.trianglepath.dotted") { workspace.showGraph(editor.id) }
-                .labelStyle(.iconOnly)
-                .buttonStyle(.borderless)
-                .help("Show in Graph")
+            if editor.engine.has(.graph) {
+                Button("Show in Graph", systemImage: "point.3.connected.trianglepath.dotted") { workspace.showGraph(editor.id) }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                    .help("Show in Graph")
+            }
         }) {
             plus {
                 let name = editor.uniqueName("\(editor.name)_fkey", in: editor.draft.foreignKeys.map(\.value.name))

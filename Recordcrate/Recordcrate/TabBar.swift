@@ -19,7 +19,7 @@ struct TabBar: View {
                     .labelStyle(.iconOnly)
                     .buttonStyle(.borderless)
                     .frame(width: 32, height: 38)
-                    .disabled(workspace.target == nil)
+                    .disabled(!workspace.canQuery)
             }
         }
         .scrollIndicators(.never)
