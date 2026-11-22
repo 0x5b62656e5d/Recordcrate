@@ -136,7 +136,7 @@ struct StructureColumns: View {
             }
             HStack(alignment: .top, spacing: 12) {
                 Labeled("Default") {
-                    CommitField(text: column.default ?? "", prompt: "No default", suggestions: StructureEditor.defaults + ["No default"]) { value in
+                    CommitField(text: column.default ?? "", prompt: "No default", suggestions: editor.defaults + ["No default"]) { value in
                         editor.update(\.columns, row.id, "Change Default") { $0.default = value.isEmpty || value == "No default" ? nil : value }
                     }
                 }
