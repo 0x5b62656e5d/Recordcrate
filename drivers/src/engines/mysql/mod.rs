@@ -1,16 +1,18 @@
 pub mod alter;
+pub mod graph;
 pub mod structure;
 pub mod tls;
 
 use crate::Error;
 use crate::engines::changes::{self, Dialect, Write};
+use crate::engines::graph::Diagram;
 use crate::engines::queries::{CANCELLED, Queries};
 use crate::engines::structure::{Altered, Definition};
 use crate::engines::{
     Applied, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, Reference,
     TlsMode, Total, hex, keyword, offset, order_by, required, tls_mode, unhex, where_clause,
 };
-use crate::params::{Alter, Apply, Browse, Connect, Execute, Objects, Structure};
+use crate::params::{Alter, Apply, Browse, Connect, Execute, Graph, Objects, Structure};
 use mysql_async::consts::{ColumnFlags, ColumnType, StatusFlags};
 use mysql_async::prelude::Queryable;
 use mysql_async::{
@@ -377,6 +379,13 @@ impl Session {
         );
 
         Ok(Altered { statements })
+    }
+
+    pub async fn graph(&self, params: Graph) -> Result<Diagram, Error> {
+        let link: Arc<Link> = self.link(&params.database, None).await?;
+        let mut conn: MutexGuard<'_, Conn> = link.conn.lock().await;
+
+        graph::inspect(&mut conn, &params.database).await
     }
 
     pub async fn execute(&self, params: Execute) -> Result<Outcome, Error> {

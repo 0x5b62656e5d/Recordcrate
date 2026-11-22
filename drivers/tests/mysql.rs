@@ -2138,3 +2138,138 @@ async fn alter_read_only(server: Server) {
     })
     .await;
 }
+
+const GRAPH_SQL: &str = r#"
+CREATE TABLE {p}accounts (id int PRIMARY KEY, email varchar(50) NOT NULL UNIQUE);
+CREATE TABLE {p}profiles (
+    account_id int PRIMARY KEY,
+    bio text,
+    CONSTRAINT {p}profiles_account FOREIGN KEY (account_id) REFERENCES {p}accounts (id)
+        ON DELETE CASCADE
+);
+CREATE TABLE {p}posts (
+    id int PRIMARY KEY,
+    author_id int,
+    editor_id int NOT NULL,
+    CONSTRAINT {p}posts_author FOREIGN KEY (author_id) REFERENCES {p}accounts (id) ON DELETE SET NULL,
+    CONSTRAINT {p}posts_editor FOREIGN KEY (editor_id) REFERENCES {p}accounts (id) ON DELETE RESTRICT
+);
+CREATE TABLE {p}pairs (a int, b int, PRIMARY KEY (a, b));
+CREATE TABLE {p}links (
+    a int NOT NULL,
+    b int NOT NULL,
+    note text,
+    UNIQUE KEY (b, a),
+    CONSTRAINT {p}links_pair FOREIGN KEY (a, b) REFERENCES {p}pairs (a, b) ON DELETE NO ACTION
+);
+CREATE VIEW {p}post_view AS SELECT id FROM {p}posts;
+"#;
+
+both!(graph_of_database);
+async fn graph_of_database(server: Server) {
+    with_scratch(server, GRAPH_SQL, |server, scratch| async move {
+        let state: State = connected(&server, &scratch).await;
+        let p: &str = &scratch.prefix;
+        let int: &str = int(&server);
+
+        let graph: Value = call(
+            &state,
+            "graph",
+            json!({ "database": scratch.database, "schema": null }),
+        )
+        .await
+        .unwrap();
+        let ours = |list: &Value, key: &str| -> Vec<Value> {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| {
+                    let name: &Value = if key == "name" {
+                        &item["name"]
+                    } else {
+                        &item["from"]["table"]
+                    };
+                    name.as_str().unwrap().starts_with(p)
+                })
+                .cloned()
+                .collect()
+        };
+
+        let tables: Vec<Value> = ours(&graph["tables"], "name");
+        let listed: Vec<(String, String)> = tables
+            .iter()
+            .map(|table| {
+                (
+                    table["name"].as_str().unwrap().to_string(),
+                    table["kind"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("accounts", "table"),
+                ("links", "table"),
+                ("pairs", "table"),
+                ("post_view", "view"),
+                ("posts", "table"),
+                ("profiles", "table"),
+            ]
+            .map(|(name, kind)| (format!("{p}{name}"), kind.to_string()))
+        );
+        assert!(tables.iter().all(|table| table["schema"].is_null()));
+        assert_eq!(
+            tables[0]["columns"],
+            json!([
+                { "name": "id", "type": int, "primary_key": true, "nullable": false },
+                { "name": "email", "type": "varchar(50)", "primary_key": false, "nullable": false },
+            ])
+        );
+        assert_eq!(tables[2]["columns"][0]["primary_key"], true);
+        assert_eq!(tables[2]["columns"][1]["primary_key"], true);
+        assert_eq!(tables[3]["columns"][0]["primary_key"], false);
+
+        let edges: Vec<Value> = ours(&graph["edges"], "from");
+        let end = |table: &str, columns: Value| {
+            json!({ "schema": null, "table": format!("{p}{table}"), "columns": columns })
+        };
+        assert_eq!(
+            edges,
+            vec![
+                json!({
+                    "name": format!("{p}links_pair"),
+                    "from": end("links", json!(["a", "b"])),
+                    "to": end("pairs", json!(["a", "b"])),
+                    "nullable": false,
+                    "unique": true,
+                    "on_delete": "no action",
+                }),
+                json!({
+                    "name": format!("{p}posts_author"),
+                    "from": end("posts", json!(["author_id"])),
+                    "to": end("accounts", json!(["id"])),
+                    "nullable": true,
+                    "unique": false,
+                    "on_delete": "set null",
+                }),
+                json!({
+                    "name": format!("{p}posts_editor"),
+                    "from": end("posts", json!(["editor_id"])),
+                    "to": end("accounts", json!(["id"])),
+                    "nullable": false,
+                    "unique": false,
+                    "on_delete": "restrict",
+                }),
+                json!({
+                    "name": format!("{p}profiles_account"),
+                    "from": end("profiles", json!(["account_id"])),
+                    "to": end("accounts", json!(["id"])),
+                    "nullable": false,
+                    "unique": true,
+                    "on_delete": "cascade",
+                }),
+            ]
+        );
+    })
+    .await;
+}

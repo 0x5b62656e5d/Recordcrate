@@ -86,6 +86,7 @@ fn describe() -> Value {
                     "structure",
                     "alter",
                     "comments",
+                    "graph",
                 ],
             },
             {
@@ -105,6 +106,7 @@ fn describe() -> Value {
                     "structure",
                     "alter",
                     "comments",
+                    "graph",
                 ],
             },
             {

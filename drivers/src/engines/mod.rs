@@ -203,7 +203,7 @@ impl Session {
 
     pub async fn graph(&self, params: Graph) -> Result<Diagram, Error> {
         match self {
-            Session::Mysql(_) => Err("The MySQL relationship graph isn't supported yet".into()),
+            Session::Mysql(session) => session.graph(params).await,
             Session::Postgres(session) => session.graph(params).await,
             Session::Redis(_) => Err("Redis has no relationship graph".into()),
             Session::Sqlite(session) => session.graph().await,
