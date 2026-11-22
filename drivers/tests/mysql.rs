@@ -1685,6 +1685,10 @@ async fn structure_of_table_and_view(server: Server) {
         let options: &Value = &shape["options"];
         assert_eq!(options["comments"], true);
         assert_eq!(
+            options["sections"],
+            json!(["primary_key", "indexes", "foreign_keys", "checks", "triggers"])
+        );
+        assert_eq!(
             options["actions"],
             json!(["no action", "restrict", "cascade", "set null"])
         );

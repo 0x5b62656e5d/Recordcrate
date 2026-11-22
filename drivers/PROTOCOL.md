@@ -306,7 +306,8 @@ Params `{ "database": "omnivault", "schema": "public", "object": "file_urls" }`.
     "types": ["bigint", "boolean", "text", "timestamp with time zone", "…"],
     "index_methods": ["btree", "hash", "gin", "gist", "brin"],
     "actions": ["no action", "restrict", "cascade", "set null", "set default"],
-    "comments": true
+    "comments": true,
+    "sections": ["primary_key", "indexes", "foreign_keys", "checks", "triggers"]
   }
 }
 ```
@@ -316,7 +317,7 @@ Params `{ "database": "omnivault", "schema": "public", "object": "file_urls" }`.
 - `ddl` recreates the table with its constraints, indexes, triggers and comments, as one script.
 - `size` is in bytes, or null where the engine can't tell.
 - `referenced_by` lists the foreign keys in other tables of the same database that point at this one: their name, the table they live in, their columns, and the columns here they reference. It is read-only; those keys are changed from their own table.
-- `options` drives the editor. `types` offers the engine's common types plus the database's own (enums, domains), and the field still accepts any type. `index_methods` is empty when the engine has only one kind of index. `comments` says whether columns and tables take comments.
+- `options` drives the editor. `types` offers the engine's common types plus the database's own (enums, domains), and the field still accepts any type. `index_methods` is empty when the engine has only one kind of index. `comments` says whether columns and tables take comments. `sections` lists the parts of the table `alter` can change, drawn from `primary_key`, `indexes`, `foreign_keys`, `checks` and `triggers`; the app offers editing only for those.
 
 ### `alter`
 

@@ -13,6 +13,13 @@ pub const ACTIONS: [&str; 5] = [
     "set null",
     "set default",
 ];
+pub const SECTIONS: [&str; 5] = [
+    "primary_key",
+    "indexes",
+    "foreign_keys",
+    "checks",
+    "triggers",
+];
 
 #[derive(Serialize)]
 pub struct Definition {
@@ -104,6 +111,7 @@ pub struct Options {
     pub actions: Vec<String>,
     pub comments: bool,
     pub index_methods: Vec<String>,
+    pub sections: Vec<String>,
     pub types: Vec<String>,
 }
 
@@ -162,6 +170,7 @@ pub fn options(types: Vec<String>, index_methods: Vec<String>, comments: bool) -
         actions: ACTIONS.iter().map(|action| action.to_string()).collect(),
         comments,
         index_methods,
+        sections: SECTIONS.iter().map(|section| section.to_string()).collect(),
         types,
     }
 }

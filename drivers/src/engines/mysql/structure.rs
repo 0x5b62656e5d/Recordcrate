@@ -1,7 +1,8 @@
 use super::{db_error, expression, flag, number, primary_key, quote, string, text};
 use crate::Error;
 use crate::engines::structure::{
-    Check, Definition, Field, ForeignKey, Index, Options, Reference, Size, Target, Trigger,
+    Check, Definition, Field, ForeignKey, Index, Options, Reference, SECTIONS, Size, Target,
+    Trigger,
 };
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Row};
@@ -342,6 +343,7 @@ pub async fn inspect(
                     .iter()
                     .map(|method| method.to_string())
                     .collect(),
+                sections: SECTIONS.iter().map(|section| section.to_string()).collect(),
                 types: TYPES.iter().map(|name| name.to_string()).collect(),
             },
             primary_key: if view {

@@ -1351,6 +1351,7 @@ async fn structure_of_table_and_view() {
         );
         assert_eq!(table["options"]["comments"], true);
         assert_eq!(table["options"]["actions"], json!([]));
+        assert_eq!(table["options"]["sections"], json!(["indexes"]));
         assert_eq!(
             table["options"]["index_methods"],
             json!(["minmax", "set", "bloom_filter", "ngrambf_v1", "tokenbf_v1"])
