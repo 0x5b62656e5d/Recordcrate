@@ -1,12 +1,14 @@
+pub mod execute;
 pub mod values;
 
 use crate::Error;
+use crate::engines::queries::Queries;
 use crate::engines::structure::{Token, closing, tokens};
 use crate::engines::{
-    Column, Connected, Editing, Named, Object, Page, Reference, TlsMode, Total, offset, order_by,
-    required, tls_mode, where_clause,
+    Column, Connected, Editing, Named, Object, Outcome, Page, Reference, TlsMode, Total, offset,
+    order_by, required, tls_mode, where_clause,
 };
-use crate::params::{Browse, Connect, Objects, Tls};
+use crate::params::{Browse, Connect, Execute, Objects, Tls};
 use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -16,7 +18,7 @@ use tiberius::{
     AuthMethod, Client, Config, EncryptionLevel, QueryItem, QueryStream, Row, SqlBrowser, ToSql,
 };
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::{Mutex, MutexGuard, Notify};
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 const APPLICATION_NAME: &str = "Recordcrate";
@@ -121,6 +123,7 @@ pub struct Settings {
 pub struct Session {
     pub database: String,
     pub links: Mutex<HashMap<Key, Arc<Link>>>,
+    pub queries: Queries<Arc<Notify>>,
     pub read_only: bool,
     pub settings: Settings,
 }
@@ -184,6 +187,7 @@ impl Session {
         let session: Session = Session {
             database: database.clone(),
             links: Mutex::new(HashMap::from([((database.clone(), None), Arc::new(link))])),
+            queries: Queries::default(),
             read_only: params.read_only,
             settings,
         };
@@ -231,6 +235,55 @@ impl Session {
         link.settle(outcome)
     }
 
+    pub async fn execute(&self, params: Execute) -> Result<Outcome, Error> {
+        self.queries.register(&params.query_id)?;
+        if let Err(err) = execute::guard(&params.statement, self.read_only) {
+            return self.queries.finish(&params.query_id, Err(err));
+        }
+        let link: Arc<Link> = match self.link(&params.database, params.session.as_deref()).await {
+            Ok(link) => link,
+            Err(err) => return self.queries.finish(&params.query_id, Err(err)),
+        };
+
+        let mut client: MutexGuard<'_, Connection> = link.client.lock().await;
+        let notify: Arc<Notify> = Arc::new(Notify::new());
+        if let Err(err) = self.queries.start(&params.query_id, Arc::clone(&notify)) {
+            return self.queries.finish(&params.query_id, Err(err));
+        }
+        let outcome: Result<Outcome, Error> =
+            execute::run(&link, &mut client, &params, &notify, self.read_only).await;
+        let outcome: Result<Outcome, Error> = link.settle(outcome);
+        drop(client);
+        if link.broken.load(Ordering::SeqCst) {
+            self.forget(&link).await;
+        }
+
+        self.queries.finish(&params.query_id, outcome)
+    }
+
+    pub async fn cancel(&self, query_id: &str) -> Result<(), Error> {
+        if self
+            .queries
+            .cancel(query_id, |notify| notify.notify_one())
+            .is_some()
+        {
+            log::info!("Cancelled query {}", query_id);
+        }
+
+        Ok(())
+    }
+
+    pub async fn end_session(&self, session: &str) {
+        let mut links = self.links.lock().await;
+        let before: usize = links.len();
+        links.retain(|(_, key), _| key.as_deref() != Some(session));
+        log::info!(
+            "Ended session {}, closing {} connections",
+            session,
+            before - links.len()
+        );
+    }
+
     pub async fn fetch(
         &self,
         database: &str,
@@ -242,6 +295,12 @@ impl Session {
         let outcome: Result<Vec<Row>, Error> = fetch(&mut client, sql, parameters).await;
 
         link.settle(outcome)
+    }
+
+    async fn forget(&self, link: &Arc<Link>) {
+        let mut links = self.links.lock().await;
+        links.retain(|_, held| !Arc::ptr_eq(held, link));
+        log::info!("Closed a connection that can't be reused");
     }
 
     pub async fn link(&self, database: &str, session: Option<&str>) -> Result<Arc<Link>, Error> {

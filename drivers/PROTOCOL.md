@@ -89,6 +89,8 @@ Fields an engine doesn't use are ignored. `tls` may be omitted, which means `dis
 
 `read_only: true` makes the driver refuse every write, enforced as close to the server as the engine allows, so it holds for query tabs too. `apply` fails with `"This connection is read-only"`.
 
+SQL Server has no read-only session. There `read_only` refuses `apply` and `alter`, rejects `COMMIT` and `ROLLBACK`, and runs each `execute` inside a transaction that is always rolled back, failing if a statement ended that transaction early. Dynamic SQL, procedures and non-transactional commands can still write, so on SQL Server it is a safeguard, not a guarantee.
+
 TLS modes:
 
 | Mode | Behaviour |
@@ -272,6 +274,8 @@ A key-value reply becomes rows: a list is one row per item in a `value` column, 
 ### `cancel`
 
 Params `{ "query_id": "9F2D…" }`, result `{}`. Stops that `execute` if it is still running; its response is then the error `"Query cancelled"`. Cancelling something that already finished does nothing. Engines that can't cancel return an error.
+
+SQL Server cancels with a TDS attention, after which its client library can't reuse the connection, so the driver closes it and the session's next statement reconnects. The session loses its temporary tables, `SET` options and open transaction. A result cut off at `limit` is read to the end inside a transaction, and otherwise for up to a second before it is cancelled the same way.
 
 ### `end_session`
 

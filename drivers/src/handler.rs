@@ -183,7 +183,7 @@ fn describe() -> Value {
                 "schemas": true,
                 "types": mssql::TYPES,
                 "dialect": "tsql",
-                "features": ["browse"],
+                "features": ["browse", "execute", "cancel", "sessions"],
             },
         ]
     })

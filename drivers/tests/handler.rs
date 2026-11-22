@@ -157,7 +157,7 @@ async fn describe() {
                     "tls": true,
                     "schemas": true,
                     "dialect": "tsql",
-                    "features": ["browse"],
+                    "features": ["browse", "execute", "cancel", "sessions"],
                 },
             ]
         })

@@ -30,6 +30,15 @@ pub fn cell(data: &ColumnData<'static>) -> Option<String> {
     }
 }
 
+pub fn typed(column_type: ColumnType, data: &ColumnData<'static>) -> Option<String> {
+    match (column_type, data) {
+        (ColumnType::Money | ColumnType::Money4, ColumnData::F64(value)) => {
+            value.map(|value| format!("{:.4}", value))
+        }
+        _ => cell(data),
+    }
+}
+
 pub fn integer(data: &ColumnData<'static>) -> Option<i64> {
     match data {
         ColumnData::U8(value) => value.map(i64::from),

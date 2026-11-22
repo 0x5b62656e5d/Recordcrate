@@ -681,9 +681,22 @@ async fn tls_modes() {
         .await
         .unwrap_or_else(|err| panic!("{} failed: {}", mode, err));
         assert!(result["server"].as_str().unwrap().starts_with("SQL Server"));
-        let databases: Value = call(&state, "databases", json!({})).await.unwrap();
-        assert!(!databases.as_array().unwrap().is_empty(), "{}", mode);
-        println!("{}: connected", mode);
+        let encrypted: Value = call(
+            &state,
+            "execute",
+            json!({
+                "database": server.database,
+                "session": null,
+                "query_id": random(),
+                "statement": "SELECT encrypt_option FROM sys.dm_exec_connections WHERE session_id = @@SPID",
+                "limit": 1,
+            }),
+        )
+        .await
+        .unwrap();
+        let expected: &str = if mode == "disable" { "FALSE" } else { "TRUE" };
+        assert_eq!(encrypted["rows"][0][0], expected, "{}", mode);
+        println!("{}: connected, encrypt_option {}", mode, expected);
     }
 
     for mode in ["verify-ca", "verify-full"] {
@@ -718,4 +731,470 @@ async fn bad_password() {
         .unwrap_err();
     assert!(err.starts_with("Login failed for user"), "{}", err);
     assert!(err.contains("(error 18456)"), "{}", err);
+}
+
+async fn execute(
+    state: &State,
+    database: &str,
+    session: Option<&str>,
+    statement: &str,
+    limit: u32,
+) -> Result<Value, String> {
+    call(
+        state,
+        "execute",
+        json!({
+            "database": database,
+            "session": session,
+            "query_id": random(),
+            "statement": statement,
+            "limit": limit,
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn execute_statements() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+    with_scratch(server, &SETUP, |server, db| async move {
+        let state: State = connected(&server, &db).await;
+        let select: Value = execute(
+            &state,
+            &db,
+            Some("a"),
+            "SELECT i.id, i.name, CAST(CASE WHEN i.id > 1 THEN 1 ELSE 0 END AS bit) AS later, \
+             t.label, t.price, t.cash, t.created, t.zoned, t.data, t.uid, t.doc \
+             FROM dbo.items i JOIN dbo.types t ON t.id = i.id ORDER BY i.id",
+            100,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            select["columns"],
+            json!([
+                { "name": "id", "type": "int", "kind": "integer" },
+                { "name": "name", "type": "nvarchar", "kind": "text" },
+                { "name": "later", "type": "bit", "kind": "boolean" },
+                { "name": "label", "type": "varchar", "kind": "text" },
+                { "name": "price", "type": "decimal", "kind": "decimal" },
+                { "name": "cash", "type": "money", "kind": "decimal" },
+                { "name": "created", "type": "datetime2", "kind": "timestamp" },
+                { "name": "zoned", "type": "datetimeoffset", "kind": "timestamp" },
+                { "name": "data", "type": "varbinary", "kind": "bytes" },
+                { "name": "uid", "type": "uniqueidentifier", "kind": "uuid" },
+                { "name": "doc", "type": "xml", "kind": "text" },
+            ])
+        );
+        assert_eq!(
+            select["rows"],
+            json!([
+                [
+                    "1",
+                    "item 1",
+                    "false",
+                    "hi",
+                    "12.50",
+                    "1234.5678",
+                    "2026-11-10 10:00:12.0000000",
+                    "2026-11-10 23:30:12.500 -05:00",
+                    "\\xdeadbeef",
+                    "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11",
+                    "<a>1</a>"
+                ],
+                ["2", "item 2", "true", null, null, null, null, null, "\\x", null, null],
+            ])
+        );
+        assert_eq!(select["affected"], Value::Null);
+        assert_eq!(select["truncated"], false);
+
+        let shared: Value = execute(&state, &db, None, "SELECT CAST(1 AS bit) AS yes", 10)
+            .await
+            .unwrap();
+        assert_eq!(shared["rows"], json!([["true"]]));
+
+        let created: Value = execute(
+            &state,
+            &db,
+            Some("a"),
+            "CREATE TABLE dbo.scratch (id int, note nvarchar(10))",
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            created,
+            json!({ "columns": [], "rows": [], "affected": null, "truncated": false })
+        );
+
+        let cases: [(&str, Value); 4] = [
+            (
+                "INSERT INTO dbo.scratch SELECT id, N'n' FROM dbo.items WHERE id <= 5",
+                json!(5),
+            ),
+            ("UPDATE dbo.scratch SET note = N'm' WHERE id > 3", json!(2)),
+            ("-- tidy up\nDELETE FROM dbo.scratch WHERE id = 1", json!(1)),
+            ("UPDATE dbo.scratch SET id = 0 WHERE 1 = 0", json!(0)),
+        ];
+        for (statement, affected) in cases {
+            let result: Value = execute(&state, &db, Some("a"), statement, 10)
+                .await
+                .unwrap();
+            assert_eq!(result["affected"], affected, "{}", statement);
+            assert_eq!(result["columns"], json!([]), "{}", statement);
+        }
+
+        let output: Value = execute(
+            &state,
+            &db,
+            Some("a"),
+            "DELETE FROM dbo.scratch OUTPUT deleted.id WHERE id = 2",
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(output["rows"], json!([["2"]]));
+        assert_eq!(output["affected"], Value::Null);
+
+        let several: Value = execute(
+            &state,
+            &db,
+            Some("a"),
+            "SELECT 1 AS one; UPDATE dbo.scratch SET note = N'x'; SELECT id FROM dbo.scratch ORDER BY id",
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(several["columns"][0]["name"], "id");
+        assert_eq!(several["rows"], json!([["3"], ["4"], ["5"]]));
+
+        let printed: Value = execute(&state, &db, Some("a"), "PRINT 'hello'", 10)
+            .await
+            .unwrap();
+        assert_eq!(printed["columns"], json!([]));
+        assert_eq!(printed["affected"], Value::Null);
+
+        let err: String = execute(&state, &db, Some("a"), "SELECT * FORM dbo.items", 10)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "Incorrect syntax near 'FORM'. (error 102)");
+
+        let err: String = execute(
+            &state,
+            &db,
+            Some("a"),
+            "SELECT 1 AS fine\nSELECT nope FROM dbo.items",
+            10,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Invalid column name 'nope'. (error 207, line 2)");
+
+        let after: Value = execute(&state, &db, Some("a"), "SELECT 2 AS two", 10)
+            .await
+            .unwrap();
+        assert_eq!(after["rows"], json!([["2"]]));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn execute_truncates() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+    let state: State = connected(&server, &server.database).await;
+    let db: &str = &server.database;
+    let big: &str = "SELECT a.object_id AS g, REPLICATE('x', 100) AS pad \
+        FROM sys.all_objects a CROSS JOIN sys.all_objects b CROSS JOIN sys.all_objects c";
+    for session in [Some("a"), None] {
+        let started: std::time::Instant = std::time::Instant::now();
+        let result: Value = execute(&state, db, session, big, 10).await.unwrap();
+        assert!(
+            started.elapsed().as_secs() < 10,
+            "took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(result["rows"].as_array().unwrap().len(), 10);
+        assert_eq!(result["truncated"], true);
+
+        let next: Value = execute(&state, db, session, "SELECT 1 AS one", 10)
+            .await
+            .unwrap();
+        assert_eq!(next["rows"], json!([["1"]]));
+        assert_eq!(next["truncated"], false);
+    }
+
+    execute(&state, db, Some("s"), "CREATE TABLE #survivor (id int)", 10)
+        .await
+        .unwrap();
+    let drained: Value = execute(
+        &state,
+        db,
+        Some("s"),
+        "SELECT TOP 50000 a.object_id FROM sys.all_objects a CROSS JOIN sys.all_objects b",
+        5,
+    )
+    .await
+    .unwrap();
+    assert_eq!(drained["truncated"], true);
+    let survivor: Value = execute(&state, db, Some("s"), "SELECT COUNT(*) FROM #survivor", 10)
+        .await
+        .unwrap();
+    assert_eq!(survivor["rows"], json!([["0"]]));
+
+    let exact: Value = execute(
+        &state,
+        db,
+        Some("a"),
+        "SELECT TOP 3 object_id FROM sys.all_objects",
+        3,
+    )
+    .await
+    .unwrap();
+    assert_eq!(exact["rows"].as_array().unwrap().len(), 3);
+    assert_eq!(exact["truncated"], false);
+
+    execute(&state, db, Some("t"), "BEGIN TRANSACTION", 10)
+        .await
+        .unwrap();
+    execute(&state, db, Some("t"), "CREATE TABLE #kept (id int)", 10)
+        .await
+        .unwrap();
+    let result: Value = execute(
+        &state,
+        db,
+        Some("t"),
+        "SELECT TOP 200000 a.object_id AS g FROM sys.all_objects a CROSS JOIN sys.all_objects b",
+        5,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["truncated"], true);
+    let kept: Value = execute(
+        &state,
+        db,
+        Some("t"),
+        "SELECT COUNT(*) AS n, @@TRANCOUNT AS open_transactions FROM #kept",
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(kept["rows"], json!([["0", "1"]]));
+    execute(&state, db, Some("t"), "ROLLBACK", 10)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn execute_sessions() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+    with_scratch(server, &SETUP, |server, db| async move {
+        let state: State = connected(&server, &db).await;
+        let count: &str = "SELECT COUNT(*) FROM dbo.items WITH (READPAST) WHERE id = 100";
+
+        execute(&state, &db, Some("a"), "BEGIN TRANSACTION", 10)
+            .await
+            .unwrap();
+        let inserted: Value = execute(
+            &state,
+            &db,
+            Some("a"),
+            "INSERT INTO dbo.items VALUES (100, N'pending')",
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(inserted["affected"], 1);
+
+        let inside: Value = execute(&state, &db, Some("a"), count, 10).await.unwrap();
+        assert_eq!(inside["rows"], json!([["1"]]));
+        let outside: Value = execute(&state, &db, Some("b"), count, 10).await.unwrap();
+        assert_eq!(outside["rows"], json!([["0"]]));
+        let shared: Value = execute(&state, &db, None, count, 10).await.unwrap();
+        assert_eq!(shared["rows"], json!([["0"]]));
+
+        execute(&state, &db, Some("a"), "CREATE TABLE #temp (id int)", 10)
+            .await
+            .unwrap();
+        let temp: Value = execute(&state, &db, Some("a"), "SELECT COUNT(*) FROM #temp", 10)
+            .await
+            .unwrap();
+        assert_eq!(temp["rows"], json!([["0"]]));
+
+        let ended: Value = call(&state, "end_session", json!({ "session": "a" }))
+            .await
+            .unwrap();
+        assert_eq!(ended, json!({}));
+
+        let after: Value = execute(&state, &db, Some("a"), count, 10).await.unwrap();
+        assert_eq!(after["rows"], json!([["0"]]));
+        let err: String = execute(&state, &db, Some("a"), "SELECT COUNT(*) FROM #temp", 10)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "Invalid object name '#temp'. (error 208)");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn execute_cancel() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+    let state: State = connected(&server, &server.database).await;
+    execute(
+        &state,
+        &server.database,
+        Some("slow"),
+        "CREATE TABLE #kept (id int)",
+        10,
+    )
+    .await
+    .unwrap();
+    for (session, statement) in [
+        ("slow", "WAITFOR DELAY '00:00:30'"),
+        ("slow", "BEGIN TRANSACTION; WAITFOR DELAY '00:00:30'"),
+        (
+            "rows",
+            "SELECT 1 AS one; WAITFOR DELAY '00:00:30'; SELECT 2 AS two",
+        ),
+    ] {
+        let database: String = server.database.clone();
+        let query_id: String = random();
+        let running = tokio::spawn({
+            let state: State = Arc::clone(&state);
+            let query_id: String = query_id.clone();
+            async move {
+                call(
+                    &state,
+                    "execute",
+                    json!({
+                        "database": database,
+                        "session": session,
+                        "query_id": query_id,
+                        "statement": statement,
+                        "limit": 10,
+                    }),
+                )
+                .await
+            }
+        });
+
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let started: std::time::Instant = std::time::Instant::now();
+        let cancelled: Value = call(&state, "cancel", json!({ "query_id": query_id }))
+            .await
+            .unwrap();
+        assert_eq!(cancelled, json!({}));
+        let err: String = running.await.unwrap().unwrap_err();
+        assert_eq!(err, "Query cancelled");
+        assert!(
+            started.elapsed().as_secs() < 3,
+            "took {:?}",
+            started.elapsed()
+        );
+
+        let next: Value = execute(
+            &state,
+            &server.database,
+            Some(session),
+            "SELECT 1 AS one",
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(next["rows"], json!([["1"]]));
+
+        let unknown: Value = call(&state, "cancel", json!({ "query_id": query_id }))
+            .await
+            .unwrap();
+        assert_eq!(unknown, json!({}));
+    }
+
+    let reset: Value = execute(
+        &state,
+        &server.database,
+        Some("slow"),
+        "SELECT OBJECT_ID(N'tempdb..#kept') AS kept, @@TRANCOUNT AS open_transactions",
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reset["rows"], json!([[null, "0"]]));
+}
+
+#[tokio::test]
+async fn read_only() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+    with_scratch(server, &SETUP, |server, db| async move {
+        let state: State = State::default();
+        let mut params: Value = connect_params(&server, &db, "require");
+        params["read_only"] = json!(true);
+        call(&state, "connect", params).await.expect("connect");
+
+        let read: Value = execute(&state, &db, Some("a"), "SELECT COUNT(*) FROM dbo.items", 10)
+            .await
+            .unwrap();
+        assert_eq!(read["rows"], json!([["25"]]));
+
+        let deleted: Value = execute(&state, &db, Some("a"), "DELETE FROM dbo.types", 10)
+            .await
+            .unwrap();
+        assert_eq!(deleted["affected"], 2);
+        execute(&state, &db, None, "DROP TABLE dbo.[weird ]]name]", 10)
+            .await
+            .unwrap();
+
+        for statement in [
+            "DELETE FROM dbo.items; COMMIT",
+            "commit transaction",
+            "ROLLBACK; DELETE FROM dbo.items",
+        ] {
+            let err: String = execute(&state, &db, Some("a"), statement, 10)
+                .await
+                .unwrap_err();
+            assert_eq!(err, "Read-only SQL Server connections can't commit or roll back");
+        }
+
+        let err: String = execute(
+            &state,
+            &db,
+            Some("a"),
+            "EXEC (N'COMM' + N'IT'); DELETE FROM dbo.types WHERE id = 1",
+            10,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.ends_with(
+                "The statement ended the read-only transaction, so its changes may have been committed"
+            ),
+            "{}",
+            err
+        );
+
+        let mut admin: Connection = admin(&server, &db).await;
+        let rows: Vec<Row> = batch(
+            &mut admin,
+            "SELECT (SELECT COUNT(*) FROM dbo.types), OBJECT_ID(N'dbo.[weird ]]name]')",
+        )
+        .await
+        .unwrap();
+        let remaining: i32 = rows[0].get(0).unwrap();
+        assert_eq!(remaining, 1);
+        assert!(rows[0].get::<i32, usize>(1).is_some());
+    })
+    .await;
 }
