@@ -7,11 +7,18 @@ public nonisolated enum Dialect: String, Codable, Sendable {
         switch self {
         case .mysql, .clickhouse: "`" + identifier.replacingOccurrences(of: "`", with: "``") + "`"
         case .tsql: "[" + identifier.replacingOccurrences(of: "]", with: "]]") + "]"
+        case .mongo where identifier.wholeMatch(of: /[A-Za-z_$][A-Za-z0-9_$]*/) != nil: identifier
+        case .mongo: string(identifier)
         default: "\"" + identifier.replacingOccurrences(of: "\"", with: "\"\"") + "\""
         }
     }
 
     public func string(_ value: String) -> String {
+        if self == .mongo {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .withoutEscapingSlashes
+            return String(decoding: (try? encoder.encode(value)) ?? Data(), as: UTF8.self)
+        }
         let escaped = hasBackslashEscapes ? value.replacingOccurrences(of: "\\", with: "\\\\") : value
         return "'" + escaped.replacingOccurrences(of: "'", with: "''") + "'"
     }

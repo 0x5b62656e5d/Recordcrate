@@ -84,6 +84,9 @@ struct SQLLexerTests {
         #expect(Dialect.tsql.quote("a]b") == "[a]]b]")
         #expect(Dialect.postgres.string(#"it's a\b"#) == #"'it''s a\b'"#)
         #expect(Dialect.mysql.string(#"it's a\b"#) == #"'it''s a\\b'"#)
+        #expect(Dialect.mongo.quote("first_name") == "first_name")
+        #expect(Dialect.mongo.quote("address.city") == #""address.city""#)
+        #expect(Dialect.mongo.string(#"it's "a"/b"#) == #""it's \"a\"/b""#)
     }
 
     @Test func lexesMySQL() {
