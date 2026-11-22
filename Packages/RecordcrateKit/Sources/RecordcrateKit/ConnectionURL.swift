@@ -9,8 +9,10 @@ public nonisolated struct ConnectionURL: Equatable, Sendable {
     public var database = ""
     public var path = ""
     public var tlsMode = TLSMode.disable
+    public var options: [String: String] = [:]
 
     private static let adoHosts: Set<String> = ["server", "data source", "address", "addr", "network address"]
+    private static let queryAllowed = CharacterSet.urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&=+"))
     private static let mysqlModes: [TLSMode: String] = [.disable: "DISABLED", .prefer: "PREFERRED", .require: "REQUIRED", .verifyCA: "VERIFY_CA", .verifyFull: "VERIFY_IDENTITY"]
 
     public init?(_ string: String, engine selected: String? = nil) {
@@ -24,6 +26,10 @@ public nonisolated struct ConnectionURL: Equatable, Sendable {
         }
         if let ado = Self.ado(string) {
             self = ado
+            return
+        }
+        if let mongo = Self.mongo(string) {
+            self = mongo
             return
         }
 
@@ -76,11 +82,15 @@ public nonisolated struct ConnectionURL: Equatable, Sendable {
         database = connection.database
         path = connection.path
         tlsMode = connection.tls.mode
+        options = connection.options
     }
 
     public var string: String {
         if engine == "sqlite" {
             return "sqlite://" + (path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? path)
+        }
+        if engine == "mongodb" {
+            return mongoString
         }
 
         var components = URLComponents()
@@ -113,6 +123,68 @@ public nonisolated struct ConnectionURL: Equatable, Sendable {
             if tlsMode != .prefer { components.queryItems = [URLQueryItem(name: "sslmode", value: tlsMode.rawValue)] }
         }
         return components.string ?? ""
+    }
+
+    private var mongoString: String {
+        let isSRV = options["srv"] == "true"
+        var string = isSRV ? "mongodb+srv://" : "mongodb://"
+        if !user.isEmpty {
+            string += (user.addingPercentEncoding(withAllowedCharacters: .urlUserAllowed) ?? user)
+            string += password.map { ":" + ($0.addingPercentEncoding(withAllowedCharacters: .urlPasswordAllowed) ?? $0) } ?? ""
+            string += "@"
+        }
+        string += host + (port.map { ":\($0)" } ?? "")
+
+        var query = options.filter { $0.key != "srv" }.sorted { $0.key < $1.key }.map { item in
+            [item.key, item.value].map { $0.addingPercentEncoding(withAllowedCharacters: Self.queryAllowed) ?? $0 }.joined(separator: "=")
+        }
+        if tlsMode == .disable {
+            query.append("tls=false")
+        } else if !isSRV, tlsMode != .prefer {
+            query.append("tls=true")
+        }
+        if !database.isEmpty || !query.isEmpty { string += "/" + (database.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? database) }
+        return query.isEmpty ? string : string + "?" + query.joined(separator: "&")
+    }
+
+    private static func mongo(_ string: String) -> ConnectionURL? {
+        let lowercased = string.lowercased()
+        let isSRV = lowercased.hasPrefix("mongodb+srv://")
+        guard isSRV || lowercased.hasPrefix("mongodb://") else { return nil }
+
+        var url = ConnectionURL(engine: "mongodb")
+        var rest = string.dropFirst(isSRV ? "mongodb+srv://".count : "mongodb://".count)
+        let end = rest.firstIndex { $0 == "/" || $0 == "?" } ?? rest.endIndex
+        var authority = rest[..<end]
+        rest = rest[end...]
+        if let at = authority.lastIndex(of: "@") {
+            let credentials = authority[..<at].split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+            url.user = credentials[0].removingPercentEncoding ?? ""
+            url.password = credentials.count > 1 ? credentials[1].removingPercentEncoding : nil
+            authority = authority[authority.index(after: at)...]
+        }
+        if !authority.contains(","), let colon = authority.lastIndex(of: ":"), let port = Int(authority[authority.index(after: colon)...]) {
+            url.host = String(authority[..<colon])
+            url.port = port
+        } else {
+            url.host = String(authority)
+        }
+
+        let parts = rest.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+        url.database = parts.first.map { String($0.dropFirst()).removingPercentEncoding ?? "" } ?? ""
+        url.tlsMode = isSRV ? .require : .prefer
+        if isSRV { url.options["srv"] = "true" }
+        for pair in parts.dropFirst().first?.split(separator: "&") ?? [] {
+            let item = pair.split(separator: "=", maxSplits: 1).map { $0.removingPercentEncoding ?? String($0) }
+            guard let key = item.first else { continue }
+            let value = item.count > 1 ? item[1] : ""
+            switch key.lowercased() {
+            case "tls", "ssl": url.tlsMode = value.lowercased() == "true" ? .require : .disable
+            case let key where key.hasPrefix("tls"): continue
+            default: url.options[key] = value
+            }
+        }
+        return url
     }
 
     private static func sqlServerMode(encrypt: String?, trust: String?) -> TLSMode {
@@ -193,5 +265,6 @@ public extension SavedConnection {
         database = url.database
         path = url.path
         tls.mode = url.tlsMode
+        options = url.options
     }
 }

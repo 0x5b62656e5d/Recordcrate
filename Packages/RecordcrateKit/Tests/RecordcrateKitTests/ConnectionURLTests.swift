@@ -184,6 +184,39 @@ struct ConnectionURLTests {
         #expect(ConnectionURL("Database=shop;User Id=sa") == nil)
     }
 
+    @Test func parsesMongoDBSRV() throws {
+        let url = try #require(ConnectionURL("mongodb+srv://ad%40min:p%40ss@cluster0.abc.mongodb.net/shop?retryWrites=true&w=majority&appName=Cluster0"))
+
+        #expect(url.engine == "mongodb")
+        #expect(url.user == "ad@min")
+        #expect(url.password == "p@ss")
+        #expect(url.host == "cluster0.abc.mongodb.net")
+        #expect(url.port == nil)
+        #expect(url.database == "shop")
+        #expect(url.tlsMode == .require)
+        #expect(url.options == ["srv": "true", "retryWrites": "true", "w": "majority", "appName": "Cluster0"])
+    }
+
+    @Test func parsesMongoDBSeedLists() throws {
+        let url = try #require(ConnectionURL("mongodb://root:pw@h1:27017,h2:27018/?replicaSet=rs0&authSource=other&tls=true&tlsCAFile=%2Fca.pem"))
+
+        #expect(url.host == "h1:27017,h2:27018")
+        #expect(url.port == nil)
+        #expect(url.database == "")
+        #expect(url.tlsMode == .require)
+        #expect(url.options == ["replicaSet": "rs0", "authSource": "other"])
+    }
+
+    @Test(arguments: [
+        ("mongodb://railway@db.example.com:27017", TLSMode.prefer),
+        ("mongodb://db.example.com/app?ssl=false", .disable),
+        ("mongodb://db.example.com/app?tls=true", .require),
+        ("mongodb+srv://cluster0.abc.mongodb.net/?tls=false", .disable),
+    ])
+    func mapsMongoDBTLS(string: String, mode: TLSMode) throws {
+        #expect(try #require(ConnectionURL(string)).tlsMode == mode)
+    }
+
     @Test func parsesSQLite() {
         #expect(ConnectionURL("sqlite:///Users/me/notes%20book.db")?.path == "/Users/me/notes book.db")
         #expect(ConnectionURL("/tmp/notes.db")?.engine == "sqlite")
@@ -245,6 +278,23 @@ struct ConnectionURLTests {
         mssql.tls.mode = .disable
         #expect(mssql.url == "sqlserver://sa@sql.example.com:1433/master?encrypt=false")
 
+        var mongo = SavedConnection(engine: "mongodb")
+        mongo.host = "db.example.com"
+        mongo.port = 27017
+        mongo.user = "root"
+        mongo.database = "app"
+        mongo.tls.mode = .prefer
+        mongo.options = ["authSource": "admin"]
+        #expect(mongo.url == "mongodb://root@db.example.com:27017/app?authSource=admin")
+        mongo.options = ["srv": "true"]
+        mongo.port = nil
+        mongo.tls.mode = .require
+        #expect(mongo.url == "mongodb+srv://root@db.example.com/app")
+        mongo.options = [:]
+        mongo.database = ""
+        mongo.tls.mode = .disable
+        #expect(mongo.url == "mongodb://root@db.example.com/?tls=false")
+
         var sqlite = SavedConnection(engine: "sqlite")
         sqlite.path = "/Users/me/notes book.db"
         #expect(sqlite.url == "sqlite:///Users/me/notes%20book.db")
@@ -259,6 +309,10 @@ struct ConnectionURLTests {
         ("clickhouses://default@ch.example.com:8443/analytics", "clickhouse"),
         ("sqlserver://sa@sql.example.com:1433/master?encrypt=true", "mssql"),
         ("sqlserver://sa@sql.example.com/master?encrypt=true&trustServerCertificate=false", "mssql"),
+        ("mongodb://root@db.example.com:27017/app?authSource=admin", "mongodb"),
+        ("mongodb+srv://ada@cluster0.abc.mongodb.net/shop?appName=Cluster0&retryWrites=true", "mongodb"),
+        ("mongodb://root@h1:27017,h2:27018/?replicaSet=rs0&tls=true", "mongodb"),
+        ("mongodb://root@db.example.com/app?tls=false", "mongodb"),
     ])
     func roundTripsThroughSavedConnections(string: String, engine: String) throws {
         var connection = SavedConnection(engine: "sqlite")

@@ -50,6 +50,15 @@ struct ConnectionStoreTests {
         #expect(connections.first?.safeMode == .off)
         #expect(connections.first?.ssh == SavedConnection.SSH())
         #expect(connections.first?.ssh.enabled == false)
+        #expect(connections.first?.options == [:])
+    }
+
+    @Test func sendsOptionsOnlyWhenThereAreSome() {
+        var connection = SavedConnection(engine: "mongodb")
+        #expect(connection.connectParams(password: nil).options == nil)
+
+        connection.options = ["srv": "true"]
+        #expect(connection.connectParams(password: nil).options == ["srv": "true"])
     }
 
     @Test func sendsReadOnlyOnlyInReadOnlySafeMode() {

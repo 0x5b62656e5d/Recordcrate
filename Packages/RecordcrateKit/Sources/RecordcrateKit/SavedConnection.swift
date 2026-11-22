@@ -37,6 +37,7 @@ public nonisolated struct SavedConnection: Codable, Hashable, Identifiable, Send
     public var database = ""
     public var path = ""
     public var tls: TLS
+    public var options: [String: String] = [:]
     public var passwordPolicy = PasswordPolicy.keychain
     public var safeMode = SafeMode.off
     public var ssh = SSH()
@@ -56,6 +57,7 @@ public nonisolated struct SavedConnection: Codable, Hashable, Identifiable, Send
             database: database.nilIfEmpty,
             path: path.nilIfEmpty,
             tls: tls,
+            options: options.isEmpty ? nil : options,
             readOnly: safeMode == .readOnly
         )
         if let tunnelPort {
@@ -103,8 +105,12 @@ public nonisolated struct ConnectionStore: Sendable {
     }
 }
 
-// Lets connections saved before safe mode and SSH existed decode, as off.
+// Lets connections saved before safe mode, SSH and options existed decode, as off or empty.
 extension KeyedDecodingContainer {
+    nonisolated func decode(_ type: [String: String].Type, forKey key: Key) throws -> [String: String] {
+        try decodeIfPresent(type, forKey: key) ?? [:]
+    }
+
     nonisolated func decode(_ type: SavedConnection.SafeMode.Type, forKey key: Key) throws -> SavedConnection.SafeMode {
         try decodeIfPresent(type, forKey: key) ?? .off
     }
