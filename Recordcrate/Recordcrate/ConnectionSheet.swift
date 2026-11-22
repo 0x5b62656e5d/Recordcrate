@@ -13,6 +13,8 @@ struct ConnectionSheet: View {
         case failed(String)
     }
 
+    private static let aliases: [String: [String]] = ["mssql": ["mssql", "ms sql", "sql server", "azure"]]
+
     let isNew: Bool
 
     @Environment(Workspace.self) private var workspace
@@ -104,7 +106,7 @@ struct ConnectionSheet: View {
                 .textFieldStyle(.roundedBorder)
                 .padding([.horizontal, .top], 10)
 
-            List(workspace.engines.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }, selection: Binding { draft.engine } set: { if let id = $0 { select(id) } }) { engine in
+            List(workspace.engines.filter(matches), selection: Binding { draft.engine } set: { if let id = $0 { select(id) } }) { engine in
                 Label {
                     Text(engine.name)
                 } icon: {
@@ -119,6 +121,11 @@ struct ConnectionSheet: View {
         }
         .disabled(!isNew)
         .background(.black.opacity(0.1))
+    }
+
+    private func matches(_ engine: Engine) -> Bool {
+        let aliases = Self.aliases[engine.id] ?? []
+        return search.isEmpty || engine.name.localizedCaseInsensitiveContains(search) || aliases.contains { $0.localizedCaseInsensitiveContains(search) }
     }
 
     private var details: some View {
