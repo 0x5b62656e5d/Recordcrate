@@ -1,7 +1,7 @@
 import Foundation
 
-public nonisolated enum Dialect: Sendable {
-    case postgres, sqlite, redis
+public nonisolated enum Dialect: String, Codable, Sendable {
+    case postgres, mysql, sqlite, tsql, clickhouse, redis, mongo, partiql
 
     public init(engine: String) {
         self = switch engine {

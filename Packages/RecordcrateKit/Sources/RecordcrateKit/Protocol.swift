@@ -5,12 +5,34 @@ public nonisolated struct Engine: Codable, Hashable, Identifiable, Sendable {
         case network, file
     }
 
+    public enum Feature: String, Codable, Sendable {
+        case browse, execute, cancel, sessions, apply, structure, alter, comments, graph, keys
+    }
+
     public let id: String
     public let name: String
     public let connection: Connection
     public let defaultPort: Int?
     public let tls: Bool
     public let schemas: Bool
+    public let dialect: Dialect
+    public let features: Set<Feature>
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        connection = try container.decode(Connection.self, forKey: .connection)
+        defaultPort = try container.decodeIfPresent(Int.self, forKey: .defaultPort)
+        tls = try container.decode(Bool.self, forKey: .tls)
+        schemas = try container.decode(Bool.self, forKey: .schemas)
+        dialect = try container.decode(Dialect.self, forKey: .dialect)
+        features = Set(try container.decode([String].self, forKey: .features).compactMap(Feature.init))
+    }
+
+    public func has(_ feature: Feature) -> Bool {
+        features.contains(feature)
+    }
 }
 
 public nonisolated enum TLSMode: String, Codable, CaseIterable, Sendable {

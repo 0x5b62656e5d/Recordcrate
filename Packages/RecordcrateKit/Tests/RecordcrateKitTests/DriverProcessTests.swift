@@ -80,6 +80,21 @@ struct DriverProcessTests {
         #expect(matched)
     }
 
+    @Test func decodesEngineFeaturesIgnoringUnknownOnes() async throws {
+        let driver = try DriverProcess(executable: fakeDriver("""
+            read line
+            id=$(echo "$line" | sed -E 's/.*"id":([0-9]+).*/\\1/')
+            echo '{"jsonrpc":"2.0","id":'$id',"result":{"engines":[{"id":"redis","name":"Redis","connection":"network","default_port":6379,"tls":true,"schemas":false,"dialect":"redis","features":["browse","execute","keys","teleport"]}]}}'
+            """))
+
+        let engine = try #require(try await driver.describe().first)
+
+        #expect(engine.dialect == .redis)
+        #expect(engine.features == [.browse, .execute, .keys])
+        #expect(engine.has(.keys))
+        #expect(!engine.has(.structure))
+    }
+
     @Test func decodesBrowsePageWithNulls() async throws {
         let driver = try DriverProcess(executable: fakeDriver("""
             read line
