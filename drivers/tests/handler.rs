@@ -169,6 +169,16 @@ async fn describe() {
                         "graph",
                     ],
                 },
+                {
+                    "id": "mongodb",
+                    "name": "MongoDB",
+                    "connection": "network",
+                    "default_port": 27017,
+                    "tls": true,
+                    "schemas": false,
+                    "dialect": "mongo",
+                    "features": ["browse"],
+                },
             ]
         })
     );

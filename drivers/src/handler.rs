@@ -1,5 +1,5 @@
 use crate::Error;
-use crate::engines::{Session, clickhouse, mssql, mysql, postgres, redis, sqlite};
+use crate::engines::{Session, clickhouse, mongodb, mssql, mysql, postgres, redis, sqlite};
 use crate::params::{
     self, Alter, Apply, Browse, Cancel, Connect, EndSession, Execute, Graph, Objects, Schemas,
     Structure,
@@ -194,6 +194,17 @@ fn describe() -> Value {
                     "comments",
                     "graph",
                 ],
+            },
+            {
+                "id": "mongodb",
+                "name": "MongoDB",
+                "connection": "network",
+                "default_port": mongodb::DEFAULT_PORT,
+                "tls": true,
+                "schemas": false,
+                "types": mongodb::TYPES,
+                "dialect": "mongo",
+                "features": ["browse"],
             },
         ]
     })

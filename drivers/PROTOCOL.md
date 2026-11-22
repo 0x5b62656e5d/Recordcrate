@@ -81,11 +81,14 @@ Opens the connection. Must succeed before any method below; until then they fail
   "database": "omnivault",
   "path": null,
   "tls": { "mode": "require", "ca_file": null, "cert_file": null, "key_file": null, "server_name": null },
+  "options": {},
   "read_only": false
 }
 ```
 
 Fields an engine doesn't use are ignored. `tls` may be omitted, which means `disable`.
+
+`options` holds engine-specific settings taken from a connection URL's query string, and may be omitted. MongoDB reads `"srv": "true"` for a `mongodb+srv://` address, whose hosts come from DNS SRV records and which takes no port, and passes every other option (`authSource`, `replicaSet`, …) on as a URI option. Its `host` may also list several seeds, `a:27017,b:27017`. Credentials authenticate against `admin` unless `authSource` names another database.
 
 `read_only: true` makes the driver refuse every write, enforced as close to the server as the engine allows, so it holds for query tabs too. `apply` fails with `"This connection is read-only"`.
 
@@ -105,6 +108,8 @@ TLS modes:
 
 Microsoft SQL Server can't check a certificate's chain without also checking its name, so its `verify-ca` behaves like `verify-full`. Its `disable` turns encryption off entirely, which only works when the server allows it.
 
+MongoDB's `verify-ca` behaves like `verify-full` for the same reason, so through an SSH tunnel it offers only `require`. Without a `ca_file` it checks against the Mozilla roots rather than the system's, and it needs the client certificate and key in one PEM file, given as both `cert_file` and `key_file`.
+
 Result:
 
 ```json
@@ -118,6 +123,8 @@ Result:
 ```json
 [{ "name": "omnivault" }, { "name": "shop" }]
 ```
+
+MongoDB leaves out `admin`, `config` and `local`, except for the connection's own database, and lists only that one when the user may not list databases. Without a database in `connect` it lands on the first other database, or `test`.
 
 Switching database never needs a new process. Every method below names its database, and the driver keeps whatever server connections that requires.
 
@@ -158,9 +165,9 @@ One page of rows from a table, a view, or a key-value database.
 ```
 
 - `object` is null for key-value engines, which browse the whole database.
-- `filter` is a key pattern for key-value engines (`sessions:*`). For other engines it is a SQL boolean expression applied as the `WHERE` clause, such as `download AND created_at > now() - interval '1 day'`. It is the user's own SQL and runs as written; the driver only makes sure it can't end the statement and start another.
+- `filter` is a key pattern for key-value engines (`sessions:*`). For other engines it is a SQL boolean expression applied as the `WHERE` clause, such as `download AND created_at > now() - interval '1 day'`. It is the user's own SQL and runs as written; the driver only makes sure it can't end the statement and start another. For the `mongo` dialect it is a query document written the way mongosh accepts it: unquoted keys, single or double quotes, trailing commas, `ObjectId("…")`, `ISODate("…")`, `new Date(…)`, `NumberLong`, `NumberInt`, `NumberDecimal`, `/regex/flags`, `true`, `false` and `null`, such as `{ age: { $gt: 30 }, name: /^a/i }`.
 - `page` is null for the first page, then the `next_page` of the previous result. It is opaque to the app.
-- `sort` columns must be columns of the object; anything else is an error.
+- `sort` columns must be columns of the object; anything else is an error. MongoDB sorts by any field, adding `_id` last so pages stay stable.
 
 Result:
 
@@ -202,6 +209,8 @@ Table columns in a `browse` result also carry what editing needs. Query results 
 - `references` names the column a single-column foreign key points to, or null.
 
 The result also has `"primary_key": ["id"]`, the primary key's columns in order, or an empty list when the object has none or is a view.
+
+A MongoDB page's rows are its documents. The columns are `_id`, then every top-level field in the order it first appears on the page, and a missing field is null. `type` lists the BSON types seen on the page, such as `int | double`, and `kind` follows from them: mixed numbers share a numeric kind, and any object or array makes the column `json`. Scalars are text (an ObjectId as hex, a date as `2026-11-10 10:00:12.500+00:00`); objects and arrays are relaxed Extended JSON. `_id` is the primary key, with the default `ObjectId()`.
 
 ### `apply`
 

@@ -10,6 +10,7 @@ pub struct Connect {
     pub database: Option<String>,
     pub engine: String,
     pub host: Option<String>,
+    pub options: Option<HashMap<String, String>>,
     pub password: Option<String>,
     pub path: Option<String>,
     pub port: Option<u16>,

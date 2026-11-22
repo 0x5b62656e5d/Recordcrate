@@ -1,6 +1,7 @@
 pub mod changes;
 pub mod clickhouse;
 pub mod graph;
+pub mod mongodb;
 pub mod mssql;
 pub mod mysql;
 pub mod postgres;
@@ -24,6 +25,7 @@ pub const READ_ONLY: &str = "This connection is read-only";
 
 pub enum Session {
     Clickhouse(clickhouse::Session),
+    Mongodb(mongodb::Session),
     Mssql(mssql::Session),
     Mysql(mysql::Session),
     Postgres(postgres::Session),
@@ -118,6 +120,13 @@ impl Session {
 
                 Ok((Session::Clickhouse(session), connected))
             }
+            "mongodb" => {
+                let (session, connected) = mongodb::Session::connect(params)
+                    .await
+                    .map_err(mongodb::clean)?;
+
+                Ok((Session::Mongodb(session), connected))
+            }
             "mssql" => {
                 let (session, connected) = mssql::Session::connect(params).await?;
 
@@ -152,6 +161,7 @@ impl Session {
     pub async fn databases(&self) -> Result<Vec<Named>, Error> {
         match self {
             Session::Clickhouse(session) => session.databases().await,
+            Session::Mongodb(session) => session.databases().await.map_err(mongodb::clean),
             Session::Mssql(session) => session.databases().await,
             Session::Mysql(session) => session.databases().await,
             Session::Postgres(session) => session.databases().await,
@@ -163,6 +173,7 @@ impl Session {
     pub async fn schemas(&self, params: Schemas) -> Result<Vec<Named>, Error> {
         match self {
             Session::Clickhouse(_) => Err("ClickHouse has no schemas".into()),
+            Session::Mongodb(_) => Err("MongoDB has no schemas".into()),
             Session::Mssql(session) => session.schemas(&params.database).await,
             Session::Mysql(_) => Err("MySQL has no schemas".into()),
             Session::Postgres(session) => session.schemas(&params.database).await,
@@ -174,6 +185,10 @@ impl Session {
     pub async fn objects(&self, params: Objects) -> Result<Vec<Object>, Error> {
         match self {
             Session::Clickhouse(session) => session.objects(params).await,
+            Session::Mongodb(session) => session
+                .objects(&params.database)
+                .await
+                .map_err(mongodb::clean),
             Session::Mssql(session) => session.objects(params).await,
             Session::Mysql(session) => session.objects(params).await,
             Session::Postgres(session) => session.objects(params).await,
@@ -189,6 +204,7 @@ impl Session {
 
         match self {
             Session::Clickhouse(session) => session.browse(params).await,
+            Session::Mongodb(session) => session.browse(params).await.map_err(mongodb::clean),
             Session::Mssql(session) => session.browse(params).await,
             Session::Mysql(session) => session.browse(params).await,
             Session::Postgres(session) => session.browse(params).await,
@@ -200,6 +216,7 @@ impl Session {
     pub async fn apply(&self, params: Apply) -> Result<Applied, Error> {
         match self {
             Session::Clickhouse(_) => Err("ClickHouse row editing isn't supported".into()),
+            Session::Mongodb(_) => Err("MongoDB document editing isn't supported yet".into()),
             Session::Mssql(session) => session.apply(params).await,
             Session::Mysql(session) => session.apply(params).await,
             Session::Postgres(session) => session.apply(params).await,
@@ -211,6 +228,7 @@ impl Session {
     pub async fn structure(&self, params: Structure) -> Result<Definition, Error> {
         match self {
             Session::Clickhouse(session) => session.structure(params).await,
+            Session::Mongodb(_) => Err("MongoDB collection structure isn't supported yet".into()),
             Session::Mssql(session) => session.structure(params).await,
             Session::Mysql(session) => session.structure(params).await,
             Session::Postgres(session) => session.structure(params).await,
@@ -222,6 +240,7 @@ impl Session {
     pub async fn alter(&self, params: Alter) -> Result<Altered, Error> {
         match self {
             Session::Clickhouse(session) => session.alter(params).await,
+            Session::Mongodb(_) => Err("MongoDB collection structure isn't supported yet".into()),
             Session::Mssql(session) => session.alter(params).await,
             Session::Mysql(session) => session.alter(params).await,
             Session::Postgres(session) => session.alter(params).await,
@@ -233,6 +252,7 @@ impl Session {
     pub async fn graph(&self, params: Graph) -> Result<Diagram, Error> {
         match self {
             Session::Clickhouse(_) => Err("ClickHouse has no relationship graph".into()),
+            Session::Mongodb(_) => Err("MongoDB has no relationship graph".into()),
             Session::Mssql(session) => session.graph(params).await,
             Session::Mysql(session) => session.graph(params).await,
             Session::Postgres(session) => session.graph(params).await,
@@ -248,6 +268,7 @@ impl Session {
 
         match self {
             Session::Clickhouse(session) => session.execute(params).await,
+            Session::Mongodb(_) => Err("MongoDB queries aren't supported yet".into()),
             Session::Mssql(session) => session.execute(params).await,
             Session::Mysql(session) => session.execute(params).await,
             Session::Postgres(session) => session.execute(params).await,
@@ -259,6 +280,7 @@ impl Session {
     pub async fn cancel(&self, params: Cancel) -> Result<(), Error> {
         match self {
             Session::Clickhouse(session) => session.cancel(&params.query_id).await,
+            Session::Mongodb(_) => Err("MongoDB queries aren't supported yet".into()),
             Session::Mssql(session) => session.cancel(&params.query_id).await,
             Session::Mysql(session) => session.cancel(&params.query_id).await,
             Session::Postgres(session) => session.cancel(&params.query_id).await,
@@ -277,7 +299,7 @@ impl Session {
             Session::Postgres(session) => session.end_session(&params.session).await,
             Session::Clickhouse(session) => session.end_session(&params.session).await,
             Session::Mssql(session) => session.end_session(&params.session).await,
-            Session::Redis(_) | Session::Sqlite(_) => {}
+            Session::Mongodb(_) | Session::Redis(_) | Session::Sqlite(_) => {}
         }
     }
 }
