@@ -9,7 +9,7 @@ struct ConnectionStoreTests {
         #expect(try store.load().isEmpty)
     }
 
-    @Test(arguments: [("postgres", TLSMode.prefer), ("mysql", .prefer), ("mariadb", .prefer), ("redis", .disable), ("sqlite", .disable)])
+    @Test(arguments: [("postgres", TLSMode.prefer), ("cockroachdb", .prefer), ("mysql", .prefer), ("mariadb", .prefer), ("redis", .disable), ("sqlite", .disable)])
     func picksADefaultTLSMode(engine: String, mode: TLSMode) {
         #expect(SavedConnection(engine: engine).tls.mode == mode)
     }
