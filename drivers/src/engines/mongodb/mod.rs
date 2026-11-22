@@ -33,7 +33,7 @@ const FALLBACK_DATABASE: &str = "test";
 const HIDDEN_DATABASES: [&str; 3] = ["admin", "config", "local"];
 const ID: &str = "_id";
 const NEW_ID: &str = "ObjectId()";
-const PREFER_TLS_TIMEOUT: Duration = Duration::from_secs(5);
+const PREFER_TLS_TIMEOUT: Duration = Duration::from_secs(2);
 const SAMPLE_SIZE: i32 = 100;
 const SEPARATE_KEY: &str =
     "MongoDB needs the client certificate and its key in one PEM file; choose it for both";
