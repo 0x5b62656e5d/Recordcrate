@@ -6,6 +6,11 @@ struct SQLLexerTests {
     private let postgres = SQLLexer(dialect: .postgres)
     private let sqlite = SQLLexer(dialect: .sqlite)
     private let redis = SQLLexer(dialect: .redis)
+    private let mysql = SQLLexer(dialect: .mysql)
+    private let tsql = SQLLexer(dialect: .tsql)
+    private let clickhouse = SQLLexer(dialect: .clickhouse)
+    private let partiql = SQLLexer(dialect: .partiql)
+    private let mongo = SQLLexer(dialect: .mongo)
 
     @Test func picksDialectFromEngine() {
         #expect(Dialect(engine: "postgres") == .postgres)
@@ -47,6 +52,91 @@ struct SQLLexerTests {
         #expect(redis.isWrite("del a"))
         #expect(redis.isWrite("FLUSHALL"))
         #expect(redis.isWrite("EVAL \"return 1\" 0"))
+    }
+
+    @Test func classifiesReadsByDialect() {
+        #expect(!mysql.isWrite("SHOW TABLES"))
+        #expect(!mysql.isWrite("describe users"))
+        #expect(!mysql.isWrite("DESC users"))
+        #expect(!mysql.isWrite("# note\nEXPLAIN SELECT 1"))
+        #expect(mysql.isWrite("EXPLAIN ANALYZE SELECT 1"))
+        #expect(mysql.isWrite("REPLACE INTO t VALUES (1)"))
+        #expect(!tsql.isWrite("SELECT TOP 10 * FROM [users]"))
+        #expect(!tsql.isWrite("WITH a AS (SELECT 1 AS n) SELECT n FROM a"))
+        #expect(tsql.isWrite("SELECT * INTO backup FROM users"))
+        #expect(tsql.isWrite("EXEC sp_help 'users'"))
+        #expect(tsql.isWrite("SHOW TABLES"))
+        #expect(!clickhouse.isWrite("SHOW DATABASES"))
+        #expect(clickhouse.isWrite("OPTIMIZE TABLE t FINAL"))
+        #expect(!partiql.isWrite("SELECT * FROM \"Music\" WHERE Artist = 'Acme'"))
+        #expect(partiql.isWrite("UPDATE \"Music\" SET Plays = 1"))
+        #expect(mongo.isWrite("db.users.find({})"))
+        #expect(!mongo.isWrite("  "))
+    }
+
+    @Test func quotesIdentifiersAndStringsByDialect() {
+        #expect(Dialect.postgres.quote("a\"b") == "\"a\"\"b\"")
+        #expect(Dialect.sqlite.quote("a") == "\"a\"")
+        #expect(Dialect.partiql.quote("a") == "\"a\"")
+        #expect(Dialect.mysql.quote("a`b") == "`a``b`")
+        #expect(Dialect.clickhouse.quote("a") == "`a`")
+        #expect(Dialect.tsql.quote("a]b") == "[a]]b]")
+        #expect(Dialect.postgres.string(#"it's a\b"#) == #"'it''s a\b'"#)
+        #expect(Dialect.mysql.string(#"it's a\b"#) == #"'it''s a\\b'"#)
+    }
+
+    @Test func lexesMySQL() {
+        #expect(lex(mysql, "SELECT `a``b` # note\nFROM t") == [.keyword("SELECT"), .quotedIdentifier("`a``b`"), .comment("# note"), .keyword("FROM"), .identifier("t")])
+        #expect(lex(mysql, "a -- note\nb") == [.identifier("a"), .comment("-- note"), .identifier("b")])
+        #expect(lex(mysql, "1--2") == [.number("1"), .operator("--"), .number("2")])
+        #expect(lex(mysql, #"'it\'s' "a\"b" x"#) == [.string(#"'it\'s'"#), .string(#""a\"b""#), .identifier("x")])
+        #expect(lex(mysql, "@total") == [.parameter("@total")])
+        let text = "SELECT ';' # ;\n; SELECT 2"
+        #expect(substrings(text, mysql.statements(in: text)) == ["SELECT ';'", "SELECT 2"])
+    }
+
+    @Test func lexesTSQL() {
+        #expect(lex(tsql, "SELECT [a]]b], \"c\" FROM t WHERE n = N'é' AND v = @id") == [
+            .keyword("SELECT"), .quotedIdentifier("[a]]b]"), .punctuation(","), .quotedIdentifier("\"c\""), .keyword("FROM"), .identifier("t"),
+            .keyword("WHERE"), .identifier("n"), .operator("="), .string("N'é'"), .keyword("AND"), .identifier("v"), .operator("="), .parameter("@id"),
+        ])
+        #expect(lex(tsql, "go") == [.keyword("go")])
+        #expect(lex(postgres, "go") == [.identifier("go")])
+        #expect(lex(tsql, #"'a\' x"#) == [.string(#"'a\'"#), .identifier("x")])
+    }
+
+    @Test func splitsTSQLBatchesOnGo() {
+        let text = "SELECT 1\nGO\nSELECT 2; SELECT 3\n  go  \r\nSELECT go_on FROM t GO"
+        #expect(substrings(text, tsql.statements(in: text)) == ["SELECT 1", "SELECT 2", "SELECT 3", "SELECT go_on FROM t GO"])
+    }
+
+    @Test func keepsTSQLRoutinesTogetherUntilGo() {
+        let procedure = "CREATE OR ALTER PROCEDURE p AS BEGIN SELECT 1; SELECT 2; END"
+        let text = "DROP PROCEDURE p;\nGO\n\(procedure)\nGO\nEXEC p; EXEC p"
+        #expect(substrings(text, tsql.statements(in: text)) == ["DROP PROCEDURE p", procedure, "EXEC p", "EXEC p"])
+    }
+
+    @Test func lexesClickHouse() {
+        #expect(lex(clickhouse, #"SELECT `a`, "b" FROM t WHERE s = 'it\'s'"#) == [
+            .keyword("SELECT"), .quotedIdentifier("`a`"), .punctuation(","), .quotedIdentifier(#""b""#), .keyword("FROM"), .identifier("t"),
+            .keyword("WHERE"), .identifier("s"), .operator("="), .string(#"'it\'s'"#),
+        ])
+    }
+
+    @Test func lexesPartiQL() {
+        #expect(lex(partiql, #"SELECT "Plays" FROM "Music" WHERE a = 'it''s' -- c"#) == [
+            .keyword("SELECT"), .quotedIdentifier(#""Plays""#), .keyword("FROM"), .quotedIdentifier(#""Music""#), .keyword("WHERE"),
+            .identifier("a"), .operator("="), .string("'it''s'"), .comment("-- c"),
+        ])
+        #expect(lex(partiql, "`a`") != [.quotedIdentifier("`a`")])
+    }
+
+    @Test func treatsMongoTextAsOneStatement() {
+        let text = "  db.users.find({ name: \"a;b\" });\n// note\ndb.users.count()\n"
+        #expect(substrings(text, mongo.statements(in: text)) == ["db.users.find({ name: \"a;b\" });\n// note\ndb.users.count()"])
+        #expect(mongo.statement(at: 0, in: text) == mongo.statements(in: text).first)
+        #expect(lex(mongo, #"find('a\'b') // x"#) == [.identifier("find"), .punctuation("("), .string(#"'a\'b'"#), .punctuation(")"), .comment("// x")])
+        #expect(mongo.statements(in: " \n").isEmpty)
     }
 
     @Test func lexesBasicStatement() {

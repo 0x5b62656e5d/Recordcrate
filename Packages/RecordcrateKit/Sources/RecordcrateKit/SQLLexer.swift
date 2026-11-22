@@ -10,6 +10,23 @@ public nonisolated enum Dialect: String, Codable, Sendable {
         default: .sqlite
         }
     }
+
+    public func quote(_ identifier: String) -> String {
+        switch self {
+        case .mysql, .clickhouse: "`" + identifier.replacingOccurrences(of: "`", with: "``") + "`"
+        case .tsql: "[" + identifier.replacingOccurrences(of: "]", with: "]]") + "]"
+        default: "\"" + identifier.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        }
+    }
+
+    public func string(_ value: String) -> String {
+        let escaped = hasBackslashEscapes ? value.replacingOccurrences(of: "\\", with: "\\\\") : value
+        return "'" + escaped.replacingOccurrences(of: "'", with: "''") + "'"
+    }
+
+    var hasBackslashEscapes: Bool {
+        [.mysql, .clickhouse, .mongo].contains(self)
+    }
 }
 
 public nonisolated struct Token: Hashable, Sendable {
@@ -47,12 +64,13 @@ public nonisolated struct SQLLexer: Sendable {
         let words = tokens(in: statement).filter { $0.kind != .comment }.map { (statement as NSString).substring(with: $0.range).uppercased() }
         guard let first = words.first else { return false }
         guard dialect != .redis else { return !Self.redisReads.contains(first) }
+        guard Self.reads[dialect]?.contains(first) == true else { return true }
 
         switch first {
-        case "SELECT", "SHOW", "VALUES", "TABLE": return false
-        case "EXPLAIN": return words.contains("ANALYZE")
+        case "EXPLAIN", "DESCRIBE", "DESC": return words.contains("ANALYZE")
         case "WITH": return words.contains { ["INSERT", "UPDATE", "DELETE", "MERGE"].contains($0) }
-        default: return true
+        case "SELECT": return dialect == .tsql && words.contains("INTO")
+        default: return false
         }
     }
 
@@ -64,36 +82,43 @@ public nonisolated struct SQLLexer: Sendable {
     private func segments(_ s: [UInt16]) -> [Segment] {
         var segments: [Segment] = []
 
+        if dialect == .mongo {
+            return [Segment(end: s.count, statement: trimmed(s, 0, s.count))]
+        }
+
         if dialect == .redis {
             var start = 0
             while start <= s.count {
                 let end = s[start...].firstIndex(of: .newline) ?? s.count
-                var first = start, last = end
-                while first < last, isSpace(s[first]) { first += 1 }
-                while last > first, isSpace(s[last - 1]) { last -= 1 }
-                segments.append(Segment(end: end, statement: first < last ? NSRange(location: first, length: last - first) : nil))
+                segments.append(Segment(end: end, statement: trimmed(s, start, end)))
                 start = end + 1
             }
             return segments
         }
 
         var first: Token?, last: Token?
-        var isTrigger = false, depth = 0
+        var isTrigger = false, isRoutine = false, depth = 0
         for token in sqlTokens(s) {
-            if token.kind == .punctuation, s[token.range.location] == .semicolon, depth == 0 {
+            let isBatchEnd = dialect == .tsql && isBatchSeparator(s, token)
+            if isBatchEnd || (token.kind == .punctuation && s[token.range.location] == .semicolon && depth == 0 && !isRoutine) {
                 segments.append(Segment(end: NSMaxRange(token.range), statement: span(first, last)))
                 first = nil
                 last = nil
                 isTrigger = false
+                isRoutine = false
             } else if token.kind != .comment {
                 // A SQLite trigger body is BEGIN … END with semicolons inside, so it stays one statement.
                 if dialect == .sqlite, token.kind == .keyword {
-                    switch String(decoding: s[token.range.location..<NSMaxRange(token.range)], as: UTF16.self).uppercased() {
+                    switch text(s, token).uppercased() {
                     case "TRIGGER": isTrigger = true
                     case "BEGIN" where isTrigger, "CASE" where isTrigger: depth += 1
                     case "END" where depth > 0: depth -= 1
                     default: break
                     }
+                }
+                // T-SQL makes a procedure, function or trigger the whole batch, so its body runs to the next GO.
+                if dialect == .tsql, let first, ["CREATE", "ALTER"].contains(text(s, first).uppercased()), Self.routines.contains(text(s, token).uppercased()) {
+                    isRoutine = true
                 }
                 first = first ?? token
                 last = token
@@ -101,6 +126,28 @@ public nonisolated struct SQLLexer: Sendable {
         }
         segments.append(Segment(end: s.count, statement: span(first, last)))
         return segments
+    }
+
+    private func trimmed(_ s: [UInt16], _ start: Int, _ end: Int) -> NSRange? {
+        var first = start, last = end
+        while first < last, isSpace(s[first]) { first += 1 }
+        while last > first, isSpace(s[last - 1]) { last -= 1 }
+        return first < last ? NSRange(location: first, length: last - first) : nil
+    }
+
+    private func text(_ s: [UInt16], _ token: Token) -> String {
+        String(decoding: s[token.range.location..<NSMaxRange(token.range)], as: UTF16.self)
+    }
+
+    private func isBatchSeparator(_ s: [UInt16], _ token: Token) -> Bool {
+        guard isGo(s[token.range.location..<NSMaxRange(token.range)]) else { return false }
+        let before = s[..<token.range.location].lastIndex { !isSpace($0) || $0 == .newline }
+        let after = s[NSMaxRange(token.range)...].firstIndex { !isSpace($0) || $0 == .newline }
+        return before.map { s[$0] == .newline } != false && after.map { s[$0] == .newline } != false
+    }
+
+    private func isGo(_ word: ArraySlice<UInt16>) -> Bool {
+        word.count == 2 && word.first! | 0x20 == 0x67 && word.last! | 0x20 == 0x6F
     }
 
     private func span(_ first: Token?, _ last: Token?) -> NSRange? {
@@ -120,6 +167,15 @@ public nonisolated struct SQLLexer: Sendable {
 
         func skip(_ predicate: (UInt16) -> Bool) {
             while i < n, predicate(s[i]) { i += 1 }
+        }
+
+        func isLineComment(_ j: Int) -> Bool {
+            switch (s[j], at(j + 1)) {
+            case (.minus, .minus): dialect != .mongo && (dialect != .mysql || at(j + 2) <= .space)
+            case (.slash, .slash): dialect == .mongo
+            case (.hash, _): dialect == .mysql
+            default: false
+            }
         }
 
         func quoted(close: UInt16, backslashes: Bool = false) {
@@ -145,7 +201,7 @@ public nonisolated struct SQLLexer: Sendable {
             if isSpace(c) {
                 i += 1
                 continue
-            } else if c == .minus, at(i + 1) == .minus {
+            } else if isLineComment(i) {
                 skip { $0 != .newline && $0 != .carriageReturn }
                 kind = .comment
             } else if c == .slash, at(i + 1) == .star {
@@ -164,16 +220,20 @@ public nonisolated struct SQLLexer: Sendable {
                 }
                 i = min(i, n)
                 kind = .comment
-            } else if c == .apostrophe {
+            } else if c == .apostrophe || (c == .doubleQuote && [.mysql, .mongo].contains(dialect)) {
                 i += 1
-                quoted(close: .apostrophe)
+                quoted(close: c, backslashes: dialect.hasBackslashEscapes)
                 kind = .string
-            } else if c == .doubleQuote || (c == .backtick && dialect == .sqlite) {
+            } else if c == .doubleQuote || (c == .backtick && [.sqlite, .mysql, .clickhouse].contains(dialect)) {
                 i += 1
                 quoted(close: c)
                 kind = .quotedIdentifier
             } else if c == .openBracket, dialect == .sqlite {
                 i = s[i...].firstIndex(of: .closeBracket).map { $0 + 1 } ?? n
+                kind = .quotedIdentifier
+            } else if c == .openBracket, dialect == .tsql {
+                i += 1
+                quoted(close: .closeBracket)
                 kind = .quotedIdentifier
             } else if c == .dollar, dialect == .postgres, isDigit(at(i + 1)) {
                 i += 1
@@ -185,7 +245,7 @@ public nonisolated struct SQLLexer: Sendable {
             } else if c == .colon, at(i + 1) == .colon {
                 i += 2
                 kind = .operator
-            } else if (c == .colon || (dialect == .sqlite && (c == .at || c == .dollar))) && isIdentifierStart(at(i + 1)) {
+            } else if ((c == .colon && dialect != .mongo) || (c == .at && [.sqlite, .mysql, .tsql].contains(dialect)) || (c == .dollar && dialect == .sqlite)) && isIdentifierStart(at(i + 1)) {
                 i += 1
                 skip(isIdentifier)
                 kind = .parameter
@@ -200,14 +260,16 @@ public nonisolated struct SQLLexer: Sendable {
                 skip(isIdentifier)
                 if i - start == 1, at(i) == .apostrophe, Self.stringPrefixes.contains(c) {
                     i += 1
-                    quoted(close: .apostrophe, backslashes: dialect == .postgres && c | 0x20 == 0x65)
+                    quoted(close: .apostrophe, backslashes: dialect.hasBackslashEscapes || (dialect == .postgres && c | 0x20 == 0x65))
                     kind = .string
+                } else if dialect == .mongo {
+                    kind = .identifier
                 } else {
-                    kind = isKeyword(s[start..<i]) ? .keyword : .identifier
+                    kind = isKeyword(s[start..<i]) || (dialect == .tsql && isGo(s[start..<i])) ? .keyword : .identifier
                 }
             } else if isOperator(c) {
                 i += 1
-                while i < n, isOperator(s[i]), !(s[i] == .minus && at(i + 1) == .minus), !(s[i] == .slash && at(i + 1) == .star) { i += 1 }
+                while i < n, isOperator(s[i]), !isLineComment(i), !(s[i] == .slash && at(i + 1) == .star) { i += 1 }
                 kind = .operator
             } else {
                 i += 1
@@ -345,6 +407,17 @@ public nonisolated struct SQLLexer: Sendable {
         UNIQUE UNLOGGED UPDATE USER USING UUID VACUUM VALUES VARCHAR VARYING VIEW VIRTUAL WHEN WHERE WINDOW WITH WITHOUT ZONE
         """.split(separator: " ")
 
+    private static let reads: [Dialect: Set<String>] = [
+        .postgres: ["SELECT", "SHOW", "VALUES", "TABLE", "EXPLAIN", "WITH"],
+        .sqlite: ["SELECT", "SHOW", "VALUES", "TABLE", "EXPLAIN", "WITH"],
+        .mysql: ["SELECT", "SHOW", "VALUES", "TABLE", "EXPLAIN", "DESCRIBE", "DESC", "WITH"],
+        .tsql: ["SELECT", "WITH"],
+        .clickhouse: ["SELECT", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "EXISTS", "WITH"],
+        .partiql: ["SELECT"],
+    ]
+
+    private static let routines: Set = ["PROCEDURE", "PROC", "FUNCTION", "TRIGGER"]
+
     private static let redisReads: Set = [
         "GET", "MGET", "HGET", "HGETALL", "HMGET", "HKEYS", "HVALS", "HLEN", "LRANGE", "LLEN", "LINDEX", "SMEMBERS", "SISMEMBER", "SCARD",
         "ZRANGE", "ZRANGEBYSCORE", "ZSCORE", "ZCARD", "SCAN", "HSCAN", "SSCAN", "ZSCAN", "KEYS", "EXISTS", "TYPE", "TTL", "PTTL", "STRLEN",
@@ -362,6 +435,7 @@ private nonisolated extension UInt16 {
     static let carriageReturn: UInt16 = 0x0D
     static let space: UInt16 = 0x20
     static let doubleQuote: UInt16 = 0x22
+    static let hash: UInt16 = 0x23
     static let dollar: UInt16 = 0x24
     static let apostrophe: UInt16 = 0x27
     static let star: UInt16 = 0x2A
