@@ -64,8 +64,15 @@ struct SQLLexerTests {
         #expect(clickhouse.isWrite("OPTIMIZE TABLE t FINAL"))
         #expect(!partiql.isWrite("SELECT * FROM \"Music\" WHERE Artist = 'Acme'"))
         #expect(partiql.isWrite("UPDATE \"Music\" SET Plays = 1"))
-        #expect(mongo.isWrite("db.users.find({})"))
         #expect(!mongo.isWrite("  "))
+        #expect(!mongo.isWrite("db.users.find({ age: { $gt: 1 } }).sort({ age: -1 })"))
+        #expect(!mongo.isWrite("db.getCollection('users').countDocuments()"))
+        #expect(!mongo.isWrite("show collections"))
+        #expect(!mongo.isWrite("db.users.aggregate([{ $match: {} }])"))
+        #expect(!mongo.isWrite("db.runCommand({ ping: 1 })"))
+        #expect(mongo.isWrite("db.users.aggregate([{ $out: 'copy' }])"))
+        #expect(mongo.isWrite("db.users.insertOne({ name: 'find' })"))
+        #expect(mongo.isWrite("db.runCommand({ 'drop': 'users' })"))
     }
 
     @Test func quotesIdentifiersAndStringsByDialect() {
@@ -125,12 +132,23 @@ struct SQLLexerTests {
         #expect(lex(partiql, "`a`") != [.quotedIdentifier("`a`")])
     }
 
-    @Test func treatsMongoTextAsOneStatement() {
-        let text = "  db.users.find({ name: \"a;b\" });\n// note\ndb.users.count()\n"
-        #expect(substrings(text, mongo.statements(in: text)) == ["db.users.find({ name: \"a;b\" });\n// note\ndb.users.count()"])
+    @Test func splitsMongoStatements() {
+        let text = "  db.users.find({ name: \"a;b\",\n  age: 1 }); db.a.drop()\n// note\ndb.users.find()\n  .sort({ a: 1 }) // last\ndb.users.countDocuments(\n)\n"
+        #expect(substrings(text, mongo.statements(in: text)) == [
+            "db.users.find({ name: \"a;b\",\n  age: 1 })", "db.a.drop()", "db.users.find()\n  .sort({ a: 1 })", "db.users.countDocuments(\n)",
+        ])
         #expect(mongo.statement(at: 0, in: text) == mongo.statements(in: text).first)
-        #expect(lex(mongo, #"find('a\'b') // x"#) == [.identifier("find"), .punctuation("("), .string(#"'a\'b'"#), .punctuation(")"), .comment("// x")])
+        #expect(mongo.statement(at: (text as NSString).range(of: "// last").location, in: text) == mongo.statements(in: text)[2])
         #expect(mongo.statements(in: " \n").isEmpty)
+    }
+
+    @Test func lexesMongo() {
+        #expect(lex(mongo, #"find('a\'b') // x"#) == [.identifier("find"), .punctuation("("), .string(#"'a\'b'"#), .punctuation(")"), .comment("// x")])
+        #expect(lex(mongo, #"{ $gt: 5, name : /^a\/[/]b/i, "k": 1.5 }"#) == [
+            .punctuation("{"), .keyword("$gt"), .punctuation(":"), .number("5"), .punctuation(","), .quotedIdentifier("name"), .punctuation(":"),
+            .string(#"/^a\/[/]b/i"#), .punctuation(","), .string(#""k""#), .punctuation(":"), .number("1.5"), .punctuation("}"),
+        ])
+        #expect(lex(mongo, "a / 2") == [.identifier("a"), .operator("/"), .number("2")])
     }
 
     @Test func lexesBasicStatement() {

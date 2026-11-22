@@ -56,6 +56,7 @@ public nonisolated struct SQLLexer: Sendable {
         let words = tokens(in: statement).filter { $0.kind != .comment }.map { (statement as NSString).substring(with: $0.range).uppercased() }
         guard let first = words.first else { return false }
         guard dialect != .redis else { return !Self.redisReads.contains(first) }
+        guard dialect != .mongo else { return isMongoWrite(statement) }
         guard Self.reads[dialect]?.contains(first) == true else { return true }
 
         switch first {
@@ -63,6 +64,24 @@ public nonisolated struct SQLLexer: Sendable {
         case "WITH": return words.contains { ["INSERT", "UPDATE", "DELETE", "MERGE"].contains($0) }
         case "SELECT": return dialect == .tsql && words.contains("INTO")
         default: return false
+        }
+    }
+
+    private func isMongoWrite(_ statement: String) -> Bool {
+        let tokens = tokens(in: statement).filter { $0.kind != .comment }
+        let texts = tokens.map { (statement as NSString).substring(with: $0.range) }
+        guard texts.first != "show" else { return false }
+        let call = texts.indices.first { $0 + 1 < texts.count && texts[$0 + 1] == "(" && tokens[$0].kind == .identifier && texts[$0] != "getCollection" }
+        guard let call else { return true }
+
+        switch texts[call] {
+        case "aggregate":
+            return texts.contains("$out") || texts.contains("$merge")
+        case "runCommand":
+            let name = texts.dropFirst(call + 3).first?.trimmingCharacters(in: CharacterSet(charactersIn: "'\"")).lowercased()
+            return !Self.mongoReadCommands.contains(name ?? "")
+        default:
+            return !Self.mongoReads.contains(texts[call])
         }
     }
 
@@ -75,7 +94,7 @@ public nonisolated struct SQLLexer: Sendable {
         var segments: [Segment] = []
 
         if dialect == .mongo {
-            return [Segment(end: s.count, statement: trimmed(s, 0, s.count))]
+            return mongoSegments(s)
         }
 
         if dialect == .redis {
@@ -115,6 +134,33 @@ public nonisolated struct SQLLexer: Sendable {
                 first = first ?? token
                 last = token
             }
+        }
+        segments.append(Segment(end: s.count, statement: span(first, last)))
+        return segments
+    }
+
+    // A statement ends at a semicolon, or at a line break outside brackets unless the next line continues a chain with a dot.
+    private func mongoSegments(_ s: [UInt16]) -> [Segment] {
+        var segments: [Segment] = []
+        var first: Token?, last: Token?, depth = 0
+        for token in sqlTokens(s) where token.kind != .comment {
+            let c = s[token.range.location]
+            if let previous = last, depth == 0, c != .dot, s[previous.range.location] != .dot,
+               let newline = s[NSMaxRange(previous.range)..<token.range.location].firstIndex(of: .newline) {
+                segments.append(Segment(end: newline, statement: span(first, previous)))
+                first = nil
+            }
+            if token.kind == .punctuation, c == .semicolon, depth == 0 {
+                segments.append(Segment(end: NSMaxRange(token.range), statement: span(first, last)))
+                first = nil
+                last = nil
+                continue
+            }
+            if token.kind == .punctuation {
+                if Self.openers.contains(c) { depth += 1 } else if Self.closers.contains(c) { depth = max(depth - 1, 0) }
+            }
+            first = first ?? token
+            last = token
         }
         segments.append(Segment(end: s.count, statement: span(first, last)))
         return segments
@@ -241,6 +287,20 @@ public nonisolated struct SQLLexer: Sendable {
                 i += 1
                 skip(isIdentifier)
                 kind = .parameter
+            } else if c == .dollar, dialect == .mongo, isIdentifierStart(at(i + 1)) {
+                i += 1
+                skip(isIdentifier)
+                kind = .keyword
+            } else if c == .slash, dialect == .mongo, isRegexStart(tokens.last, s) {
+                i += 1
+                var isInClass = false
+                while i < n, s[i] != .newline, isInClass || s[i] != .slash {
+                    if s[i] == .openBracket { isInClass = true } else if s[i] == .closeBracket { isInClass = false }
+                    i += s[i] == .backslash ? 2 : 1
+                }
+                i = min(i + 1, n)
+                skip(isIdentifierStart)
+                kind = .string
             } else if c == .question, dialect == .sqlite {
                 i += 1
                 skip(isDigit)
@@ -255,7 +315,7 @@ public nonisolated struct SQLLexer: Sendable {
                     quoted(close: .apostrophe, backslashes: dialect.hasBackslashEscapes || (dialect == .postgres && c | 0x20 == 0x65))
                     kind = .string
                 } else if dialect == .mongo {
-                    kind = .identifier
+                    kind = s[i...].first { !isSpace($0) } == .colon ? .quotedIdentifier : .identifier
                 } else {
                     kind = isKeyword(s[start..<i]) || (dialect == .tsql && isGo(s[start..<i])) ? .keyword : .identifier
                 }
@@ -305,6 +365,11 @@ public nonisolated struct SQLLexer: Sendable {
             tokens.append(Token(kind: kind, range: NSRange(location: start, length: i - start)))
         }
         return tokens
+    }
+
+    private func isRegexStart(_ previous: Token?, _ s: [UInt16]) -> Bool {
+        guard let previous else { return true }
+        return previous.kind == .operator || (previous.kind == .punctuation && Self.regexPrefixes.contains(s[previous.range.location]))
     }
 
     private func number(_ s: [UInt16], _ i: inout Int) {
@@ -382,6 +447,9 @@ public nonisolated struct SQLLexer: Sendable {
     }
 
     private static let operators = Set("+-*/<>=~!@#%^&|".utf16)
+    private static let openers = Set("([{".utf16)
+    private static let closers = Set(")]}".utf16)
+    private static let regexPrefixes = Set("([{,:".utf16)
     private static let stringPrefixes = Set("eEbBxXnN".utf16)
 
     private static let keywords = """
@@ -409,6 +477,13 @@ public nonisolated struct SQLLexer: Sendable {
     ]
 
     private static let routines: Set = ["PROCEDURE", "PROC", "FUNCTION", "TRIGGER"]
+
+    private static let mongoReads: Set = ["find", "findOne", "countDocuments", "distinct", "getCollectionNames"]
+
+    private static let mongoReadCommands: Set = [
+        "buildinfo", "collstats", "connectionstatus", "count", "currentop", "datasize", "dbstats", "distinct", "explain", "find", "getparameter",
+        "hello", "hostinfo", "ismaster", "listcollections", "listdatabases", "listindexes", "ping",
+    ]
 
     private static let redisReads: Set = [
         "GET", "MGET", "HGET", "HGETALL", "HMGET", "HKEYS", "HVALS", "HLEN", "LRANGE", "LLEN", "LINDEX", "SMEMBERS", "SISMEMBER", "SCARD",
