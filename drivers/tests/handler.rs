@@ -12,7 +12,7 @@ async fn call(method: &str) -> Value {
 async fn ping() {
     let result: Value = call("ping").await;
     assert_eq!(result["name"], "recordcrate-drivers");
-    assert_eq!(result["protocol"], 5);
+    assert_eq!(result["protocol"], 6);
 }
 
 #[tokio::test]
@@ -29,6 +29,18 @@ async fn describe() {
                     "default_port": 5432,
                     "tls": true,
                     "schemas": true,
+                    "dialect": "postgres",
+                    "features": [
+                        "browse",
+                        "execute",
+                        "cancel",
+                        "sessions",
+                        "apply",
+                        "structure",
+                        "alter",
+                        "comments",
+                        "graph",
+                    ],
                 },
                 {
                     "id": "sqlite",
@@ -37,6 +49,8 @@ async fn describe() {
                     "default_port": null,
                     "tls": false,
                     "schemas": false,
+                    "dialect": "sqlite",
+                    "features": ["browse", "execute", "cancel", "apply", "structure", "alter", "graph"],
                 },
                 {
                     "id": "redis",
@@ -45,6 +59,8 @@ async fn describe() {
                     "default_port": 6379,
                     "tls": true,
                     "schemas": false,
+                    "dialect": "redis",
+                    "features": ["browse", "execute", "keys"],
                 },
             ]
         })

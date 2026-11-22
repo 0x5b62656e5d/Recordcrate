@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-const PROTOCOL_VERSION: u32 = 5;
+const PROTOCOL_VERSION: u32 = 6;
 
 pub type State = Arc<Mutex<Option<Arc<Session>>>>;
 
@@ -56,6 +56,18 @@ fn describe() -> Value {
                 "default_port": postgres::DEFAULT_PORT,
                 "tls": true,
                 "schemas": true,
+                "dialect": "postgres",
+                "features": [
+                    "browse",
+                    "execute",
+                    "cancel",
+                    "sessions",
+                    "apply",
+                    "structure",
+                    "alter",
+                    "comments",
+                    "graph",
+                ],
             },
             {
                 "id": "sqlite",
@@ -64,6 +76,8 @@ fn describe() -> Value {
                 "default_port": null,
                 "tls": false,
                 "schemas": false,
+                "dialect": "sqlite",
+                "features": ["browse", "execute", "cancel", "apply", "structure", "alter", "graph"],
             },
             {
                 "id": "redis",
@@ -72,6 +86,8 @@ fn describe() -> Value {
                 "default_port": redis::DEFAULT_PORT,
                 "tls": true,
                 "schemas": false,
+                "dialect": "redis",
+                "features": ["browse", "execute", "keys"],
             },
         ]
     })
