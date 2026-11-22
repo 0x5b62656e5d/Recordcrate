@@ -1,11 +1,14 @@
+pub mod execute;
 pub mod literal;
 pub mod values;
 
 use crate::Error;
+use crate::engines::queries::{CANCELLED, Queries};
 use crate::engines::{
-    Column, Connected, Editing, Named, Object, Page, TlsMode, Total, offset, required, tls_mode,
+    Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, TlsMode, Total, offset,
+    required, tls_mode,
 };
-use crate::params::{Browse, Connect, Sort, Tls};
+use crate::params::{Browse, Connect, Execute, Sort, Tls};
 use bson::{Bson, Document, doc};
 use futures_util::TryStreamExt;
 use mongodb::error::{ErrorKind, WriteFailure};
@@ -14,9 +17,12 @@ use mongodb::results::CollectionType;
 use mongodb::{Client, Collection, Database};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Notify;
 
 const APPLICATION_NAME: &str = "Recordcrate";
+const COMMENT_PREFIX: &str = "recordcrate:";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_PORT: u16 = 27017;
 const EXACT_COUNT_LIMIT: u64 = 1_000_000;
@@ -50,6 +56,7 @@ pub const TYPES: [&str; 14] = [
 pub struct Session {
     pub client: Client,
     pub database: String,
+    pub queries: Queries<Arc<Notify>>,
     pub read_only: bool,
     pub transactions: bool,
 }
@@ -100,6 +107,7 @@ impl Session {
         let session: Session = Session {
             client,
             database: database.clone(),
+            queries: Queries::default(),
             read_only: params.read_only,
             transactions,
         };
@@ -210,6 +218,88 @@ impl Session {
             rows,
             total,
         })
+    }
+}
+
+impl Session {
+    pub async fn execute(&self, params: Execute) -> Result<Outcome, Error> {
+        self.queries.register(&params.query_id)?;
+        let statement: execute::Statement = match execute::parse(&params.statement) {
+            Ok(statement) => statement,
+            Err(err) => return self.queries.finish(&params.query_id, Err(err)),
+        };
+        if self.read_only && execute::writes(&statement) {
+            return self.queries.finish(&params.query_id, Err(READ_ONLY.into()));
+        }
+        let notify: Arc<Notify> = Arc::new(Notify::new());
+        if let Err(err) = self.queries.start(&params.query_id, Arc::clone(&notify)) {
+            return self.queries.finish(&params.query_id, Err(err));
+        }
+
+        let comment: String = format!("{}{}", COMMENT_PREFIX, params.query_id);
+        let outcome: Result<Outcome, Error> = tokio::select! {
+            outcome = execute::run(
+                &self.client,
+                &params.database,
+                &statement,
+                params.limit as usize,
+                &comment,
+            ) => outcome.map_err(clean),
+            _ = notify.notified() => {
+                self.kill(&comment).await;
+
+                Err(CANCELLED.into())
+            }
+        };
+
+        self.queries.finish(&params.query_id, outcome)
+    }
+
+    pub async fn cancel(&self, query_id: &str) -> Result<(), Error> {
+        if self
+            .queries
+            .cancel(query_id, |notify| notify.notify_one())
+            .is_some()
+        {
+            log::info!("Cancelled query {}", query_id);
+        }
+
+        Ok(())
+    }
+
+    async fn kill(&self, comment: &str) {
+        let admin: Database = self.client.database("admin");
+        let found: Result<Document, mongodb::error::Error> = admin
+            .run_command(doc! {
+                "currentOp": 1,
+                "$or": [
+                    { "command.comment": comment },
+                    { "cursor.originatingCommand.comment": comment },
+                ],
+            })
+            .await;
+        let operations: Vec<Bson> = match found {
+            Ok(reply) => reply.get_array("inprog").cloned().unwrap_or_default(),
+            Err(err) => {
+                log::warn!("Could not look up the cancelled operation: {}", err);
+
+                return;
+            }
+        };
+
+        for operation in operations.iter().filter_map(Bson::as_document) {
+            let id: Bson = match operation.get("opid") {
+                Some(id) => id.clone(),
+                None => continue,
+            };
+            match admin
+                .run_command(doc! { "killOp": 1, "op": id.clone() })
+                .await
+            {
+                Ok(_) => log::info!("Killed operation {}", id),
+                Err(err) => log::warn!("Could not kill operation {}: {}", id, err),
+            }
+        }
     }
 }
 

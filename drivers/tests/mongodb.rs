@@ -433,3 +433,295 @@ async fn connection_settings() {
     let refused: String = call(&state, "connect", tunnelled).await.unwrap_err();
     assert!(refused.contains("SSH tunnel"), "{}", refused);
 }
+
+async fn execute(state: &State, database: &str, statement: &str) -> Result<Value, String> {
+    call(
+        state,
+        "execute",
+        json!({
+            "database": database,
+            "session": null,
+            "query_id": random(),
+            "statement": statement,
+            "limit": 100,
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn execute_statements() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_scratch(server, |server, name| async move {
+        let state: State = connected(&server, &name).await;
+
+        let found: Value = execute(
+            &state,
+            &name,
+            "db.people.find({ age: { $exists: true } }, { name: 1 }).sort({ age: -1 }).limit(5).skip(0);",
+        )
+        .await
+        .expect("find");
+        assert_eq!(names(&found), ["_id", "name"]);
+        assert_eq!(found["rows"], json!([["2", "Grace"], ["1", "Ada"]]));
+        assert!(found["columns"][0].get("nullable").is_none());
+        assert_eq!(found["truncated"], false);
+
+        let one: Value = execute(&state, &name, "db.getCollection('people').findOne({ _id: 3 })")
+            .await
+            .expect("findOne");
+        assert_eq!(column(&one, 0, "name"), "Linus");
+
+        let capped: Value = call(
+            &state,
+            "execute",
+            json!({ "database": name, "session": null, "query_id": random(), "statement": "db.items.find()", "limit": 10 }),
+        )
+        .await
+        .expect("capped find");
+        assert_eq!(capped["rows"].as_array().unwrap().len(), 10);
+        assert_eq!(capped["truncated"], true);
+
+        let grouped: Value = execute(
+            &state,
+            &name,
+            "db.items.aggregate([\n  { $group: { _id: null, total: { $sum: '$n' } } },\n  { $project: { _id: 0, total: 1 } },\n])",
+        )
+        .await
+        .expect("aggregate");
+        assert_eq!(grouped["rows"], json!([["300"]]));
+        assert_eq!(described(&grouped, "total")["kind"], "integer");
+
+        let documents: Value = execute(&state, &name, "db.aggregate([{ $documents: [{ a: 1 }, { a: 2 }] }])")
+            .await
+            .expect("database aggregate");
+        assert_eq!(documents["rows"], json!([["1"], ["2"]]));
+
+        let counted: Value = execute(&state, &name, "db.items.countDocuments({ n: { $lt: 5 } })")
+            .await
+            .expect("count");
+        assert_eq!(counted["rows"], json!([["5"]]));
+
+        let distinct: Value = execute(&state, &name, "db.people.distinct('name', { _id: { $lte: 2 } })")
+            .await
+            .expect("distinct");
+        assert_eq!(names(&distinct), ["name"]);
+        assert_eq!(distinct["rows"], json!([["Ada"], ["Grace"]]));
+
+        let inserted: Value = execute(
+            &state,
+            &name,
+            "db.people.insertOne({ _id: 10, name: 'Edsger', born: ISODate('1930-05-11'), big: NumberLong(9007199254740993), price: NumberDecimal('1.10'), id: ObjectId('64b7f0c2a1b2c3d4e5f60718'), pattern: /^e/i, at: new Date(0), ok: true, },)",
+        )
+        .await
+        .expect("insertOne");
+        assert_eq!(inserted["rows"], json!([["10"]]));
+        assert_eq!(inserted["affected"], 1);
+        let stored: Value = execute(&state, &name, "db.people.findOne({ _id: 10 })")
+            .await
+            .expect("stored");
+        assert_eq!(column(&stored, 0, "born"), "1930-05-11 00:00:00+00:00");
+        assert_eq!(described(&stored, "big")["type"], "long");
+        assert_eq!(column(&stored, 0, "big"), "9007199254740993");
+        assert_eq!(described(&stored, "price")["type"], "decimal");
+        assert_eq!(column(&stored, 0, "price"), "1.10");
+        assert_eq!(column(&stored, 0, "id"), "64b7f0c2a1b2c3d4e5f60718");
+        assert_eq!(described(&stored, "pattern")["type"], "regex");
+        assert_eq!(column(&stored, 0, "at"), "1970-01-01 00:00:00+00:00");
+
+        let many: Value = execute(&state, &name, "db.people.insertMany([{ _id: 11 }, { _id: 12 }])")
+            .await
+            .expect("insertMany");
+        assert_eq!(many["rows"], json!([["[11,12]"]]));
+        assert_eq!(many["affected"], 2);
+
+        let updated: Value = execute(&state, &name, "db.people.updateOne({ _id: 11 }, { $set: { name: \"Barbara\" } })")
+            .await
+            .expect("updateOne");
+        assert_eq!(names(&updated), ["matchedCount", "modifiedCount", "upsertedId"]);
+        assert_eq!(updated["rows"], json!([["1", "1", null]]));
+        assert_eq!(updated["affected"], 1);
+
+        let upserted: Value = execute(&state, &name, "db.people.updateOne({ _id: 13 }, { $set: { name: 'New' } }, { upsert: true })")
+            .await
+            .expect("upsert");
+        assert_eq!(upserted["rows"], json!([["0", "0", "13"]]));
+
+        let piped: Value = execute(&state, &name, "db.people.updateMany({ _id: { $gte: 11 } }, [{ $set: { flag: true } }])")
+            .await
+            .expect("updateMany");
+        assert_eq!(piped["rows"], json!([["3", "3", null]]));
+
+        let replaced: Value = execute(&state, &name, "db.people.replaceOne({ _id: 12 }, { name: 'Replaced' })")
+            .await
+            .expect("replaceOne");
+        assert_eq!(replaced["affected"], 1);
+
+        let deleted: Value = execute(&state, &name, "db.people.deleteOne({ _id: 13 })")
+            .await
+            .expect("deleteOne");
+        assert_eq!(deleted["rows"], json!([["1"]]));
+        let cleared: Value = execute(&state, &name, "db.people.deleteMany({ _id: { $gte: 10 } })")
+            .await
+            .expect("deleteMany");
+        assert_eq!(cleared["affected"], 3);
+
+        let index: Value = execute(&state, &name, "db.people.createIndex({ name: 1, age: -1 }, { unique: true })")
+            .await
+            .expect("createIndex");
+        assert_eq!(index["rows"], json!([["name_1_age_-1"]]));
+        let dropped: Value = execute(&state, &name, "db.people.dropIndex('name_1_age_-1')")
+            .await
+            .expect("dropIndex");
+        assert_eq!(dropped["columns"], json!([]));
+
+        let command: Value = execute(&state, &name, "db.runCommand({ ping: 1 })")
+            .await
+            .expect("runCommand");
+        assert_eq!(column(&command, 0, "ok"), "1");
+
+        let collections: Value = execute(&state, &name, "db.getCollectionNames()")
+            .await
+            .expect("getCollectionNames");
+        assert_eq!(collections["rows"], json!([["adults"], ["items"], ["people"]]));
+        let shown: Value = execute(&state, &name, "show collections")
+            .await
+            .expect("show collections");
+        assert_eq!(shown["rows"], collections["rows"]);
+        let databases: Value = execute(&state, &name, "show dbs").await.expect("show dbs");
+        assert_eq!(names(&databases), ["name", "sizeOnDisk", "empty"]);
+        assert!(databases["rows"].as_array().unwrap().iter().any(|row| row[0] == name.as_str()));
+
+        execute(&state, &name, "db.items.drop()").await.expect("drop");
+        let after: Value = execute(&state, &name, "show collections").await.expect("after drop");
+        assert_eq!(after["rows"], json!([["adults"], ["people"]]));
+
+        let unsupported: String = execute(&state, &name, "SELECT 1").await.unwrap_err();
+        assert!(unsupported.starts_with("Supported statements are db.<collection>.find"), "{}", unsupported);
+        let unknown: String = execute(&state, &name, "db.people.bulkWrite([])").await.unwrap_err();
+        assert!(unknown.starts_with("Supported statements"), "{}", unknown);
+        let chained: String = execute(&state, &name, "db.people.find().toArray()").await.unwrap_err();
+        assert_eq!(chained, "find() can't be followed by .toArray(); use .sort(), .limit(), .skip()");
+        let syntax: String = execute(&state, &name, "db.people.find({ name: 'x' ").await.unwrap_err();
+        assert_eq!(syntax, "Expected '}' at the end");
+        let server_error: String = execute(&state, &name, "db.people.find({ $bad: 1 })").await.unwrap_err();
+        assert!(server_error.contains("$bad"), "{}", server_error);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn execute_read_only() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_scratch(server, |server, name| async move {
+        let state: State = State::default();
+        let mut params: Value = connect_params(&server, &name, "disable");
+        params["read_only"] = json!(true);
+        call(&state, "connect", params).await.expect("connect");
+
+        for statement in [
+            "db.people.find()",
+            "db.people.aggregate([{ $match: {} }])",
+            "db.people.countDocuments()",
+            "db.runCommand({ ping: 1 })",
+            "show collections",
+        ] {
+            execute(&state, &name, statement)
+                .await
+                .unwrap_or_else(|err| panic!("{}: {}", statement, err));
+        }
+        for statement in [
+            "db.people.insertOne({ _id: 9 })",
+            "db.people.updateMany({}, { $set: { a: 1 } })",
+            "db.people.deleteMany({})",
+            "db.people.aggregate([{ $out: 'copy' }])",
+            "db.runCommand({ drop: 'people' })",
+            "db.people.createIndex({ a: 1 })",
+            "db.people.drop()",
+        ] {
+            assert_eq!(
+                execute(&state, &name, statement).await.unwrap_err(),
+                "This connection is read-only",
+                "{}",
+                statement
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn execute_cancel() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_scratch(server, |server, name| async move {
+        let state: State = connected(&server, &name).await;
+        let query_id: String = random();
+        let running = {
+            let state: State = Arc::clone(&state);
+            let name: String = name.clone();
+            let query_id: String = query_id.clone();
+            tokio::spawn(async move {
+                call(
+                    &state,
+                    "execute",
+                    json!({
+                        "database": name,
+                        "session": null,
+                        "query_id": query_id,
+                        "statement": "db.people.aggregate([{ $set: { a: { $range: [0, 20000] }, b: { $range: [0, 20000] } } }, { $unwind: '$a' }, { $unwind: '$b' }, { $count: 'n' }])",
+                        "limit": 100,
+                    }),
+                )
+                .await
+            })
+        };
+
+        let client: Client = admin(&server).await;
+        let comment: String = format!("recordcrate:{}", query_id);
+        let filter: Document = doc! { "currentOp": 1, "command.comment": comment.as_str() };
+        let mut seen: bool = false;
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let reply: Document = client.database("admin").run_command(filter.clone()).await.expect("currentOp");
+            if !reply.get_array("inprog").expect("inprog").is_empty() {
+                seen = true;
+
+                break;
+            }
+        }
+        assert!(seen, "the query never showed up on the server");
+
+        let started: std::time::Instant = std::time::Instant::now();
+        call(&state, "cancel", json!({ "query_id": query_id })).await.expect("cancel");
+        let outcome: Result<Value, String> = running.await.expect("join");
+        assert_eq!(outcome.unwrap_err(), "Query cancelled");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+
+        let mut gone: bool = false;
+        for _ in 0..30 {
+            let reply: Document = client.database("admin").run_command(filter.clone()).await.expect("currentOp");
+            if reply.get_array("inprog").expect("inprog").is_empty() {
+                gone = true;
+
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(gone, "the server kept running the cancelled query");
+
+        call(&state, "cancel", json!({ "query_id": query_id })).await.expect("cancel again");
+    })
+    .await;
+}

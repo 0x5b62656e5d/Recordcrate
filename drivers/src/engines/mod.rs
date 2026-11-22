@@ -268,7 +268,7 @@ impl Session {
 
         match self {
             Session::Clickhouse(session) => session.execute(params).await,
-            Session::Mongodb(_) => Err("MongoDB queries aren't supported yet".into()),
+            Session::Mongodb(session) => session.execute(params).await,
             Session::Mssql(session) => session.execute(params).await,
             Session::Mysql(session) => session.execute(params).await,
             Session::Postgres(session) => session.execute(params).await,
@@ -280,7 +280,7 @@ impl Session {
     pub async fn cancel(&self, params: Cancel) -> Result<(), Error> {
         match self {
             Session::Clickhouse(session) => session.cancel(&params.query_id).await,
-            Session::Mongodb(_) => Err("MongoDB queries aren't supported yet".into()),
+            Session::Mongodb(session) => session.cancel(&params.query_id).await,
             Session::Mssql(session) => session.cancel(&params.query_id).await,
             Session::Mysql(session) => session.cancel(&params.query_id).await,
             Session::Postgres(session) => session.cancel(&params.query_id).await,

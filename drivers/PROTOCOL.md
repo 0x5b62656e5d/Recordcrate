@@ -94,6 +94,8 @@ Fields an engine doesn't use are ignored. `tls` may be omitted, which means `dis
 
 Microsoft SQL Server has no read-only session. There `read_only` refuses `apply` and `alter`, rejects `COMMIT` and `ROLLBACK`, and runs each `execute` inside a transaction that is always rolled back, failing if a statement ended that transaction early. Dynamic SQL, procedures and non-transactional commands can still write, so on Microsoft SQL Server it is a safeguard, not a guarantee.
 
+MongoDB has no read-only session either. There `read_only` refuses `apply` and `alter`, and `execute` runs only reads: `find`, `findOne`, `countDocuments`, `distinct`, `aggregate` without `$out` or `$merge`, `getCollectionNames`, `show`, and `runCommand` with a command known to only read, such as `ping`, `hello`, `dbStats`, `collStats`, `listIndexes` or `explain`.
+
 TLS modes:
 
 | Mode | Behaviour |
@@ -262,6 +264,7 @@ Runs one statement. The app splits scripts into statements and sends them one at
 - `query_id` names this run for `cancel`.
 - At most `limit` rows come back; the driver discards the rest instead of buffering it.
 - For key-value engines, `statement` is one command line, such as `HGETALL user:1`. Arguments are split on spaces, with single or double quotes around arguments that contain them.
+- For the `mongo` dialect, `statement` is one mongosh statement: `db.<collection>.find(filter, projection)` with optional `.sort()`, `.limit()` and `.skip()`, `findOne`, `aggregate([…])`, `countDocuments`, `distinct`, `insertOne`, `insertMany`, `updateOne`, `updateMany`, `replaceOne` (each with an optional `{ upsert: true }`), `deleteOne`, `deleteMany`, `createIndex`, `dropIndex` and `drop()`, or `db.aggregate([…])`, `db.runCommand({…})`, `db.getCollectionNames()`, `show collections` and `show dbs`. `db.getCollection("name")` reaches any collection. Arguments are written as in `browse` filters. Anything else is an error that lists what is supported.
 
 Result:
 
@@ -280,9 +283,13 @@ Result:
 
 A key-value reply becomes rows: a list is one row per item in a `value` column, a map is `field` and `value` columns, and anything else is a single row. Nested replies are rendered as JSON text.
 
+MongoDB's `find`, `aggregate` and `distinct` return documents flattened as in `browse`. A write returns one row summing it up (`insertedId`, `insertedIds`, `matchedCount`, `modifiedCount` and `upsertedId`, or `deletedCount`) and sets `affected`. `runCommand` returns its reply as one row, and `createIndex` the new index's name.
+
 ### `cancel`
 
 Params `{ "query_id": "9F2D…" }`, result `{}`. Stops that `execute` if it is still running; its response is then the error `"Query cancelled"`. Cancelling something that already finished does nothing. Engines that can't cancel return an error.
+
+MongoDB tags each statement with the comment `recordcrate:<query_id>`. Cancelling abandons the request and kills the server operation carrying that comment with `killOp`.
 
 Microsoft SQL Server cancels with a TDS attention, after which its client library can't reuse the connection, so the driver closes it and the session's next statement reconnects. The session loses its temporary tables, `SET` options and open transaction. A result cut off at `limit` is read to the end inside a transaction, and otherwise for up to a second before it is cancelled the same way.
 
