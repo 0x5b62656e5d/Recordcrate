@@ -131,6 +131,16 @@ async fn describe() {
                     "dialect": "redis",
                     "features": ["browse", "execute", "keys"],
                 },
+                {
+                    "id": "clickhouse",
+                    "name": "ClickHouse",
+                    "connection": "network",
+                    "default_port": 8123,
+                    "tls": true,
+                    "schemas": false,
+                    "dialect": "clickhouse",
+                    "features": ["browse"],
+                },
             ]
         })
     );

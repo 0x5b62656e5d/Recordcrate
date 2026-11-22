@@ -1,5 +1,5 @@
 use crate::Error;
-use crate::engines::{Session, mysql, postgres, redis, sqlite};
+use crate::engines::{Session, clickhouse, mysql, postgres, redis, sqlite};
 use crate::params::{
     self, Alter, Apply, Browse, Cancel, Connect, EndSession, Execute, Graph, Objects, Schemas,
     Structure,
@@ -154,6 +154,17 @@ fn describe() -> Value {
                 "types": [],
                 "dialect": "redis",
                 "features": ["browse", "execute", "keys"],
+            },
+            {
+                "id": "clickhouse",
+                "name": "ClickHouse",
+                "connection": "network",
+                "default_port": clickhouse::DEFAULT_PORT,
+                "tls": true,
+                "schemas": false,
+                "types": clickhouse::TYPES,
+                "dialect": "clickhouse",
+                "features": ["browse"],
             },
         ]
     })
