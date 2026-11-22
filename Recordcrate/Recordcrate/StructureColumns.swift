@@ -211,6 +211,7 @@ struct StructureColumns: View {
         let type = switch editor.engine.dialect {
         case .sqlite: "TEXT"
         case .tsql: "nvarchar(255)"
+        case .mongo: "string"
         default: "text"
         }
         let name = editor.uniqueName("column", in: editor.draft.columns.map(\.value.name))
