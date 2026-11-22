@@ -24,8 +24,8 @@ public nonisolated struct ConnectionURL: Equatable, Sendable {
 
         guard let components = URLComponents(string: string), let scheme = components.scheme?.lowercased() else { return nil }
         switch scheme {
-        case "postgres", "postgresql":
-            engine = "postgres"
+        case "postgres", "postgresql", "cockroachdb":
+            engine = scheme == "cockroachdb" ? scheme : "postgres"
             database = String(components.path.dropFirst())
             let sslmode = components.queryItems?.first { $0.name == "sslmode" }?.value
             tlsMode = sslmode == "allow" ? .prefer : sslmode.flatMap(TLSMode.init(rawValue:)) ?? .prefer

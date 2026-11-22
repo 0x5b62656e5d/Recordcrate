@@ -28,6 +28,23 @@ struct ConnectionURLTests {
         #expect(try #require(ConnectionURL("postgres://localhost/db\(query)")).tlsMode == mode)
     }
 
+    @Test func parsesCockroachDB() throws {
+        let url = try #require(ConnectionURL("cockroachdb://root@db.example.com:26257/defaultdb?sslmode=disable"))
+
+        #expect(url.engine == "cockroachdb")
+        #expect(url.user == "root")
+        #expect(url.password == nil)
+        #expect(url.host == "db.example.com")
+        #expect(url.port == 26257)
+        #expect(url.database == "defaultdb")
+        #expect(url.tlsMode == .disable)
+        #expect(try #require(ConnectionURL("cockroachdb://localhost")).tlsMode == .prefer)
+    }
+
+    @Test func keepsPostgresSchemesOnTheCockroachDBPort() throws {
+        #expect(try #require(ConnectionURL("postgresql://root@db.example.com:26257/defaultdb")).engine == "postgres")
+    }
+
     @Test func parsesRedis() throws {
         let secure = try #require(ConnectionURL("rediss://default:s%2Fecret@cache.example.com:6380/3"))
         #expect(secure.engine == "redis")
@@ -131,6 +148,7 @@ struct ConnectionURLTests {
         ("postgres://admin@db.example.com:6543/shop?sslmode=verify-ca", "postgres"),
         ("mysql://root@db.example.com:3306/shop?ssl-mode=VERIFY_CA", "mysql"),
         ("mariadb://railway@db.example.com/railway?ssl-mode=DISABLED", "mariadb"),
+        ("cockroachdb://root@db.example.com:26257/defaultdb?sslmode=disable", "cockroachdb"),
     ])
     func roundTripsThroughSavedConnections(string: String, engine: String) throws {
         var connection = SavedConnection(engine: "sqlite")
