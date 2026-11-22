@@ -423,14 +423,19 @@ impl Session {
             let oid: u32 = relation(client, schema, object).await?.get(0);
             Some(structure::inspect(client, self.flavor, oid, schema, object).await?)
         };
-        let steps: Vec<alter::Step> =
-            alter::plan(schema, object, current.as_ref(), &params.changes)?;
+        let steps: Vec<alter::Step> = alter::plan(
+            self.flavor,
+            schema,
+            object,
+            current.as_ref(),
+            &params.changes,
+        )?;
         let statements: Vec<String> = steps.iter().map(|step| step.sql.clone()).collect();
         if params.preview {
             return Ok(Altered { statements });
         }
 
-        alter::run(client, &steps).await?;
+        alter::run(client, self.flavor, &steps).await?;
         log::info!(
             "Altered {}.{} with {} statements",
             schema,

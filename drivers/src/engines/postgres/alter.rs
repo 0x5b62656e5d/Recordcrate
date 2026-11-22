@@ -1,9 +1,9 @@
-use super::db_error;
 use super::structure::Inspected;
+use super::{Flavor, db_error};
 use crate::Error;
 use crate::engines::structure::{
     self, Check, Definition, Field, ForeignKey, Index, action, check_type, columns, existing,
-    filled, given, list, named, need, numbered, unused,
+    filled, given, label, list, named, need, numbered, unused,
 };
 use crate::engines::{quote, string_literal};
 use crate::params::Edit;
@@ -25,12 +25,14 @@ struct Model {
 }
 
 struct Names<'a> {
+    flavor: Flavor,
     object: &'a str,
     schema: &'a str,
     table: String,
 }
 
 pub fn plan(
+    flavor: Flavor,
     schema: &str,
     object: &str,
     current: Option<&Inspected>,
@@ -50,6 +52,7 @@ pub fn plan(
         },
     };
     let names: Names = Names {
+        flavor,
         object,
         schema,
         table: format!("{}.{}", quote(schema), quote(object)),
@@ -69,7 +72,11 @@ pub fn plan(
     Ok(steps)
 }
 
-pub async fn run(client: &Client, steps: &[Step]) -> Result<(), Error> {
+pub async fn run(client: &Client, flavor: Flavor, steps: &[Step]) -> Result<(), Error> {
+    if flavor == Flavor::Cockroach {
+        return run_each(client, steps).await;
+    }
+
     client.batch_execute("BEGIN").await.map_err(db_error)?;
     for step in steps {
         if let Err(err) = client.execute(step.sql.as_str(), &[]).await {
@@ -81,6 +88,31 @@ pub async fn run(client: &Client, steps: &[Step]) -> Result<(), Error> {
         }
     }
     client.batch_execute("COMMIT").await.map_err(db_error)?;
+
+    Ok(())
+}
+
+async fn run_each(client: &Client, steps: &[Step]) -> Result<(), Error> {
+    let mut applied: Vec<usize> = Vec::new();
+    for step in steps {
+        if let Err(err) = client.batch_execute(&step.sql).await {
+            applied.retain(|number| *number != step.change);
+            let message: String = format!("Change {}: {}", step.change, db_error(err));
+            if applied.is_empty() {
+                return Err(message.into());
+            }
+
+            return Err(format!(
+                "{} ({} already applied)",
+                message,
+                label(&applied).to_lowercase()
+            )
+            .into());
+        }
+        if !applied.contains(&step.change) {
+            applied.push(step.change);
+        }
+    }
 
     Ok(())
 }
@@ -199,6 +231,18 @@ fn step(model: &mut Model, names: &Names, change: &Edit) -> Result<Vec<String>, 
             let keys: Vec<String> = list(&change.columns, "columns")?;
             for key in &keys {
                 existing(&model.columns, key, "column")?;
+            }
+            if names.flavor == Flavor::Cockroach {
+                if keys.is_empty() {
+                    return Err("CockroachDB tables always have a primary key".into());
+                }
+                sql.push(format!(
+                    "ALTER TABLE {} ALTER PRIMARY KEY USING COLUMNS ({})",
+                    table,
+                    columns(&keys)
+                ));
+
+                return Ok(sql);
             }
             if let Some(primary) = model.primary.take() {
                 sql.push(format!(
