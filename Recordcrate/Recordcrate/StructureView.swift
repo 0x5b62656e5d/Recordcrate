@@ -145,7 +145,7 @@ struct StructureView: View {
             }
             Divider()
             HStack {
-                if editor.isEditable {
+                if editor.canEdit(.triggers) {
                     Button("Drop Trigger", systemImage: "minus") {
                         if let selected { editor.remove(\.triggers, [selected.id], "Drop Trigger") }
                     }
@@ -153,8 +153,10 @@ struct StructureView: View {
                     .help("Drop the selected trigger")
                 }
                 Spacer()
-                Button("New Trigger…") { workspace.newQuery(editor.triggerTemplate, on: ref) }
-                    .disabled(editor.original?.kind != .table)
+                if editor.allows(.triggers) {
+                    Button("New Trigger…") { workspace.newQuery(editor.triggerTemplate, on: ref) }
+                        .disabled(editor.original?.kind != .table)
+                }
             }
             .labelStyle(.iconOnly)
             .padding(.horizontal, 10)

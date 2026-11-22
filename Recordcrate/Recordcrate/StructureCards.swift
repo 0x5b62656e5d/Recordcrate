@@ -11,12 +11,12 @@ struct StructureCards: View {
 
     var body: some View {
         VStack(spacing: 16) {
-            primaryKey
+            if shows(.primaryKey, isEmpty: editor.draft.primaryKey.isEmpty) { primaryKey }
             if !editor.isNew {
-                indexes
-                relations
-                checks
-                triggers
+                if shows(.indexes, isEmpty: editor.draft.indexes.isEmpty) { indexes }
+                if shows(.foreignKeys, isEmpty: editor.draft.foreignKeys.isEmpty && (editor.original?.referencedBy ?? []).isEmpty) { relations }
+                if shows(.checks, isEmpty: editor.draft.checks.isEmpty) { checks }
+                if shows(.triggers, isEmpty: editor.draft.triggers.isEmpty) { triggers }
             }
         }
     }
@@ -26,7 +26,7 @@ struct StructureCards: View {
         let isEdited = !editor.isNew && key != editor.renamed(editor.original?.primaryKey ?? [])
         let name = editor.draft.indexes.first { $0.value.primary }?.value.name ?? ""
 
-        return card("Primary key") {
+        return card("Primary key", section: .primaryKey) {
             plus { isChoosingKey = true }
                 .popover(isPresented: $isChoosingKey, arrowEdge: .bottom) {
                     VStack(alignment: .leading, spacing: 6) {
@@ -50,7 +50,7 @@ struct StructureCards: View {
     }
 
     private var indexes: some View {
-        card("Indexes") {
+        card("Indexes", section: .indexes) {
             plus {
                 let methods = editor.original?.options.indexMethods ?? []
                 let name = editor.uniqueName("\(editor.name)_idx", in: editor.draft.indexes.map(\.value.name))
@@ -61,11 +61,11 @@ struct StructureCards: View {
             if editor.draft.indexes.isEmpty { empty("No indexes") }
             ForEach(editor.draft.indexes) { row in
                 let index = row.value
-                if expanded == row.id, isEditable(row) {
+                if expanded == row.id, isEditable(row, in: .indexes) {
                     indexEditor(row)
                 } else {
                     let condition = index.condition.map { " where \($0)" } ?? ""
-                    entry(row, in: \.indexes, isEdited: edited(row) { var index = $0; index.columns = editor.renamed(index.columns); return index }, detail: index.columns.joined(separator: ", ") + condition, note: index.primary ? "change via Primary key" : nil, canEdit: !index.primary) {
+                    entry(row, in: \.indexes, isEdited: edited(row) { var index = $0; index.columns = editor.renamed(index.columns); return index }, detail: index.columns.joined(separator: ", ") + condition, note: index.primary && editor.canEdit(.primaryKey) ? "change via Primary key" : nil, canEdit: !index.primary && editor.canEdit(.indexes)) {
                         name(index.name, row)
                         if index.unique { Tag("unique") }
                         if let method = index.method { Tag(method) }
@@ -79,7 +79,7 @@ struct StructureCards: View {
     private var relations: some View {
         let incoming = editor.original?.referencedBy ?? []
 
-        return card("Relations", accessory: {
+        return card("Relations", section: .foreignKeys, accessory: {
             if editor.engine.has(.graph) {
                 Button("Show in Graph", systemImage: "point.3.connected.trianglepath.dotted") { workspace.showGraph(editor.id) }
                     .labelStyle(.iconOnly)
@@ -96,10 +96,10 @@ struct StructureCards: View {
             if editor.draft.foreignKeys.isEmpty, incoming.isEmpty { empty("No relations") }
             ForEach(editor.draft.foreignKeys) { row in
                 let key = row.value
-                if expanded == row.id, isEditable(row) {
+                if expanded == row.id, isEditable(row, in: .foreignKeys) {
                     foreignKeyEditor(row)
                 } else {
-                    entry(row, in: \.foreignKeys, isEdited: edited(row) { var key = $0; key.columns = editor.renamed(key.columns); return key }, detail: "\(list(key.columns)) → \(key.references.table).\(list(key.references.columns))") {
+                    entry(row, in: \.foreignKeys, isEdited: edited(row) { var key = $0; key.columns = editor.renamed(key.columns); return key }, detail: "\(list(key.columns)) → \(key.references.table).\(list(key.references.columns))", canEdit: editor.canEdit(.foreignKeys)) {
                         name("→ \(key.references.table)", row)
                         if key.onDelete != "no action" { Tag("on delete \(key.onDelete)") }
                     }
@@ -118,7 +118,7 @@ struct StructureCards: View {
     }
 
     private var checks: some View {
-        card("Checks") {
+        card("Checks", section: .checks) {
             plus {
                 let name = editor.uniqueName("\(editor.name)_check", in: editor.draft.checks.map(\.value.name))
                 editor.add(\.checks, Structure.Check(name: name), "Add Check")
@@ -127,7 +127,7 @@ struct StructureCards: View {
         } content: {
             if editor.draft.checks.isEmpty { empty("No checks") }
             ForEach(editor.draft.checks) { row in
-                if expanded == row.id, isEditable(row) {
+                if expanded == row.id, isEditable(row, in: .checks) {
                     editorCard(row, section: \.checks, noun: "Check") {
                         Labeled("Name") {
                             CommitField(text: row.value.name) { name in editor.update(\.checks, row.id, "Rename Check") { $0.name = name } }
@@ -137,7 +137,7 @@ struct StructureCards: View {
                         }
                     }
                 } else {
-                    entry(row, in: \.checks, isEdited: edited(row) { $0 }, detail: row.value.expression) {
+                    entry(row, in: \.checks, isEdited: edited(row) { $0 }, detail: row.value.expression, canEdit: editor.canEdit(.checks)) {
                         name(row.value.name, row)
                     }
                 }
@@ -146,7 +146,7 @@ struct StructureCards: View {
     }
 
     private var triggers: some View {
-        card("Triggers") {
+        card("Triggers", section: .triggers) {
             plus { workspace.newQuery(editor.triggerTemplate, on: DatabaseRef(connection: editor.id.connection, database: editor.database)) }
                 .help("New Trigger…")
         } content: {
@@ -230,8 +230,12 @@ struct StructureCards: View {
         editor.draft.columns.filter { !$0.isRemoved }.map(\.value.name)
     }
 
-    private func isEditable<Value>(_ row: StructureEditor.Row<Value>) -> Bool {
-        editor.isEditable && !row.isRemoved
+    private func isEditable<Value>(_ row: StructureEditor.Row<Value>, in section: Structure.Section) -> Bool {
+        editor.canEdit(section) && !row.isRemoved
+    }
+
+    private func shows(_ section: Structure.Section, isEmpty: Bool) -> Bool {
+        !isEmpty || editor.allows(section)
     }
 
     private func edited<Value: Equatable>(_ row: StructureEditor.Row<Value>, _ adjust: (Value) -> Value) -> Bool {
@@ -259,13 +263,13 @@ struct StructureCards: View {
             .buttonStyle(.borderless)
     }
 
-    private func card(_ title: String, @ViewBuilder accessory: () -> some View = { EmptyView() }, @ViewBuilder trailing: () -> some View, @ViewBuilder content: () -> some View) -> some View {
+    private func card(_ title: String, section: Structure.Section, @ViewBuilder accessory: () -> some View = { EmptyView() }, @ViewBuilder trailing: () -> some View, @ViewBuilder content: () -> some View) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 SectionLabel(title)
                 Spacer()
                 accessory()
-                if editor.isEditable { trailing() }
+                if editor.canEdit(section) { trailing() }
             }
             .frame(height: 18)
             content()

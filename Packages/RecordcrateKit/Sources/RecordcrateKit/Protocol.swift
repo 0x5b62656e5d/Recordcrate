@@ -306,11 +306,20 @@ public nonisolated struct Structure: Decodable, Sendable {
         public let total: Int64
     }
 
+    public enum Section: String, Decodable, Hashable, Sendable {
+        case primaryKey = "primary_key"
+        case indexes
+        case foreignKeys = "foreign_keys"
+        case checks
+        case triggers
+    }
+
     public struct Options: Decodable, Hashable, Sendable {
         public let types: [String]
         public let indexMethods: [String]
         public let actions: [String]
         public let comments: Bool
+        public let sections: [Section]?
     }
 
     public let kind: DatabaseObject.Kind

@@ -154,10 +154,12 @@ struct StructureColumns: View {
                 Toggle("Required", isOn: Binding { !column.nullable } set: { isOn in
                     editor.update(\.columns, row.id, "Change Required") { $0.nullable = !isOn }
                 })
-                Toggle("Primary key", isOn: Binding { editor.draft.primaryKey.contains(column.name) } set: { _ in
-                    editor.togglePrimaryKey(column.name)
-                })
-                if !editor.isNew {
+                if editor.canEdit(.primaryKey) {
+                    Toggle("Primary key", isOn: Binding { editor.draft.primaryKey.contains(column.name) } set: { _ in
+                        editor.togglePrimaryKey(column.name)
+                    })
+                }
+                if !editor.isNew, editor.canEdit(.indexes) {
                     Toggle("Unique", isOn: Binding { unique.map { !$0.isRemoved } ?? false } set: { setUnique(column.name, $0) })
                 }
             }

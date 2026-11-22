@@ -130,6 +130,14 @@ import RecordcrateKit
         (isNew || original?.kind == .table) && engine.has(.alter) && safeMode != .readOnly && !isSaving
     }
 
+    func allows(_ section: Structure.Section) -> Bool {
+        isNew || original?.options.sections?.contains(section) ?? true
+    }
+
+    func canEdit(_ section: Structure.Section) -> Bool {
+        isEditable && allows(section)
+    }
+
     var parent: Node {
         schema.map { .schema(id.connection, database, $0) } ?? .database(id.connection, database)
     }
