@@ -177,7 +177,7 @@ async fn describe() {
                     "tls": true,
                     "schemas": false,
                     "dialect": "mongo",
-                    "features": ["browse", "execute", "cancel", "apply"],
+                    "features": ["browse", "execute", "cancel", "apply", "structure", "alter"],
                 },
             ]
         })

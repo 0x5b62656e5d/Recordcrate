@@ -228,7 +228,7 @@ impl Session {
     pub async fn structure(&self, params: Structure) -> Result<Definition, Error> {
         match self {
             Session::Clickhouse(session) => session.structure(params).await,
-            Session::Mongodb(_) => Err("MongoDB collection structure isn't supported yet".into()),
+            Session::Mongodb(session) => session.structure(params).await.map_err(mongodb::clean),
             Session::Mssql(session) => session.structure(params).await,
             Session::Mysql(session) => session.structure(params).await,
             Session::Postgres(session) => session.structure(params).await,
@@ -240,7 +240,7 @@ impl Session {
     pub async fn alter(&self, params: Alter) -> Result<Altered, Error> {
         match self {
             Session::Clickhouse(session) => session.alter(params).await,
-            Session::Mongodb(_) => Err("MongoDB collection structure isn't supported yet".into()),
+            Session::Mongodb(session) => session.alter(params).await.map_err(mongodb::clean),
             Session::Mssql(session) => session.alter(params).await,
             Session::Mysql(session) => session.alter(params).await,
             Session::Postgres(session) => session.alter(params).await,

@@ -204,7 +204,7 @@ fn describe() -> Value {
                 "schemas": false,
                 "types": mongodb::TYPES,
                 "dialect": "mongo",
-                "features": ["browse", "execute", "cancel", "apply"],
+                "features": ["browse", "execute", "cancel", "apply", "structure", "alter"],
             },
         ]
     })

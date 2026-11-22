@@ -913,3 +913,249 @@ async fn apply_read_only() {
     })
     .await;
 }
+
+async fn structure(state: &State, database: &str, object: &str) -> Value {
+    call(
+        state,
+        "structure",
+        json!({ "database": database, "schema": null, "object": object }),
+    )
+    .await
+    .expect("structure")
+}
+
+async fn alter(
+    state: &State,
+    database: &str,
+    object: &str,
+    preview: bool,
+    changes: Value,
+) -> Result<Value, String> {
+    call(
+        state,
+        "alter",
+        json!({ "database": database, "schema": null, "object": object, "preview": preview, "changes": changes }),
+    )
+    .await
+}
+
+fn index_named(shape: &Value, name: &str) -> Option<Value> {
+    shape["indexes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|index| index["name"] == name)
+        .cloned()
+}
+
+#[tokio::test]
+async fn structure_of_collection_and_view() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_scratch(server, |server, name| async move {
+        let client: Client = admin(&server).await;
+        let database: Database = client.database(&name);
+        database
+            .run_command(doc! {
+                "createIndexes": "people",
+                "indexes": [
+                    { "key": { "name": 1 }, "name": "name_1", "unique": true, "sparse": true },
+                    { "key": { "age": -1, "name": 1 }, "name": "age_-1_name_1" },
+                    { "key": { "joined": 1 }, "name": "joined_1", "expireAfterSeconds": 3600 },
+                ],
+            })
+            .await
+            .expect("indexes");
+        database
+            .run_command(doc! { "create": "validated", "validator": { "$jsonSchema": { "required": ["name"] } } })
+            .await
+            .expect("validated");
+        let state: State = connected(&server, &name).await;
+
+        let shape: Value = structure(&state, &name, "people").await;
+        assert_eq!(shape["kind"], "table");
+        assert_eq!(shape["primary_key"], json!(["_id"]));
+        assert_eq!(
+            shape["columns"],
+            json!([
+                { "name": "_id", "type": "int", "nullable": false, "default": null, "comment": null },
+                { "name": "name", "type": "string", "nullable": false, "default": null, "comment": null },
+                { "name": "age", "type": "int | double", "nullable": true, "default": null, "comment": null },
+                { "name": "tags", "type": "array", "nullable": true, "default": null, "comment": null },
+                { "name": "address", "type": "object", "nullable": true, "default": null, "comment": null },
+                { "name": "joined", "type": "date", "nullable": true, "default": null, "comment": null },
+                { "name": "nick", "type": "null", "nullable": true, "default": null, "comment": null },
+            ])
+        );
+        assert_eq!(
+            index_named(&shape, "_id_").unwrap(),
+            json!({ "name": "_id_", "columns": ["_id"], "unique": true, "primary": true, "method": "ascending", "condition": null })
+        );
+        assert_eq!(
+            index_named(&shape, "name_1").unwrap(),
+            json!({ "name": "name_1", "columns": ["name"], "unique": true, "primary": false, "method": "ascending", "condition": "{ sparse: true }" })
+        );
+        assert_eq!(
+            index_named(&shape, "age_-1_name_1").unwrap()["columns"],
+            json!(["age descending", "name ascending"])
+        );
+        assert_eq!(index_named(&shape, "age_-1_name_1").unwrap()["method"], Value::Null);
+        assert_eq!(
+            index_named(&shape, "joined_1").unwrap()["condition"],
+            "{ expireAfterSeconds: 3600 }"
+        );
+        let ddl: &str = shape["ddl"].as_str().unwrap();
+        assert!(ddl.starts_with("db.createCollection(\"people\")\n"), "{}", ddl);
+        assert!(ddl.contains("db.people.createIndex({ name: 1 }, { name: \"name_1\", unique: true, sparse: true })"), "{}", ddl);
+        assert!(ddl.contains("db.people.createIndex({ age: -1, name: 1 }, { name: \"age_-1_name_1\" })"), "{}", ddl);
+        assert!(!ddl.contains("_id_"), "{}", ddl);
+        assert_eq!(shape["options"]["sections"], json!(["indexes"]));
+        assert_eq!(shape["options"]["comments"], false);
+        assert_eq!(
+            shape["options"]["index_methods"],
+            json!(["ascending", "descending", "hashed", "text", "2dsphere", "2d"])
+        );
+        assert!(shape["options"]["types"].as_array().unwrap().contains(&json!("objectId")));
+        assert!(shape["size"]["total"].as_i64().unwrap() > 0);
+        assert_eq!(shape["foreign_keys"], json!([]));
+
+        let view: Value = structure(&state, &name, "adults").await;
+        assert_eq!(view["kind"], "view");
+        assert_eq!(view["primary_key"], json!([]));
+        assert_eq!(view["indexes"], json!([]));
+        assert_eq!(view["size"], Value::Null);
+        assert_eq!(
+            view["ddl"],
+            "db.createView(\"adults\", \"people\", [{ $match: { age: { $gte: 40 } } }])"
+        );
+
+        let validated: Value = structure(&state, &name, "validated").await;
+        assert_eq!(validated["columns"], json!([{ "name": "_id", "type": "null", "nullable": false, "default": null, "comment": null }]));
+        assert!(
+            validated["ddl"].as_str().unwrap().starts_with("db.createCollection(\"validated\", { validator: { $jsonSchema: { required: [\"name\"] } }"),
+            "{}",
+            validated["ddl"]
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn alter_indexes_and_collections() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_scratch(server, |server, name| async move {
+        let state: State = connected(&server, &name).await;
+
+        let changes: Value = json!([
+            { "op": "add_index", "index": { "name": "nick_idx", "columns": ["name"], "unique": true, "method": "descending", "condition": "{ sparse: true }" } },
+            { "op": "add_index", "index": { "name": "mixed_idx", "columns": ["age descending", "nick"], "unique": false, "method": "ascending", "condition": null } },
+        ]);
+        let preview: Value = alter(&state, &name, "people", true, changes.clone()).await.expect("preview");
+        assert_eq!(
+            preview["statements"],
+            json!([
+                "db.people.createIndex({ name: -1 }, { name: \"nick_idx\", unique: true, sparse: true })",
+                "db.people.createIndex({ age: -1, nick: 1 }, { name: \"mixed_idx\" })",
+            ])
+        );
+        assert!(index_named(&structure(&state, &name, "people").await, "nick_idx").is_none());
+
+        alter(&state, &name, "people", false, changes).await.expect("add indexes");
+        let shape: Value = structure(&state, &name, "people").await;
+        assert_eq!(index_named(&shape, "nick_idx").unwrap()["condition"], "{ sparse: true }");
+        assert_eq!(index_named(&shape, "nick_idx").unwrap()["method"], "descending");
+        assert_eq!(index_named(&shape, "mixed_idx").unwrap()["columns"], json!(["age descending", "nick ascending"]));
+
+        let dropped: Value = alter(&state, &name, "people", false, json!([{ "op": "drop_index", "name": "mixed_idx" }]))
+            .await
+            .expect("drop index");
+        assert_eq!(dropped["statements"], json!(["db.people.dropIndex(\"mixed_idx\")"]));
+        assert!(index_named(&structure(&state, &name, "people").await, "mixed_idx").is_none());
+
+        let partial: String = alter(
+            &state,
+            &name,
+            "people",
+            false,
+            json!([
+                { "op": "add_index", "index": { "name": "age_idx", "columns": ["age"], "unique": false, "method": null, "condition": null } },
+                { "op": "drop_index", "name": "nope" },
+            ]),
+        )
+        .await
+        .unwrap_err();
+        assert!(partial.starts_with("Change 2: "), "{}", partial);
+        assert!(partial.ends_with("(change 1 already applied)"), "{}", partial);
+
+        let column: String = alter(
+            &state,
+            &name,
+            "people",
+            false,
+            json!([{ "op": "drop_column", "name": "age" }]),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(column, "Change 1: MongoDB fields come from the documents, so they can't be changed here");
+
+        let created: Value = alter(&state, &name, "fresh", false, json!([{ "op": "create_table", "columns": [{ "name": "_id", "type": "objectId", "nullable": false, "default": null, "comment": null }], "primary_key": ["_id"] }]))
+            .await
+            .expect("create");
+        assert_eq!(created["statements"], json!(["db.createCollection(\"fresh\")"]));
+        let objects: Value = call(&state, "objects", json!({ "database": name, "schema": null })).await.unwrap();
+        assert!(objects.as_array().unwrap().contains(&json!({ "name": "fresh", "kind": "table" })));
+
+        let truncated: Value = alter(&state, &name, "people", false, json!([{ "op": "truncate_table" }]))
+            .await
+            .expect("truncate");
+        assert_eq!(truncated["statements"], json!(["db.people.deleteMany({})"]));
+        let page: Value = call(&state, "browse", browse(&name, "people", json!({}))).await.unwrap();
+        assert_eq!(page["rows"], json!([]));
+
+        alter(&state, &name, "fresh", false, json!([{ "op": "drop_table" }])).await.expect("drop");
+        let objects: Value = call(&state, "objects", json!({ "database": name, "schema": null })).await.unwrap();
+        assert!(!objects.as_array().unwrap().contains(&json!({ "name": "fresh", "kind": "table" })));
+
+        let alone: String = alter(&state, &name, "people", false, json!([{ "op": "drop_table" }, { "op": "drop_index", "name": "x" }]))
+            .await
+            .unwrap_err();
+        assert_eq!(alone, "drop_table must be the only change");
+
+        let odd: Value = alter(&state, &name, "odd name", true, json!([{ "op": "drop_table" }])).await.unwrap();
+        assert_eq!(odd["statements"], json!(["db.getCollection(\"odd name\").drop()"]));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn alter_read_only() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_scratch(server, |server, name| async move {
+        let state: State = State::default();
+        let mut params: Value = connect_params(&server, &name, "disable");
+        params["read_only"] = json!(true);
+        call(&state, "connect", params).await.expect("connect");
+
+        let changes: Value = json!([{ "op": "drop_table" }]);
+        alter(&state, &name, "people", true, changes.clone())
+            .await
+            .expect("preview");
+        let refused: String = alter(&state, &name, "people", false, changes)
+            .await
+            .unwrap_err();
+        assert_eq!(refused, "This connection is read-only");
+        assert_eq!(structure(&state, &name, "people").await["kind"], "table");
+    })
+    .await;
+}

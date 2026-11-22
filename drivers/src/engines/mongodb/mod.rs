@@ -1,15 +1,17 @@
 pub mod apply;
 pub mod execute;
 pub mod literal;
+pub mod structure;
 pub mod values;
 
 use crate::Error;
 use crate::engines::queries::{CANCELLED, Queries};
+use crate::engines::structure::{Altered, Definition};
 use crate::engines::{
     Applied, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, TlsMode, Total,
     offset, required, tls_mode,
 };
-use crate::params::{Apply, Browse, Connect, Execute, Sort, Tls};
+use crate::params::{Alter, Apply, Browse, Connect, Execute, Sort, Structure, Tls};
 use bson::{Bson, Document, doc};
 use futures_util::TryStreamExt;
 use mongodb::error::{ErrorKind, WriteFailure};
@@ -232,6 +234,18 @@ impl Session {
         apply::apply(self, &params).await
     }
 
+    pub async fn structure(&self, params: Structure) -> Result<Definition, Error> {
+        structure::structure(self, &params).await
+    }
+
+    pub async fn alter(&self, params: Alter) -> Result<Altered, Error> {
+        if self.read_only && !params.preview {
+            return Err(READ_ONLY.into());
+        }
+
+        structure::alter(self, &params).await
+    }
+
     pub async fn execute(&self, params: Execute) -> Result<Outcome, Error> {
         self.queries.register(&params.query_id)?;
         let statement: execute::Statement = match execute::parse(&params.statement) {
@@ -429,7 +443,10 @@ pub async fn info(database: &Database, name: &str) -> Result<Document, Error> {
 
 pub async fn sample(collection: &Collection<Document>) -> Result<Vec<Document>, Error> {
     let documents: Vec<Document> = collection
-        .aggregate([doc! { "$sample": { "size": SAMPLE_SIZE } }])
+        .aggregate([
+            doc! { "$sample": { "size": SAMPLE_SIZE } },
+            doc! { "$sort": { ID: 1 } },
+        ])
         .await?
         .try_collect()
         .await?;
