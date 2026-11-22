@@ -132,6 +132,58 @@ struct ConnectionURLTests {
         #expect(try #require(ConnectionURL("mysql://localhost/db\(query)")).tlsMode == mode)
     }
 
+    @Test(arguments: ["sqlserver", "mssql"])
+    func parsesSQLServer(scheme: String) throws {
+        let url = try #require(ConnectionURL("\(scheme)://sa:p%23ss%21@db.example.com:14330/shop?encrypt=true"))
+
+        #expect(url.engine == "mssql")
+        #expect(url.user == "sa")
+        #expect(url.password == "p#ss!")
+        #expect(url.host == "db.example.com")
+        #expect(url.port == 14330)
+        #expect(url.database == "shop")
+        #expect(url.tlsMode == .require)
+
+        let bare = try #require(ConnectionURL("\(scheme)://localhost"))
+        #expect(bare.port == nil)
+        #expect(bare.database == "")
+        #expect(bare.tlsMode == .prefer)
+    }
+
+    @Test(arguments: [
+        ("?encrypt=false", TLSMode.disable),
+        ("?encrypt=true", .require),
+        ("?Encrypt=True", .require),
+        ("?encrypt=true&trustServerCertificate=false", .verifyFull),
+        ("?encrypt=true&trustServerCertificate=true", .require),
+        ("?encrypt=maybe", .prefer),
+        ("", .prefer),
+    ])
+    func mapsSQLServerEncrypt(query: String, mode: TLSMode) throws {
+        #expect(try #require(ConnectionURL("sqlserver://localhost/db\(query)")).tlsMode == mode)
+    }
+
+    @Test func parsesADOConnectionStrings() throws {
+        let url = try #require(ConnectionURL("Server=tcp:db.example.com,14330;Database=shop;User Id=sa;Password=\"p;a\"\"ss\";Encrypt=True;TrustServerCertificate=True;"))
+        #expect(url.engine == "mssql")
+        #expect(url.host == "db.example.com")
+        #expect(url.port == 14330)
+        #expect(url.database == "shop")
+        #expect(url.user == "sa")
+        #expect(url.password == "p;a\"ss")
+        #expect(url.tlsMode == .require)
+
+        let classic = try #require(ConnectionURL("Data Source=sql01\\prod; Initial Catalog = billing ; UID=app; PWD={x}}y}; Encrypt=no"))
+        #expect(classic.host == "sql01\\prod")
+        #expect(classic.port == nil)
+        #expect(classic.database == "billing")
+        #expect(classic.user == "app")
+        #expect(classic.password == "x}y")
+        #expect(classic.tlsMode == .disable)
+
+        #expect(ConnectionURL("Database=shop;User Id=sa") == nil)
+    }
+
     @Test func parsesSQLite() {
         #expect(ConnectionURL("sqlite:///Users/me/notes%20book.db")?.path == "/Users/me/notes book.db")
         #expect(ConnectionURL("/tmp/notes.db")?.engine == "sqlite")
@@ -183,6 +235,16 @@ struct ConnectionURLTests {
         clickhouse.tls.mode = .disable
         #expect(clickhouse.url == "clickhouse://default@ch.example.com:443/railway")
 
+        var mssql = SavedConnection(engine: "mssql")
+        mssql.host = "sql.example.com"
+        mssql.port = 1433
+        mssql.user = "sa"
+        mssql.database = "master"
+        mssql.tls.mode = .require
+        #expect(mssql.url == "sqlserver://sa@sql.example.com:1433/master?encrypt=true")
+        mssql.tls.mode = .disable
+        #expect(mssql.url == "sqlserver://sa@sql.example.com:1433/master?encrypt=false")
+
         var sqlite = SavedConnection(engine: "sqlite")
         sqlite.path = "/Users/me/notes book.db"
         #expect(sqlite.url == "sqlite:///Users/me/notes%20book.db")
@@ -195,6 +257,8 @@ struct ConnectionURLTests {
         ("cockroachdb://root@db.example.com:26257/defaultdb?sslmode=disable", "cockroachdb"),
         ("clickhouse://default@ch.example.com:8123/analytics", "clickhouse"),
         ("clickhouses://default@ch.example.com:8443/analytics", "clickhouse"),
+        ("sqlserver://sa@sql.example.com:1433/master?encrypt=true", "mssql"),
+        ("sqlserver://sa@sql.example.com/master?encrypt=true&trustServerCertificate=false", "mssql"),
     ])
     func roundTripsThroughSavedConnections(string: String, engine: String) throws {
         var connection = SavedConnection(engine: "sqlite")
