@@ -28,6 +28,7 @@ use tokio_postgres::{
 };
 
 const APPLICATION_NAME: &str = "Recordcrate";
+const COCKROACH: &str = "CockroachDB";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const COUNTED_COMMANDS: [&str; 6] = ["COPY", "DELETE", "INSERT", "MERGE", "UPDATE", "WITH"];
 pub const DEFAULT_PORT: u16 = 5432;
@@ -107,10 +108,17 @@ const SIMILAR_SQL: &str = "SELECT n.nspname, c.relname \
 
 type Key = (String, Option<String>);
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Flavor {
+    Cockroach,
+    Postgres,
+}
+
 pub struct Session {
     pub config: Config,
     pub connector: tls::Connector,
     pub database: String,
+    pub flavor: Flavor,
     pub links: Mutex<HashMap<Key, Arc<Link>>>,
     pub queries: Queries<CancelToken>,
     pub read_only: bool,
@@ -148,16 +156,25 @@ impl Session {
         let client: Client = open(&config, &connector, params.read_only).await?;
         let row: Row = client
             .query_one(
-                "SELECT current_database(), current_setting('server_version')",
+                "SELECT current_database(), current_setting('server_version'), version()",
                 &[],
             )
             .await
             .map_err(db_error)?;
         let database: String = row.get(0);
         let version: String = row.get(1);
-        let server: String = match version.split_whitespace().next() {
-            Some(number) => format!("PostgreSQL {}", number),
-            None => format!("PostgreSQL {}", version),
+        let banner: String = row.get(2);
+        let flavor: Flavor = if banner.starts_with(COCKROACH) {
+            Flavor::Cockroach
+        } else {
+            Flavor::Postgres
+        };
+        let server: String = match flavor {
+            Flavor::Cockroach => format!("{} {}", COCKROACH, release(&banner)),
+            Flavor::Postgres => match version.split_whitespace().next() {
+                Some(number) => format!("PostgreSQL {}", number),
+                None => format!("PostgreSQL {}", version),
+            },
         };
         log::info!("Connected to {} on {}", database, server);
 
@@ -171,6 +188,7 @@ impl Session {
             config,
             connector,
             database: database.clone(),
+            flavor,
             links: Mutex::new(links),
             queries: Queries::default(),
             read_only: params.read_only,
@@ -668,6 +686,16 @@ async fn write(client: &Client, writes: &[Write]) -> Result<u64, Error> {
     }
 
     Ok(affected)
+}
+
+fn release(banner: &str) -> &str {
+    banner
+        .split_whitespace()
+        .find_map(|word| {
+            word.strip_prefix('v')
+                .filter(|rest| rest.starts_with(|character: char| character.is_ascii_digit()))
+        })
+        .unwrap_or(banner)
 }
 
 fn placeholder(position: usize, column: &Column, typed: bool) -> String {
