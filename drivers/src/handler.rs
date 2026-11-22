@@ -1,5 +1,5 @@
 use crate::Error;
-use crate::engines::{Session, postgres, redis};
+use crate::engines::{Session, mysql, postgres, redis};
 use crate::params::{
     self, Alter, Apply, Browse, Cancel, Connect, EndSession, Execute, Graph, Objects, Schemas,
     Structure,
@@ -68,6 +68,26 @@ fn describe() -> Value {
                     "comments",
                     "graph",
                 ],
+            },
+            {
+                "id": "mysql",
+                "name": "MySQL",
+                "connection": "network",
+                "default_port": mysql::DEFAULT_PORT,
+                "tls": true,
+                "schemas": false,
+                "dialect": "mysql",
+                "features": ["browse"],
+            },
+            {
+                "id": "mariadb",
+                "name": "MariaDB",
+                "connection": "network",
+                "default_port": mysql::DEFAULT_PORT,
+                "tls": true,
+                "schemas": false,
+                "dialect": "mysql",
+                "features": ["browse"],
             },
             {
                 "id": "sqlite",

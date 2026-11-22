@@ -1,5 +1,6 @@
 pub mod changes;
 pub mod graph;
+pub mod mysql;
 pub mod postgres;
 pub mod queries;
 pub mod redis;
@@ -19,6 +20,7 @@ pub const MAX_LIMIT: u32 = 10_000;
 pub const READ_ONLY: &str = "This connection is read-only";
 
 pub enum Session {
+    Mysql(mysql::Session),
     Postgres(postgres::Session),
     Redis(redis::Session),
     Sqlite(sqlite::Session),
@@ -106,6 +108,11 @@ pub struct Outcome {
 impl Session {
     pub async fn connect(params: Connect) -> Result<(Session, Connected), Error> {
         match params.engine.as_str() {
+            "mysql" | "mariadb" => {
+                let (session, connected) = mysql::Session::connect(params).await?;
+
+                Ok((Session::Mysql(session), connected))
+            }
             "postgres" => {
                 let (session, connected) = postgres::Session::connect(params).await?;
 
@@ -129,6 +136,7 @@ impl Session {
 
     pub async fn databases(&self) -> Result<Vec<Named>, Error> {
         match self {
+            Session::Mysql(session) => session.databases().await,
             Session::Postgres(session) => session.databases().await,
             Session::Redis(session) => session.databases().await.map_err(redis::clean),
             Session::Sqlite(session) => Ok(session.databases()),
@@ -137,6 +145,7 @@ impl Session {
 
     pub async fn schemas(&self, params: Schemas) -> Result<Vec<Named>, Error> {
         match self {
+            Session::Mysql(_) => Err("MySQL has no schemas".into()),
             Session::Postgres(session) => session.schemas(&params.database).await,
             Session::Redis(_) => Err("Redis has no schemas".into()),
             Session::Sqlite(_) => Err("SQLite has no schemas".into()),
@@ -145,6 +154,7 @@ impl Session {
 
     pub async fn objects(&self, params: Objects) -> Result<Vec<Object>, Error> {
         match self {
+            Session::Mysql(session) => session.objects(params).await,
             Session::Postgres(session) => session.objects(params).await,
             Session::Redis(_) => Ok(Vec::new()),
             Session::Sqlite(session) => session.objects().await,
@@ -157,6 +167,7 @@ impl Session {
         }
 
         match self {
+            Session::Mysql(session) => session.browse(params).await,
             Session::Postgres(session) => session.browse(params).await,
             Session::Redis(session) => session.browse(params).await.map_err(redis::clean),
             Session::Sqlite(session) => session.browse(params).await,
@@ -165,6 +176,7 @@ impl Session {
 
     pub async fn apply(&self, params: Apply) -> Result<Applied, Error> {
         match self {
+            Session::Mysql(_) => Err("MySQL row editing isn't supported yet".into()),
             Session::Postgres(session) => session.apply(params).await,
             Session::Redis(_) => Err("Redis key editing isn't supported yet".into()),
             Session::Sqlite(session) => session.apply(params).await,
@@ -173,6 +185,7 @@ impl Session {
 
     pub async fn structure(&self, params: Structure) -> Result<Definition, Error> {
         match self {
+            Session::Mysql(_) => Err("MySQL table structure isn't supported yet".into()),
             Session::Postgres(session) => session.structure(params).await,
             Session::Redis(_) => Err("Redis keys have no table structure".into()),
             Session::Sqlite(session) => session.structure(params).await,
@@ -181,6 +194,7 @@ impl Session {
 
     pub async fn alter(&self, params: Alter) -> Result<Altered, Error> {
         match self {
+            Session::Mysql(_) => Err("MySQL table structure isn't supported yet".into()),
             Session::Postgres(session) => session.alter(params).await,
             Session::Redis(_) => Err("Redis keys have no table structure".into()),
             Session::Sqlite(session) => session.alter(params).await,
@@ -189,6 +203,7 @@ impl Session {
 
     pub async fn graph(&self, params: Graph) -> Result<Diagram, Error> {
         match self {
+            Session::Mysql(_) => Err("The MySQL relationship graph isn't supported yet".into()),
             Session::Postgres(session) => session.graph(params).await,
             Session::Redis(_) => Err("Redis has no relationship graph".into()),
             Session::Sqlite(session) => session.graph().await,
@@ -201,6 +216,7 @@ impl Session {
         }
 
         match self {
+            Session::Mysql(_) => Err("MySQL queries aren't supported yet".into()),
             Session::Postgres(session) => session.execute(params).await,
             Session::Redis(session) => session.execute(params).await.map_err(redis::clean),
             Session::Sqlite(session) => session.execute(params).await,
@@ -209,6 +225,7 @@ impl Session {
 
     pub async fn cancel(&self, params: Cancel) -> Result<(), Error> {
         match self {
+            Session::Mysql(_) => Err("MySQL queries aren't supported yet".into()),
             Session::Postgres(session) => session.cancel(&params.query_id).await,
             Session::Redis(_) => Err("Redis can't cancel commands".into()),
             Session::Sqlite(session) => {
@@ -222,7 +239,7 @@ impl Session {
     pub async fn end_session(&self, params: EndSession) {
         match self {
             Session::Postgres(session) => session.end_session(&params.session).await,
-            Session::Redis(_) | Session::Sqlite(_) => {}
+            Session::Mysql(_) | Session::Redis(_) | Session::Sqlite(_) => {}
         }
     }
 }
