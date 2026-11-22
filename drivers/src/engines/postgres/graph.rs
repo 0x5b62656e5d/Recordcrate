@@ -1,5 +1,5 @@
-use super::db_error;
 use super::structure::action;
+use super::{Flavor, db_error};
 use crate::Error;
 use crate::engines::graph::{Attribute, Diagram, Edge, End, Node, Place, assemble};
 use std::collections::HashMap;
@@ -24,7 +24,7 @@ const ATTRIBUTES_SQL: &str = "SELECT a.attrelid, a.attname, \
     AND left(n.nspname, 3) <> 'pg_' \
     AND n.nspname NOT IN ('information_schema', 'crdb_internal') \
     AND ($1::text IS NULL OR n.nspname = $1::text) \
-    AND a.attnum > 0 AND NOT a.attisdropped \
+    AND a.attnum > 0 AND NOT a.attisdropped AND NOT $hidden \
     ORDER BY a.attrelid, a.attnum";
 
 const KEYS_SQL: &str = "SELECT n.nspname, c.relname, \
@@ -55,12 +55,17 @@ const EDGES_SQL: &str = "SELECT c.conname, sn.nspname, sc.relname, \
     AND sn.nspname NOT IN ('information_schema', 'crdb_internal') \
     AND ($1::text IS NULL OR sn.nspname = $1::text)";
 
-pub async fn inspect(client: &Client, schema: Option<&str>) -> Result<Diagram, Error> {
+pub async fn inspect(
+    client: &Client,
+    flavor: Flavor,
+    schema: Option<&str>,
+) -> Result<Diagram, Error> {
     let scope: [&(dyn ToSql + Sync); 1] = [&schema];
+    let attributes_sql: String = flavor.sql(ATTRIBUTES_SQL);
     let (nodes, attributes, keys, links): (Vec<Row>, Vec<Row>, Vec<Row>, Vec<Row>) =
         tokio::try_join!(
             client.query(NODES_SQL, &scope),
-            client.query(ATTRIBUTES_SQL, &scope),
+            client.query(&attributes_sql, &scope),
             client.query(KEYS_SQL, &scope),
             client.query(EDGES_SQL, &scope),
         )

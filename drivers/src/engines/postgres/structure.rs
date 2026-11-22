@@ -1,4 +1,4 @@
-use super::{db_error, primary_key};
+use super::{Flavor, db_error, primary_key};
 use crate::Error;
 use crate::engines::structure::{
     self, Check, Definition, Field, ForeignKey, Index, Reference, Size, Target, Token, Trigger,
@@ -51,7 +51,7 @@ const FIELDS_SQL: &str = "SELECT a.attname, format_type(a.atttypid, a.atttypmod)
     a.attidentity::text, a.attgenerated::text \
     FROM pg_attribute a \
     LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
-    WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped \
+    WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped AND NOT $hidden \
     ORDER BY a.attnum";
 
 const INDEXES_SQL: &str = "SELECT ic.relname, i.indisunique, i.indisprimary, \
@@ -68,7 +68,8 @@ const INDEXES_SQL: &str = "SELECT ic.relname, i.indisunique, i.indisprimary, \
     JOIN pg_am am ON am.oid = ic.relam \
     LEFT JOIN pg_constraint con ON con.conindid = i.indexrelid AND con.conrelid = i.indrelid \
         AND con.contype IN ('p', 'u', 'x') \
-    WHERE i.indrelid = $1 \
+    WHERE i.indrelid = $1 AND NOT EXISTS (SELECT 1 FROM pg_attribute a \
+        WHERE a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) AND $hidden) \
     ORDER BY i.indisprimary DESC, ic.relname";
 
 const FOREIGN_KEYS_SQL: &str = "SELECT c.conname, \
@@ -105,6 +106,8 @@ const TRIGGERS_SQL: &str = "SELECT tgname, tgtype::int4, tgenabled <> 'D', \
 
 const CONSTRAINTS_SQL: &str = "SELECT conname, pg_get_constraintdef(oid, true) \
     FROM pg_constraint WHERE conrelid = $1 AND contype IN ('p', 'u', 'f', 'c', 'x') \
+    AND NOT EXISTS (SELECT 1 FROM pg_attribute a \
+        WHERE a.attrelid = conrelid AND a.attnum = ANY(conkey) AND $hidden) \
     ORDER BY CASE contype WHEN 'p' THEN 0 WHEN 'u' THEN 1 WHEN 'c' THEN 2 WHEN 'f' THEN 3 \
         ELSE 4 END, conname";
 
@@ -127,6 +130,7 @@ pub struct Inspected {
 
 pub async fn inspect(
     client: &Client,
+    flavor: Flavor,
     oid: u32,
     schema: &str,
     object: &str,
@@ -150,7 +154,7 @@ pub async fn inspect(
         _ => None,
     };
 
-    let rows: Vec<Row> = query(client, FIELDS_SQL, oid).await?;
+    let rows: Vec<Row> = query(client, &flavor.sql(FIELDS_SQL), oid).await?;
     let mut extras: Vec<String> = Vec::new();
     let mut columns: Vec<Field> = Vec::new();
     for row in &rows {
@@ -183,7 +187,7 @@ pub async fn inspect(
 
     let mut index_sql: Vec<(String, Option<String>)> = Vec::new();
     let mut constraints: Vec<(String, String)> = Vec::new();
-    let indexes: Vec<Index> = query(client, INDEXES_SQL, oid)
+    let indexes: Vec<Index> = query(client, &flavor.sql(INDEXES_SQL), oid)
         .await?
         .iter()
         .map(|row| {
@@ -283,7 +287,7 @@ pub async fn inspect(
                     line
                 })
                 .collect();
-            for row in query(client, CONSTRAINTS_SQL, oid).await? {
+            for row in query(client, &flavor.sql(CONSTRAINTS_SQL), oid).await? {
                 let name: String = row.get(0);
                 let definition: String = row.get(1);
                 lines.push(format!("    CONSTRAINT {} {}", quote(&name), definition));
@@ -355,7 +359,7 @@ pub async fn inspect(
             indexes,
             kind: kind.to_string(),
             options: structure::options(types, index_methods, true),
-            primary_key: primary_key(client, oid).await?,
+            primary_key: primary_key(client, flavor, oid).await?,
             referenced_by,
             size,
             triggers,

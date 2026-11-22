@@ -75,13 +75,13 @@ const COLUMNS_SQL: &str = "SELECT a.attname, format_type(a.atttypid, a.atttypmod
         WHERE f.conrelid = a.attrelid AND f.contype = 'f' AND f.conkey = ARRAY[a.attnum] \
         ORDER BY f.conname LIMIT 1 \
     ) r ON true \
-    WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped \
+    WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped AND NOT $hidden \
     ORDER BY a.attnum";
 
 const PRIMARY_KEY_SQL: &str = "SELECT a.attname FROM pg_index i \
     CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, position) \
     JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum \
-    WHERE i.indrelid = $1 AND i.indisprimary \
+    WHERE i.indrelid = $1 AND i.indisprimary AND NOT $hidden \
     ORDER BY k.position";
 
 const TYPES_SQL: &str = "SELECT coalesce( \
@@ -138,6 +138,17 @@ pub struct Link {
 struct Described {
     columns: Vec<Column>,
     in_block: bool,
+}
+
+impl Flavor {
+    pub fn sql(self, sql: &str) -> String {
+        let hidden: &str = match self {
+            Flavor::Cockroach => "coalesce(a.attishidden, false)",
+            Flavor::Postgres => "false",
+        };
+
+        sql.replace("$hidden", hidden)
+    }
 }
 
 impl Session {
@@ -258,8 +269,8 @@ impl Session {
         let is_view: bool = relation.get(1);
         let estimate: Option<f32> = relation.get(2);
 
-        let columns: Vec<Column> = columns(client, oid, false).await?;
-        let primary_key: Vec<String> = primary_key(client, oid).await?;
+        let columns: Vec<Column> = columns(client, self.flavor, oid, false).await?;
+        let primary_key: Vec<String> = primary_key(client, self.flavor, oid).await?;
 
         let table: String = format!("{}.{}", quote(schema), quote(object));
         let select: String = columns
@@ -344,8 +355,8 @@ impl Session {
         let client: &Client = &link.client;
 
         let oid: u32 = relation(client, schema, object).await?.get(0);
-        let columns: Vec<Column> = columns(client, oid, true).await?;
-        let primary_key: Vec<String> = primary_key(client, oid).await?;
+        let columns: Vec<Column> = columns(client, self.flavor, oid, true).await?;
+        let primary_key: Vec<String> = primary_key(client, self.flavor, oid).await?;
         let table: String = format!("{}.{}", quote(schema), quote(object));
         let writes: Vec<Write> =
             changes::plan(&table, &columns, &primary_key, &params.changes, &DIALECT)?;
@@ -386,7 +397,7 @@ impl Session {
 
         let oid: u32 = relation(client, schema, object).await?.get(0);
         let inspected: structure::Inspected =
-            structure::inspect(client, oid, schema, object).await?;
+            structure::inspect(client, self.flavor, oid, schema, object).await?;
 
         Ok(inspected.definition)
     }
@@ -410,7 +421,7 @@ impl Session {
             None
         } else {
             let oid: u32 = relation(client, schema, object).await?.get(0);
-            Some(structure::inspect(client, oid, schema, object).await?)
+            Some(structure::inspect(client, self.flavor, oid, schema, object).await?)
         };
         let steps: Vec<alter::Step> =
             alter::plan(schema, object, current.as_ref(), &params.changes)?;
@@ -434,7 +445,7 @@ impl Session {
         let link: Arc<Link> = self.link(&params.database, None).await?;
         let _turn: MutexGuard<'_, ()> = link.turn.lock().await;
 
-        graph::inspect(&link.client, params.schema.as_deref()).await
+        graph::inspect(&link.client, self.flavor, params.schema.as_deref()).await
     }
 
     pub async fn execute(&self, params: Execute) -> Result<Outcome, Error> {
@@ -638,8 +649,16 @@ async fn relation(client: &Client, schema: &str, object: &str) -> Result<Row, Er
         .ok_or_else(|| format!("No such table: {}.{}", schema, object).into())
 }
 
-async fn columns(client: &Client, oid: u32, bare_types: bool) -> Result<Vec<Column>, Error> {
-    let rows: Vec<Row> = client.query(COLUMNS_SQL, &[&oid]).await.map_err(db_error)?;
+async fn columns(
+    client: &Client,
+    flavor: Flavor,
+    oid: u32,
+    bare_types: bool,
+) -> Result<Vec<Column>, Error> {
+    let rows: Vec<Row> = client
+        .query(&flavor.sql(COLUMNS_SQL), &[&oid])
+        .await
+        .map_err(db_error)?;
 
     Ok(rows
         .iter()
@@ -666,9 +685,9 @@ async fn columns(client: &Client, oid: u32, bare_types: bool) -> Result<Vec<Colu
         .collect())
 }
 
-async fn primary_key(client: &Client, oid: u32) -> Result<Vec<String>, Error> {
+async fn primary_key(client: &Client, flavor: Flavor, oid: u32) -> Result<Vec<String>, Error> {
     let rows: Vec<Row> = client
-        .query(PRIMARY_KEY_SQL, &[&oid])
+        .query(&flavor.sql(PRIMARY_KEY_SQL), &[&oid])
         .await
         .map_err(db_error)?;
 
