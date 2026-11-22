@@ -26,6 +26,7 @@ struct JSONView: NSViewRepresentable {
 
     private static func literal(_ value: String?, kind: Page.Column.Kind) -> String {
         guard let value else { return "null" }
+        if kind == .json, (try? JSONSerialization.jsonObject(with: Data(value.utf8), options: .fragmentsAllowed)) != nil { return value }
         let isNumber = [.integer, .float, .decimal].contains(kind) && value.wholeMatch(of: #/-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?/#) != nil
         let isBoolean = kind == .boolean && (value == "true" || value == "false")
         return isNumber || isBoolean ? value : string(value)
