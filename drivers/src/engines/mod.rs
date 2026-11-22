@@ -6,6 +6,7 @@ pub mod queries;
 pub mod redis;
 pub mod sqlite;
 pub mod structure;
+pub mod tls;
 
 use crate::Error;
 use crate::engines::graph::Diagram;
