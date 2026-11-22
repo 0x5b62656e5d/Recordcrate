@@ -185,6 +185,15 @@ pub fn numbered<T>(number: usize, result: Result<T, Error>) -> Result<T, Error> 
     result.map_err(|err| format!("Change {}: {}", number, err).into())
 }
 
+pub fn label(changes: &[usize]) -> String {
+    let numbers: Vec<String> = changes.iter().map(|number| number.to_string()).collect();
+    if numbers.len() == 1 {
+        return format!("Change {}", numbers[0]);
+    }
+
+    format!("Changes {}", numbers.join(", "))
+}
+
 pub fn need<'a, T>(value: &'a Option<T>, name: &str) -> Result<&'a T, Error> {
     value
         .as_ref()

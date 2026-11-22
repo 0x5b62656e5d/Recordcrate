@@ -2,8 +2,8 @@ use super::structure::{ACTIONS, Attributes, Inspected};
 use super::{db_error, quote, text_literal};
 use crate::Error;
 use crate::engines::structure::{
-    self, Check, Definition, Field, ForeignKey, Index, existing, filled, given, list, named, need,
-    numbered, unused,
+    self, Check, Definition, Field, ForeignKey, Index, existing, filled, given, label, list, named,
+    need, numbered, unused,
 };
 use crate::params::Edit;
 use mysql_async::prelude::Queryable;
@@ -123,15 +123,6 @@ async fn prepared(conn: &mut Conn, sql: &str) -> Result<(), mysql_async::Error> 
     conn.close(statement).await?;
 
     outcome
-}
-
-fn label(changes: &[usize]) -> String {
-    let numbers: Vec<String> = changes.iter().map(|number| number.to_string()).collect();
-    if numbers.len() == 1 {
-        return format!("Change {}", numbers[0]);
-    }
-
-    format!("Changes {}", numbers.join(", "))
 }
 
 fn model(current: &Inspected) -> Model {
