@@ -1198,3 +1198,322 @@ async fn read_only() {
     })
     .await;
 }
+
+const EDITS: [&str; 2] = [
+    "CREATE TABLE dbo.edits (id int PRIMARY KEY, name nvarchar(20) NOT NULL, note nvarchar(max), \
+        flag bit, data varbinary(max), label varchar(3), uid uniqueidentifier, price decimal(10,2), \
+        created datetime2 NOT NULL CONSTRAINT edits_created DEFAULT SYSUTCDATETIME(), \
+        mood nvarchar(10) CONSTRAINT edits_mood DEFAULT N'calm'); \
+        INSERT INTO dbo.edits (id, name, note) VALUES (1, N'one', N'first'), (2, N'two', NULL), \
+        (3, N'three', N'x')",
+    "CREATE TABLE dbo.logs (msg nvarchar(10), doc xml, n int, ratio float, stamp datetime); \
+        INSERT INTO dbo.logs VALUES (N'a', N'<x>1</x>', 1, 0.1, '2026-11-10 10:00:12.997'), \
+        (N'dup', NULL, 2, NULL, NULL), (N'dup', NULL, 2, NULL, NULL); \
+        CREATE TABLE dbo.counted (id int IDENTITY(1,1) PRIMARY KEY, name nvarchar(10)); \
+        CREATE TABLE dbo.audit (id int IDENTITY(1,1), note nvarchar(20))",
+];
+
+const AUDIT_TRIGGER: &str = "CREATE TRIGGER dbo.edits_audit ON dbo.edits AFTER UPDATE AS \
+    INSERT INTO dbo.audit (note) SELECT N'touched' FROM inserted CROSS JOIN sys.objects";
+
+async fn apply(
+    state: &State,
+    database: &str,
+    object: &str,
+    changes: Value,
+    preview: bool,
+) -> Result<Value, String> {
+    call(
+        state,
+        "apply",
+        json!({
+            "database": database,
+            "schema": "dbo",
+            "object": object,
+            "preview": preview,
+            "changes": changes,
+        }),
+    )
+    .await
+}
+
+async fn rows(state: &State, database: &str, object: &str, sort: &str) -> Value {
+    call(
+        state,
+        "browse",
+        browse(
+            database,
+            "dbo",
+            object,
+            json!({ "sort": [{ "column": sort, "descending": false }] }),
+        ),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn apply_changes() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+    with_scratch(server, &EDITS, |server, db| async move {
+        run(&server, &db, &[AUDIT_TRIGGER]).await;
+        let state: State = connected(&server, &db).await;
+
+        let applied: Value = apply(
+            &state,
+            &db,
+            "edits",
+            json!([
+                { "op": "update", "match": { "id": "1" }, "values": { "name": "uno", "note": null }, "defaults": [] },
+                { "op": "insert", "match": null, "values": { "id": "4", "name": "four" }, "defaults": ["created", "mood"] },
+                { "op": "delete", "match": { "id": "3" }, "values": {}, "defaults": [] },
+                { "op": "update", "match": { "id": "2", "note": null }, "values": { "note": "was null" }, "defaults": [] },
+            ]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied["affected"], 4);
+        assert_eq!(applied["statements"].as_array().unwrap().len(), 4);
+
+        let page: Value = rows(&state, &db, "edits", "id").await;
+        assert_eq!(page["total"]["count"], 3);
+        assert_eq!(column(&page, 0, "name"), "uno");
+        assert_eq!(column(&page, 0, "note"), Value::Null);
+        assert_eq!(column(&page, 1, "note"), "was null");
+        assert_eq!(column(&page, 2, "id"), "4");
+        assert_eq!(column(&page, 2, "mood"), "calm");
+        assert!(column(&page, 2, "created").is_string());
+
+        let applied: Value = apply(
+            &state,
+            &db,
+            "edits",
+            json!([
+                { "op": "update", "match": { "id": "1" }, "values": { "data": "\\xdeadbeef", "flag": "true", "uid": "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "price": "12.5" } },
+                { "op": "update", "match": { "id": "2" }, "values": { "data": "\\x", "flag": "false" }, "defaults": ["mood"] },
+            ]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied["affected"], 2);
+        let page: Value = rows(&state, &db, "edits", "id").await;
+        assert_eq!(column(&page, 0, "data"), "\\xdeadbeef");
+        assert_eq!(column(&page, 0, "flag"), "true");
+        assert_eq!(column(&page, 0, "uid"), "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11");
+        assert_eq!(column(&page, 0, "price"), "12.50");
+        assert_eq!(column(&page, 1, "data"), "\\x");
+        assert_eq!(column(&page, 1, "flag"), "false");
+
+        let matched: Value = apply(
+            &state,
+            &db,
+            "edits",
+            json!([
+                { "op": "update", "match": { "id": "1" }, "values": { "flag": "1" } },
+                { "op": "update", "match": { "uid": "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11", "data": "\\xdeadbeef", "price": "12.50", "id": "1" }, "values": { "flag": "0" } },
+            ]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(matched["affected"], 2);
+
+        let logs: Value = rows(&state, &db, "logs", "msg").await;
+        assert_eq!(logs["rows"][0], json!(["a", "<x>1</x>", "1", "0.1", "2026-11-10 10:00:12.997"]));
+        let applied: Value = apply(
+            &state,
+            &db,
+            "logs",
+            json!([
+                { "op": "update", "match": { "msg": "a", "doc": "<x>1</x>", "n": "1", "ratio": "0.1", "stamp": "2026-11-10 10:00:12.997" }, "values": { "n": "10" } },
+            ]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied["affected"], 1);
+
+        let err: String = apply(
+            &state,
+            &db,
+            "logs",
+            json!([
+                { "op": "update", "match": { "msg": "a", "doc": "<x>1</x>", "n": "10", "ratio": "0.1", "stamp": "2026-11-10 10:00:12.997" }, "values": { "n": "99" } },
+                { "op": "delete", "match": { "msg": "dup", "doc": null, "n": "2", "ratio": null, "stamp": null } },
+            ]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Change 2 matched 2 rows");
+        let page: Value = rows(&state, &db, "logs", "msg").await;
+        assert_eq!(page["rows"][0][2], "10");
+        assert_eq!(page["total"]["count"], 3);
+
+        let inserted: Value = apply(
+            &state,
+            &db,
+            "counted",
+            json!([
+                { "op": "insert", "values": { "name": "a" }, "defaults": ["id"] },
+                { "op": "insert", "values": {}, "defaults": ["id", "name"] },
+            ]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(inserted["affected"], 2);
+        assert_eq!(
+            inserted["statements"],
+            json!([
+                "INSERT INTO [dbo].[counted] ([name]) VALUES (N'a')",
+                "INSERT INTO [dbo].[counted] DEFAULT VALUES",
+            ])
+        );
+        let page: Value = rows(&state, &db, "counted", "id").await;
+        assert_eq!(page["rows"], json!([["1", "a"], ["2", null]]));
+
+        let err: String = apply(
+            &state,
+            &db,
+            "edits",
+            json!([{ "op": "update", "match": { "id": "99" }, "values": { "name": "x" } }]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Change 1 matched 0 rows");
+
+        let err: String = apply(
+            &state,
+            &db,
+            "edits",
+            json!([
+                { "op": "update", "match": { "id": "1" }, "values": { "name": "kept?" } },
+                { "op": "update", "match": { "id": "2" }, "values": { "nope": "x" } },
+            ]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Change 2: Unknown column: nope");
+
+        let err: String = apply(
+            &state,
+            &db,
+            "edits",
+            json!([
+                { "op": "update", "match": { "id": "1" }, "values": { "name": "kept?" } },
+                { "op": "insert", "values": { "id": "2", "name": "again" } },
+            ]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.starts_with("Change 2: Violation of PRIMARY KEY constraint"),
+            "{}",
+            err
+        );
+        assert!(err.ends_with("(error 2627)"), "{}", err);
+
+        let err: String = apply(
+            &state,
+            &db,
+            "edits",
+            json!([{ "op": "update", "match": { "id": "1" }, "values": { "label": "toolong" } }]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.starts_with("Change 1: String or binary data would be truncated"), "{}", err);
+
+        let err: String = apply(
+            &state,
+            &db,
+            "edits",
+            json!([{ "op": "update", "match": { "id": "1" }, "values": { "flag": "maybe" } }]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Change 1: Invalid boolean for flag: maybe");
+        let page: Value = rows(&state, &db, "edits", "id").await;
+        assert_eq!(column(&page, 0, "name"), "uno");
+
+        let preview: Value = apply(
+            &state,
+            &db,
+            "edits",
+            json!([
+                { "op": "update", "match": { "id": "1" }, "values": { "name": "it's", "note": null, "flag": "true" } },
+                { "op": "insert", "values": { "id": "5", "name": "five", "data": "\\x00ff", "created": "2026-11-10 10:00:00" }, "defaults": ["mood"] },
+                { "op": "delete", "match": { "id": "2" } },
+            ]),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            preview,
+            json!({
+                "affected": null,
+                "statements": [
+                    "UPDATE [dbo].[edits] SET [name] = N'it''s', [note] = NULL, [flag] = 1 WHERE [id] = 1",
+                    "INSERT INTO [dbo].[edits] ([id], [name], [data], [created]) VALUES (5, N'five', 0x00ff, CAST(N'2026-11-10 10:00:00' AS datetime2(7)))",
+                    "DELETE FROM [dbo].[edits] WHERE [id] = 2",
+                ],
+            })
+        );
+        let preview: Value = apply(
+            &state,
+            &db,
+            "logs",
+            json!([{ "op": "delete", "match": { "msg": "dup", "doc": null, "n": "2", "ratio": null, "stamp": null } }]),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            preview["statements"][0],
+            "DELETE FROM [dbo].[logs] WHERE [msg] = N'dup' AND CAST([doc] AS nvarchar(max)) IS NULL AND [n] = 2 AND [ratio] IS NULL AND [stamp] IS NULL"
+        );
+        let page: Value = rows(&state, &db, "edits", "id").await;
+        assert_eq!(column(&page, 0, "name"), "uno");
+        assert_eq!(page["total"]["count"], 3);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn apply_read_only() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+    with_scratch(server, &EDITS, |server, db| async move {
+        let state: State = State::default();
+        let mut params: Value = connect_params(&server, &db, "require");
+        params["read_only"] = json!(true);
+        call(&state, "connect", params).await.expect("connect");
+
+        let changes: Value = json!([{ "op": "delete", "match": { "id": "1" } }]);
+        let err: String = apply(&state, &db, "edits", changes.clone(), false)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "This connection is read-only");
+        let preview: Value = apply(&state, &db, "edits", changes, true).await.unwrap();
+        assert_eq!(
+            preview["statements"],
+            json!(["DELETE FROM [dbo].[edits] WHERE [id] = 1"])
+        );
+        let page: Value = rows(&state, &db, "edits", "id").await;
+        assert_eq!(page["total"]["count"], 3);
+    })
+    .await;
+}

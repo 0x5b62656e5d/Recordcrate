@@ -1,3 +1,4 @@
+pub mod apply;
 pub mod execute;
 pub mod values;
 
@@ -5,10 +6,10 @@ use crate::Error;
 use crate::engines::queries::Queries;
 use crate::engines::structure::{Token, closing, tokens};
 use crate::engines::{
-    Column, Connected, Editing, Named, Object, Outcome, Page, Reference, TlsMode, Total, offset,
-    order_by, required, tls_mode, where_clause,
+    Applied, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, Reference,
+    TlsMode, Total, offset, order_by, required, tls_mode, where_clause,
 };
-use crate::params::{Browse, Connect, Execute, Objects, Tls};
+use crate::params::{Apply, Browse, Connect, Execute, Objects, Tls};
 use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -231,6 +232,21 @@ impl Session {
         let link: Arc<Link> = self.link(&params.database, None).await?;
         let mut client: MutexGuard<'_, Connection> = link.client.lock().await;
         let outcome: Result<Page, Error> = browse(&mut client, schema, object, &params).await;
+
+        link.settle(outcome)
+    }
+
+    pub async fn apply(&self, params: Apply) -> Result<Applied, Error> {
+        if self.read_only && !params.preview {
+            return Err(READ_ONLY.into());
+        }
+
+        let schema: &str = required(&params.schema, "schema")?;
+        let object: &str = required(&params.object, "object")?;
+        let link: Arc<Link> = self.link(&params.database, None).await?;
+        let mut client: MutexGuard<'_, Connection> = link.client.lock().await;
+        let outcome: Result<Applied, Error> =
+            apply::apply(&mut client, schema, object, &params).await;
 
         link.settle(outcome)
     }

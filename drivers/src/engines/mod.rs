@@ -200,7 +200,7 @@ impl Session {
     pub async fn apply(&self, params: Apply) -> Result<Applied, Error> {
         match self {
             Session::Clickhouse(_) => Err("ClickHouse row editing isn't supported".into()),
-            Session::Mssql(_) => Err("SQL Server row editing isn't supported yet".into()),
+            Session::Mssql(session) => session.apply(params).await,
             Session::Mysql(session) => session.apply(params).await,
             Session::Postgres(session) => session.apply(params).await,
             Session::Redis(_) => Err("Redis key editing isn't supported yet".into()),
