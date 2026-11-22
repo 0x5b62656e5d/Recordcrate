@@ -87,7 +87,7 @@ struct ConnectionSheet: View {
             if !isEditingURL { url = draft.url }
         }
         .onChange(of: url) {
-            guard isEditingURL, let parsed = ConnectionURL(url), isNew || parsed.engine == draft.engine else { return }
+            guard isEditingURL, let parsed = ConnectionURL(url, engine: draft.engine), isNew || parsed.engine == draft.engine else { return }
             draft.apply(parsed)
             if let parsedPassword = parsed.password { password = parsedPassword }
         }
