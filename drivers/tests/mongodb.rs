@@ -118,7 +118,7 @@ async fn connected(server: &Server, database: &str) -> State {
 
 fn people() -> Vec<Document> {
     vec![
-        doc! { "_id": 1, "name": "Ada", "age": 36, "tags": ["math"], "address": { "city": "London", "zip": 1 } },
+        doc! { "_id": 1, "name": "Ada", "age": 36, "tags": ["math"], "address": { "zip": 1, "city": "London" } },
         doc! { "_id": 2, "name": "Grace", "age": 85.5, "joined": DateTime::from_millis(1_762_768_812_000) },
         doc! { "_id": 3, "name": "Linus", "nick": Bson::Null },
     ]
@@ -269,7 +269,7 @@ async fn catalog_and_browse() {
         assert_eq!(described(&page, "nick")["type"], "null");
         assert_eq!(
             page["rows"][0],
-            json!(["1", "Ada", "36", "[\"math\"]", "{\"city\":\"London\",\"zip\":1}", null, null])
+            json!(["1", "Ada", "36", "[\"math\"]", "{\"zip\":1,\"city\":\"London\"}", null, null])
         );
         assert_eq!(column(&page, 1, "age"), "85.5");
         assert_eq!(column(&page, 1, "joined"), "2025-11-10 10:00:12+00:00");
