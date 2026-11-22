@@ -21,8 +21,6 @@ CREATE TABLE items (id int PRIMARY KEY, name text);
 INSERT INTO items SELECT g, 'item ' || g FROM generate_series(1, 25) g;
 CREATE VIEW items_view AS SELECT * FROM items;
 CREATE MATERIALIZED VIEW items_mat AS SELECT * FROM items;
-CREATE TABLE parted (id int) PARTITION BY RANGE (id);
-CREATE TABLE parted_low PARTITION OF parted FOR VALUES FROM (0) TO (100);
 CREATE TABLE "weird ""name""" ("odd ""col""" int, "select" text);
 INSERT INTO "weird ""name""" VALUES (2, 'two'), (1, 'one');
 CREATE TABLE types (
@@ -50,9 +48,21 @@ INSERT INTO types VALUES
     (2, false, '\x', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
 "#;
 
+const COCKROACH_ADMIN_SQL: &str = "SET default_int_size = 4; \
+    SET enable_implicit_transaction_for_batch_statements = false";
+
+const COCKROACH_TEMP_SQL: &str =
+    "SET experimental_enable_temp_tables = on; SET autocommit_before_ddl = off";
+
+const PARTITIONS_SQL: &str = r#"
+CREATE TABLE parted (id int) PARTITION BY RANGE (id);
+CREATE TABLE parted_low PARTITION OF parted FOR VALUES FROM (0) TO (100);
+"#;
+
 struct Server {
     config: Config,
     database: String,
+    engine: &'static str,
     host: String,
     mode: &'static str,
     password: String,
@@ -60,24 +70,81 @@ struct Server {
     user: String,
 }
 
-fn server() -> Option<Server> {
+struct Scratch {
+    database: String,
+    schema: String,
+}
+
+impl Server {
+    fn cockroach(&self) -> bool {
+        self.engine == "cockroachdb"
+    }
+
+    fn product(&self) -> &'static str {
+        if self.cockroach() {
+            "CockroachDB "
+        } else {
+            "PostgreSQL "
+        }
+    }
+
+    fn pick<'a>(&self, postgres: &'a str, cockroach: &'a str) -> &'a str {
+        if self.cockroach() {
+            cockroach
+        } else {
+            postgres
+        }
+    }
+
+    fn at(&self, position: usize) -> String {
+        if self.cockroach() {
+            String::new()
+        } else {
+            format!(" (at character {})", position)
+        }
+    }
+}
+
+macro_rules! both {
+    ($name:ident) => {
+        mod $name {
+            #[tokio::test]
+            async fn postgres() {
+                if let Some(server) = super::server("POSTGRES_URL", "postgres") {
+                    super::$name(server).await;
+                }
+            }
+
+            #[tokio::test]
+            async fn cockroachdb() {
+                if let Some(server) = super::server("COCKROACH_URL", "cockroachdb") {
+                    super::$name(server).await;
+                }
+            }
+        }
+    };
+}
+
+fn server(variable: &str, engine: &'static str) -> Option<Server> {
     dotenv::dotenv().ok();
-    let url: String = match std::env::var("POSTGRES_URL") {
+    let url: String = match std::env::var(variable) {
         Ok(url) => url,
         Err(_) => {
-            println!("skipping: POSTGRES_URL is not set");
+            println!("skipping: {} is not set", variable);
 
             return None;
         }
     };
 
-    let config: Config = Config::from_str(&url).expect("POSTGRES_URL is not a valid URL");
+    let url: &str = url.trim().trim_matches('"').trim_matches('\'');
+    let config: Config =
+        Config::from_str(url).unwrap_or_else(|_| panic!("{} is not a valid URL", variable));
     let host: String = match config.get_hosts().first() {
         Some(Host::Tcp(host)) => host.clone(),
-        _ => panic!("POSTGRES_URL needs a TCP host"),
+        _ => panic!("{} needs a TCP host", variable),
     };
     assert!(
-        host != "localhost" && !host.starts_with("127.") && host != "::1",
+        host != "localhost" && !host.starts_with("127.") && host != "::1" && host != "[::1]",
         "refusing to test against a local server"
     );
     let mode: &'static str = match config.get_ssl_mode() {
@@ -88,6 +155,7 @@ fn server() -> Option<Server> {
 
     Some(Server {
         database: config.get_dbname().unwrap_or("postgres").to_string(),
+        engine,
         host,
         mode,
         password: String::from_utf8(config.get_password().unwrap_or_default().to_vec())
@@ -95,7 +163,7 @@ fn server() -> Option<Server> {
         port: config.get_ports().first().copied().unwrap_or(5432),
         user: config
             .get_user()
-            .expect("POSTGRES_URL needs a user")
+            .unwrap_or_else(|| panic!("{} needs a user", variable))
             .to_string(),
         config,
     })
@@ -103,7 +171,7 @@ fn server() -> Option<Server> {
 
 fn connect_params(server: &Server, database: &str, mode: &str) -> Value {
     json!({
-        "engine": "postgres",
+        "engine": server.engine,
         "host": server.host,
         "port": server.port,
         "user": server.user,
@@ -124,6 +192,12 @@ async fn admin(server: &Server, database: &str) -> Client {
     let connector = tls::connector(TlsMode::Prefer, &None).expect("TLS connector");
     let (client, connection) = config.connect(connector).await.expect("admin connect");
     tokio::spawn(connection);
+    if server.cockroach() {
+        client
+            .batch_execute(COCKROACH_ADMIN_SQL)
+            .await
+            .expect("admin settings");
+    }
 
     client
 }
@@ -136,12 +210,12 @@ async fn call(state: &State, method: &str, params: Value) -> Result<Value, Strin
     }
 }
 
-async fn connected(server: &Server) -> State {
+async fn connected(server: &Server, database: &str) -> State {
     let state: State = State::default();
     call(
         &state,
         "connect",
-        connect_params(server, &server.database, server.mode),
+        connect_params(server, database, server.mode),
     )
     .await
     .expect("connect");
@@ -189,29 +263,110 @@ fn kind(page: &Value, name: &str) -> String {
         .to_string()
 }
 
-async fn with_schema<F, Fut>(server: Server, body: F)
+async fn create_database(server: &Server, name: &str) {
+    admin(server, &server.database)
+        .await
+        .batch_execute(&format!("CREATE DATABASE {}", name))
+        .await
+        .expect("create scratch database");
+}
+
+async fn drop_database(server: &Server, name: &str) {
+    let sql: String = if server.cockroach() {
+        format!("DROP DATABASE IF EXISTS {} CASCADE", name)
+    } else {
+        format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", name)
+    };
+    admin(server, &server.database)
+        .await
+        .batch_execute(&sql)
+        .await
+        .expect("drop scratch database");
+}
+
+async fn scratch(server: &Server) -> Scratch {
+    let name: String = format!("recordcrate_test_{}", random());
+    let database: String = if server.cockroach() {
+        create_database(server, &name).await;
+        name.clone()
+    } else {
+        server.database.clone()
+    };
+
+    Scratch {
+        database,
+        schema: name,
+    }
+}
+
+async fn clean(server: &Server, scratch: &Scratch, schemas: &[&str]) {
+    if server.cockroach() {
+        drop_database(server, &scratch.database).await;
+
+        return;
+    }
+
+    admin(server, &scratch.database)
+        .await
+        .batch_execute(&format!(
+            "DROP SCHEMA IF EXISTS {} CASCADE",
+            schemas.join(", ")
+        ))
+        .await
+        .expect("drop scratch schemas");
+}
+
+async fn setup(server: &Server, scratch: &Scratch, sql: &str) {
+    admin(server, &scratch.database)
+        .await
+        .batch_execute(&format!("SET search_path TO {}; {}", scratch.schema, sql))
+        .await
+        .expect("setup");
+}
+
+async fn with_database<F, Fut>(server: Server, body: F)
 where
     F: FnOnce(Arc<Server>, String) -> Fut,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let schema: String = format!("recordcrate_test_{}", random());
-    let client: Client = admin(&server, &server.database).await;
-    client
-        .batch_execute(&format!(
-            "CREATE SCHEMA {schema}; SET search_path TO {schema}; {SETUP_SQL}"
-        ))
-        .await
-        .expect("setup");
-
+    let name: String = format!("recordcrate_test_{}", random());
+    create_database(&server, &name).await;
     let server: Arc<Server> = Arc::new(server);
-    let outcome = tokio::spawn(body(Arc::clone(&server), schema.clone())).await;
+    let outcome = tokio::spawn(body(Arc::clone(&server), name.clone())).await;
 
-    client
-        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
-        .await
-        .expect("drop scratch schema");
+    drop_database(&server, &name).await;
     if let Err(err) = outcome {
         std::panic::resume_unwind(err.into_panic());
+    }
+}
+
+async fn with_scratch<F, Fut>(server: Server, body: F)
+where
+    F: FnOnce(Arc<Server>, Arc<Scratch>) -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let scratch: Scratch = scratch(&server).await;
+    let partitions: &str = server.pick(PARTITIONS_SQL, "");
+    let created: Result<(), tokio_postgres::Error> = admin(&server, &scratch.database)
+        .await
+        .batch_execute(&format!(
+            "CREATE SCHEMA {schema}; SET search_path TO {schema}; {SETUP_SQL}{partitions}",
+            schema = scratch.schema
+        ))
+        .await;
+
+    let server: Arc<Server> = Arc::new(server);
+    let scratch: Arc<Scratch> = Arc::new(scratch);
+    let outcome = match created {
+        Ok(()) => Some(tokio::spawn(body(Arc::clone(&server), Arc::clone(&scratch))).await),
+        Err(_) => None,
+    };
+
+    clean(&server, &scratch, &[&scratch.schema]).await;
+    match outcome {
+        Some(Ok(())) => {}
+        Some(Err(err)) => std::panic::resume_unwind(err.into_panic()),
+        None => panic!("setup failed: {:?}", created.err()),
     }
 }
 
@@ -227,19 +382,16 @@ async fn not_connected() {
     assert_eq!(err, "Not connected");
 }
 
-#[tokio::test]
-async fn catalog_and_browse() {
-    let server: Server = match server() {
-        Some(server) => server,
-        None => return,
-    };
+both!(catalog_and_browse);
 
-    with_schema(server, |server, schema| async move {
+async fn catalog_and_browse(server: Server) {
+    with_scratch(server, |server, scratch| async move {
+        let schema: String = scratch.schema.clone();
         let state: State = State::default();
         let result: Value = call(
             &state,
             "connect",
-            connect_params(&server, &server.database, server.mode),
+            connect_params(&server, &scratch.database, server.mode),
         )
         .await
         .expect("connect");
@@ -247,16 +399,16 @@ async fn catalog_and_browse() {
             result["server"]
                 .as_str()
                 .unwrap()
-                .starts_with("PostgreSQL ")
+                .starts_with(server.product())
         );
-        assert_eq!(result["database"], server.database.as_str());
+        assert_eq!(result["database"], scratch.database.as_str());
 
         let databases: Value = call(&state, "databases", json!({})).await.unwrap();
         assert!(
             databases
                 .as_array()
                 .unwrap()
-                .contains(&json!({ "name": server.database }))
+                .contains(&json!({ "name": scratch.database }))
         );
         assert!(
             !databases
@@ -265,34 +417,36 @@ async fn catalog_and_browse() {
                 .contains(&json!({ "name": "template0" }))
         );
 
-        let schemas: Value = call(&state, "schemas", json!({ "database": server.database }))
+        let schemas: Value = call(&state, "schemas", json!({ "database": scratch.database }))
             .await
             .unwrap();
         let schemas: &Vec<Value> = schemas.as_array().unwrap();
         assert!(schemas.contains(&json!({ "name": schema })));
         assert!(!schemas.contains(&json!({ "name": "pg_catalog" })));
         assert!(!schemas.contains(&json!({ "name": "information_schema" })));
+        assert!(!schemas.contains(&json!({ "name": "crdb_internal" })));
 
         let objects: Value = call(
             &state,
             "objects",
-            json!({ "database": server.database, "schema": schema }),
+            json!({ "database": scratch.database, "schema": schema }),
         )
         .await
         .unwrap();
-        assert_eq!(
-            objects,
-            json!([
-                { "name": "items", "kind": "table" },
-                { "name": "items_mat", "kind": "view" },
-                { "name": "items_view", "kind": "view" },
-                { "name": "parted", "kind": "table" },
-                { "name": "types", "kind": "table" },
-                { "name": "weird \"name\"", "kind": "table" },
-            ])
-        );
+        let mut expected: Vec<Value> = vec![
+            json!({ "name": "items", "kind": "table" }),
+            json!({ "name": "items_mat", "kind": "view" }),
+            json!({ "name": "items_view", "kind": "view" }),
+            json!({ "name": "parted", "kind": "table" }),
+            json!({ "name": "types", "kind": "table" }),
+            json!({ "name": "weird \"name\"", "kind": "table" }),
+        ];
+        if server.cockroach() {
+            expected.remove(3);
+        }
+        assert_eq!(objects, json!(expected));
 
-        let db: &str = &server.database;
+        let db: &str = &scratch.database;
         let ascending: Value =
             json!({ "sort": [{ "column": "id", "descending": false }], "limit": 10 });
         let first: Value = call(
@@ -417,6 +571,7 @@ async fn catalog_and_browse() {
         )
         .await
         .unwrap();
+        let raw: &str = server.pick("{\"b\":2}", "{\"b\": 2}");
         let expected: [(&str, &str, Value, Value); 15] = [
             ("flag", "boolean", json!("true"), json!("false")),
             ("data", "bytes", json!("\\xdeadbeef"), json!("\\x")),
@@ -432,7 +587,7 @@ async fn catalog_and_browse() {
             ("day", "date", json!("2026-11-10"), Value::Null),
             ("moment", "time", json!("10:00:12"), Value::Null),
             ("doc", "json", json!("{\"a\": 1}"), Value::Null),
-            ("raw", "json", json!("{\"b\":2}"), Value::Null),
+            ("raw", "json", json!(raw), Value::Null),
             (
                 "uid",
                 "uuid",
@@ -459,103 +614,98 @@ async fn catalog_and_browse() {
         );
         assert_eq!(types["columns"][4]["type"], "character varying(10)");
         assert_eq!(types["columns"][12]["type"], "numeric(10,2)");
+        assert_eq!(types["columns"].as_array().unwrap().len(), 16);
+        assert_eq!(types["primary_key"], json!([]));
+        assert_eq!(names(&weird["columns"]), ["odd \"col\"", "select"]);
+        assert_eq!(weird["primary_key"], json!([]));
     })
     .await;
 }
 
-#[tokio::test]
-async fn switches_database() {
-    let server: Server = match server() {
-        Some(server) => server,
-        None => return,
-    };
+both!(switches_database);
 
-    let scratch: String = format!("recordcrate_test_{}", random());
-    let client: Client = admin(&server, &server.database).await;
-    client
-        .batch_execute(&format!("CREATE DATABASE {}", scratch))
+async fn switches_database(server: Server) {
+    with_database(server, |server, scratch| async move {
+        let setup: Client = admin(&server, &scratch).await;
+        setup
+            .batch_execute("CREATE TABLE notes (body text); INSERT INTO notes VALUES ('elsewhere')")
+            .await
+            .expect("setup scratch database");
+
+        let state: State = connected(&server, &server.database).await;
+        let databases: Value = call(&state, "databases", json!({})).await.unwrap();
+        assert!(
+            databases
+                .as_array()
+                .unwrap()
+                .contains(&json!({ "name": scratch }))
+        );
+
+        let schemas: Value = call(&state, "schemas", json!({ "database": scratch }))
+            .await
+            .unwrap();
+        assert!(
+            schemas
+                .as_array()
+                .unwrap()
+                .contains(&json!({ "name": "public" }))
+        );
+
+        let objects: Value = call(
+            &state,
+            "objects",
+            json!({ "database": scratch, "schema": "public" }),
+        )
         .await
-        .expect("create scratch database");
+        .unwrap();
+        assert_eq!(objects, json!([{ "name": "notes", "kind": "table" }]));
 
-    let server: Arc<Server> = Arc::new(server);
-    let outcome = tokio::spawn({
-        let server: Arc<Server> = Arc::clone(&server);
-        let scratch: String = scratch.clone();
-        async move {
-            let setup: Client = admin(&server, &scratch).await;
-            setup
-                .batch_execute(
-                    "CREATE TABLE notes (body text); INSERT INTO notes VALUES ('elsewhere')",
-                )
-                .await
-                .expect("setup scratch database");
+        let page: Value = call(
+            &state,
+            "browse",
+            browse(&scratch, "public", "notes", json!({})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page["rows"], json!([["elsewhere"]]));
 
-            let state: State = connected(&server).await;
-            let databases: Value = call(&state, "databases", json!({})).await.unwrap();
-            assert!(
-                databases
-                    .as_array()
-                    .unwrap()
-                    .contains(&json!({ "name": scratch }))
-            );
-
-            let schemas: Value = call(&state, "schemas", json!({ "database": scratch }))
-                .await
-                .unwrap();
-            assert!(
-                schemas
-                    .as_array()
-                    .unwrap()
-                    .contains(&json!({ "name": "public" }))
-            );
-
-            let objects: Value = call(
-                &state,
-                "objects",
-                json!({ "database": scratch, "schema": "public" }),
-            )
+        let home: Value = call(&state, "schemas", json!({ "database": server.database }))
             .await
             .unwrap();
-            assert_eq!(objects, json!([{ "name": "notes", "kind": "table" }]));
-
-            let page: Value = call(
-                &state,
-                "browse",
-                browse(&scratch, "public", "notes", json!({})),
-            )
-            .await
-            .unwrap();
-            assert_eq!(page["rows"], json!([["elsewhere"]]));
-
-            let home: Value = call(&state, "schemas", json!({ "database": server.database }))
-                .await
-                .unwrap();
-            assert!(
-                home.as_array()
-                    .unwrap()
-                    .contains(&json!({ "name": "public" }))
-            );
-        }
+        assert!(
+            home.as_array()
+                .unwrap()
+                .contains(&json!({ "name": "public" }))
+        );
     })
     .await;
-
-    client
-        .batch_execute(&format!("DROP DATABASE {} WITH (FORCE)", scratch))
-        .await
-        .expect("drop scratch database");
-    if let Err(err) = outcome {
-        std::panic::resume_unwind(err.into_panic());
-    }
 }
 
-#[tokio::test]
-async fn tls_require() {
-    let server: Server = match server() {
-        Some(server) => server,
-        None => return,
-    };
+both!(tls_require);
 
+async fn tls_require(server: Server) {
     let state: State = State::default();
+    let modes: &[&str] = if server.mode == "disable" {
+        &["disable", "prefer"]
+    } else {
+        &["prefer"]
+    };
+    for mode in modes {
+        let result: Value = call(
+            &state,
+            "connect",
+            connect_params(&server, &server.database, mode),
+        )
+        .await
+        .unwrap_or_else(|err| panic!("{} failed: {}", mode, err));
+        assert!(
+            result["server"]
+                .as_str()
+                .unwrap()
+                .starts_with(server.product())
+        );
+    }
+
     let result: Result<Value, String> = call(
         &state,
         "connect",
@@ -563,12 +713,18 @@ async fn tls_require() {
     )
     .await;
     match result {
-        Ok(result) => assert!(
-            result["server"]
-                .as_str()
-                .unwrap()
-                .starts_with("PostgreSQL ")
-        ),
+        Ok(result) => {
+            assert_ne!(
+                server.mode, "disable",
+                "require connected to a plain server"
+            );
+            assert!(
+                result["server"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(server.product())
+            )
+        }
         Err(err) if err.contains("does not support TLS") => {
             println!("skipping: server does not support TLS ({})", err)
         }
@@ -654,15 +810,14 @@ async fn bad_params() {
     assert_eq!(err, "Unknown TLS mode: maybe");
 }
 
-#[tokio::test]
-async fn bad_password() {
-    let server: Server = match server() {
-        Some(server) => server,
-        None => return,
-    };
+both!(bad_password);
 
+async fn bad_password(server: Server) {
     let mut params: Value = connect_params(&server, &server.database, server.mode);
     params["password"] = json!("definitely wrong");
+    if server.password.is_empty() {
+        params["user"] = json!(format!("nobody_{}", random()));
+    }
     let err: String = call(&State::default(), "connect", params)
         .await
         .unwrap_err();
@@ -691,16 +846,13 @@ async fn execute(
     .await
 }
 
-#[tokio::test]
-async fn execute_statements() {
-    let server: Server = match server() {
-        Some(server) => server,
-        None => return,
-    };
+both!(execute_statements);
 
-    with_schema(server, |server, schema| async move {
-        let state: State = connected(&server).await;
-        let db: &str = &server.database;
+async fn execute_statements(server: Server) {
+    with_scratch(server, |server, scratch| async move {
+        let schema: String = scratch.schema.clone();
+        let state: State = connected(&server, &scratch.database).await;
+        let db: &str = &scratch.database;
 
         let select: Value = execute(
             &state,
@@ -816,36 +968,46 @@ async fn execute_statements() {
         )
         .await
         .unwrap();
-        assert_eq!(explained["columns"][0]["name"], "QUERY PLAN");
+        let plan: &str = server.pick("QUERY PLAN", "info");
+        assert_eq!(explained["columns"][0]["name"], plan);
         assert_eq!(explained["columns"][0]["kind"], "text");
 
-        let done: Value = execute(&state, db, Some("a"), "DO $$ BEGIN PERFORM 1; END $$", 10)
-            .await
-            .unwrap();
+        let done: Value = execute(
+            &state,
+            db,
+            Some("a"),
+            "DO $$ DECLARE n int; BEGIN SELECT 1 INTO n; END $$",
+            10,
+        )
+        .await
+        .unwrap();
         assert_eq!(done["columns"], json!([]));
         assert_eq!(done["affected"], Value::Null);
 
         let err: String = execute(&state, db, Some("a"), "SELECT * FORM items", 10)
             .await
             .unwrap_err();
-        assert_eq!(err, "syntax error at or near \"FORM\" (at character 10)");
+        let expected: &str = server.pick(
+            "syntax error at or near \"FORM\" (at character 10)",
+            "at or near \"form\": syntax error",
+        );
+        assert_eq!(err, expected);
 
         let err: String = execute(&state, db, Some("a"), "SELECT nope FROM pg_class", 10)
             .await
             .unwrap_err();
-        assert_eq!(err, "column \"nope\" does not exist (at character 8)");
+        assert_eq!(
+            err,
+            format!("column \"nope\" does not exist{}", server.at(8))
+        );
     })
     .await;
 }
 
-#[tokio::test]
-async fn execute_without_types() {
-    let server: Server = match server() {
-        Some(server) => server,
-        None => return,
-    };
+both!(execute_without_types);
 
-    let state: State = connected(&server).await;
+async fn execute_without_types(server: Server) {
+    let state: State = connected(&server, &server.database).await;
     let result: Value = execute(
         &state,
         &server.database,
@@ -865,14 +1027,10 @@ async fn execute_without_types() {
     assert_eq!(result["rows"], json!([["t", "x"]]));
 }
 
-#[tokio::test]
-async fn execute_truncates() {
-    let server: Server = match server() {
-        Some(server) => server,
-        None => return,
-    };
+both!(execute_truncates);
 
-    let state: State = connected(&server).await;
+async fn execute_truncates(server: Server) {
+    let state: State = connected(&server, &server.database).await;
     let db: &str = &server.database;
     for session in [Some("a"), None] {
         let started: std::time::Instant = std::time::Instant::now();
@@ -908,15 +1066,16 @@ async fn execute_truncates() {
     assert_eq!(exact["truncated"], false);
 }
 
-#[tokio::test]
-async fn execute_truncates_in_transaction() {
-    let server: Server = match server() {
-        Some(server) => server,
-        None => return,
-    };
+both!(execute_truncates_in_transaction);
 
-    let state: State = connected(&server).await;
+async fn execute_truncates_in_transaction(server: Server) {
+    let state: State = connected(&server, &server.database).await;
     let db: &str = &server.database;
+    if server.cockroach() {
+        execute(&state, db, Some("a"), COCKROACH_TEMP_SQL, 10)
+            .await
+            .unwrap();
+    }
     execute(&state, db, Some("a"), "BEGIN", 10).await.unwrap();
     execute(&state, db, Some("a"), "CREATE TEMP TABLE kept (id int)", 10)
         .await
@@ -941,17 +1100,27 @@ async fn execute_truncates_in_transaction() {
         .unwrap();
 }
 
-#[tokio::test]
-async fn execute_sessions() {
-    let server: Server = match server() {
-        Some(server) => server,
-        None => return,
-    };
+both!(execute_sessions);
 
-    with_schema(server, |server, schema| async move {
-        let state: State = connected(&server).await;
-        let db: &str = &server.database;
+async fn execute_sessions(server: Server) {
+    with_scratch(server, |server, scratch| async move {
+        let schema: String = scratch.schema.clone();
+        let state: State = connected(&server, &scratch.database).await;
+        let db: &str = &scratch.database;
         let count: String = format!("SELECT count(*) FROM {schema}.items WHERE id = 100");
+        if server.cockroach() {
+            for session in [Some("b"), None] {
+                execute(
+                    &state,
+                    db,
+                    session,
+                    "SET default_transaction_priority = 'high'",
+                    10,
+                )
+                .await
+                .unwrap();
+            }
+        }
 
         execute(&state, db, Some("a"), "BEGIN", 10).await.unwrap();
         let inserted: Value = execute(
@@ -985,14 +1154,10 @@ async fn execute_sessions() {
     .await;
 }
 
-#[tokio::test]
-async fn execute_cancel() {
-    let server: Server = match server() {
-        Some(server) => server,
-        None => return,
-    };
+both!(execute_cancel);
 
-    let state: State = connected(&server).await;
+async fn execute_cancel(server: Server) {
+    let state: State = connected(&server, &server.database).await;
     let database: String = server.database.clone();
     let running = tokio::spawn({
         let state: State = Arc::clone(&state);
@@ -1066,21 +1231,14 @@ fn described(page: &Value, name: &str) -> Value {
         .clone()
 }
 
-#[tokio::test]
-async fn browse_metadata() {
-    let server: Server = match server() {
-        Some(server) => server,
-        None => return,
-    };
+both!(browse_metadata);
 
-    with_schema(server, |server, schema| async move {
-        let setup: Client = admin(&server, &server.database).await;
-        setup
-            .batch_execute(&format!("SET search_path TO {schema}; {METADATA_SQL}"))
-            .await
-            .expect("setup metadata");
-        let state: State = connected(&server).await;
-        let db: &str = &server.database;
+async fn browse_metadata(server: Server) {
+    with_scratch(server, |server, scratch| async move {
+        let schema: String = scratch.schema.clone();
+        setup(&server, &scratch, METADATA_SQL).await;
+        let state: State = connected(&server, &scratch.database).await;
+        let db: &str = &scratch.database;
 
         let meta: Value = call(&state, "browse", browse(db, &schema, "meta", json!({})))
             .await
@@ -1089,8 +1247,9 @@ async fn browse_metadata() {
 
         let id: Value = described(&meta, "id");
         assert_eq!(id["nullable"], false);
+        let serial: &str = server.pick("nextval(", "unique_rowid()");
         assert!(
-            id["default"].as_str().unwrap().starts_with("nextval("),
+            id["default"].as_str().unwrap().starts_with(serial),
             "{}",
             id["default"]
         );
@@ -1146,20 +1305,18 @@ async fn browse_metadata() {
             .unwrap();
         assert_eq!(loose["primary_key"], json!([]));
         assert_eq!(described(&loose, "x")["nullable"], true);
+        assert_eq!(names(&loose["columns"]), ["x", "y"]);
     })
     .await;
 }
 
-#[tokio::test]
-async fn browse_filters() {
-    let server: Server = match server() {
-        Some(server) => server,
-        None => return,
-    };
+both!(browse_filters);
 
-    with_schema(server, |server, schema| async move {
-        let state: State = connected(&server).await;
-        let db: &str = &server.database;
+async fn browse_filters(server: Server) {
+    with_scratch(server, |server, scratch| async move {
+        let schema: String = scratch.schema.clone();
+        let state: State = connected(&server, &scratch.database).await;
+        let db: &str = &scratch.database;
         let filtered = |filter: &str| {
             browse(
                 db,
@@ -1203,10 +1360,11 @@ async fn browse_filters() {
         )
         .await
         .unwrap_err();
-        assert_eq!(
-            err,
-            "cannot insert multiple commands into a prepared statement"
+        let expected: &str = server.pick(
+            "cannot insert multiple commands into a prepared statement",
+            "prepared statement had 3 statements, expected 1",
         );
+        assert_eq!(err, expected);
 
         let survived: Value = call(&state, "browse", browse(db, &schema, "items", json!({})))
             .await
@@ -1229,7 +1387,7 @@ CREATE TABLE edits (
 );
 INSERT INTO edits (id, name, note) VALUES (1, 'one', 'first'), (2, 'two', NULL), (3, 'three', 'x');
 CREATE TABLE logs (msg text, doc json, n int);
-INSERT INTO logs VALUES ('a', '{"x":1}', 1), ('dup', NULL, 2), ('dup', NULL, 2);
+INSERT INTO logs VALUES ('a', '{"x": 1}', 1), ('dup', NULL, 2), ('dup', NULL, 2);
 "#;
 
 async fn apply(
@@ -1269,21 +1427,14 @@ async fn rows(state: &State, database: &str, schema: &str, object: &str, sort: &
     .unwrap()
 }
 
-#[tokio::test]
-async fn apply_changes() {
-    let server: Server = match server() {
-        Some(server) => server,
-        None => return,
-    };
+both!(apply_changes);
 
-    with_schema(server, |server, schema| async move {
-        let setup: Client = admin(&server, &server.database).await;
-        setup
-            .batch_execute(&format!("SET search_path TO {schema}; {EDITS_SQL}"))
-            .await
-            .expect("setup edits");
-        let state: State = connected(&server).await;
-        let db: &str = &server.database;
+async fn apply_changes(server: Server) {
+    with_scratch(server, |server, scratch| async move {
+        let schema: String = scratch.schema.clone();
+        setup(&server, &scratch, EDITS_SQL).await;
+        let state: State = connected(&server, &scratch.database).await;
+        let db: &str = &scratch.database;
 
         let applied: Value = apply(
             &state,
@@ -1338,7 +1489,7 @@ async fn apply_changes() {
             &schema,
             "logs",
             json!([
-                { "op": "update", "match": { "msg": "a", "doc": "{\"x\":1}", "n": "1" }, "values": { "n": "10" } },
+                { "op": "update", "match": { "msg": "a", "doc": "{\"x\": 1}", "n": "1" }, "values": { "n": "10" } },
             ]),
             false,
         )
@@ -1352,7 +1503,7 @@ async fn apply_changes() {
             &schema,
             "logs",
             json!([
-                { "op": "update", "match": { "msg": "a", "doc": "{\"x\":1}", "n": "10" }, "values": { "n": "99" } },
+                { "op": "update", "match": { "msg": "a", "doc": "{\"x\": 1}", "n": "10" }, "values": { "n": "99" } },
                 { "op": "delete", "match": { "msg": "dup", "doc": null, "n": "2" } },
             ]),
             false,
@@ -1361,7 +1512,7 @@ async fn apply_changes() {
         .unwrap_err();
         assert_eq!(err, "Change 2 matched 2 rows");
         let page: Value = rows(&state, db, &schema, "logs", "msg").await;
-        assert_eq!(page["rows"][0], json!(["a", "{\"x\":1}", "10"]));
+        assert_eq!(page["rows"][0], json!(["a", "{\"x\": 1}", "10"]));
         assert_eq!(page["total"]["count"], 3);
 
         let err: String = apply(
@@ -1429,10 +1580,11 @@ async fn apply_changes() {
         )
         .await
         .unwrap_err();
-        assert_eq!(
-            err,
-            "Change 1: value too long for type character varying(3)"
+        let expected: String = format!(
+            "Change 1: value too long for type {}",
+            server.pick("character varying(3)", "VARCHAR(3)")
         );
+        assert_eq!(err, expected);
         let page: Value = rows(&state, db, &schema, "edits", "id").await;
         assert_eq!(column(&page, 0, "name"), "uno");
 
@@ -1485,19 +1637,16 @@ async fn apply_changes() {
     .await;
 }
 
-#[tokio::test]
-async fn read_only() {
-    let server: Server = match server() {
-        Some(server) => server,
-        None => return,
-    };
+both!(read_only);
 
-    with_schema(server, |server, schema| async move {
+async fn read_only(server: Server) {
+    with_scratch(server, |server, scratch| async move {
+        let schema: String = scratch.schema.clone();
         let state: State = State::default();
-        let mut params: Value = connect_params(&server, &server.database, server.mode);
+        let mut params: Value = connect_params(&server, &scratch.database, server.mode);
         params["read_only"] = json!(true);
         call(&state, "connect", params).await.expect("connect");
-        let db: &str = &server.database;
+        let db: &str = &scratch.database;
 
         let err: String = apply(
             &state,
@@ -1543,108 +1692,92 @@ async fn read_only() {
     .await;
 }
 
-#[tokio::test]
-async fn unquoted_name_hint() {
-    let server: Server = match server() {
-        Some(server) => server,
-        None => return,
-    };
+both!(unquoted_name_hint);
 
-    let scratch: String = format!("recordcrate_test_{}", random());
-    let client: Client = admin(&server, &server.database).await;
-    client
-        .batch_execute(&format!("CREATE DATABASE {}", scratch))
+async fn unquoted_name_hint(server: Server) {
+    with_database(server, |server, scratch| async move {
+        let setup: Client = admin(&server, &scratch).await;
+        setup
+            .batch_execute("CREATE TABLE \"John\" (id int); INSERT INTO \"John\" VALUES (1)")
+            .await
+            .expect("setup scratch database");
+
+        let state: State = State::default();
+        call(
+            &state,
+            "connect",
+            connect_params(&server, &scratch, server.mode),
+        )
         .await
-        .expect("create scratch database");
+        .expect("connect");
+        let hint: &str = "Postgres lowercases names that aren't in double quotes.";
 
-    let server: Arc<Server> = Arc::new(server);
-    let outcome = tokio::spawn({
-        let server: Arc<Server> = Arc::clone(&server);
-        let scratch: String = scratch.clone();
-        async move {
-            let setup: Client = admin(&server, &scratch).await;
-            setup
-                .batch_execute("CREATE TABLE \"John\" (id int); INSERT INTO \"John\" VALUES (1)")
-                .await
-                .expect("setup scratch database");
-
-            let state: State = State::default();
-            call(
-                &state,
-                "connect",
-                connect_params(&server, &scratch, server.mode),
-            )
-            .await
-            .expect("connect");
-            let hint: &str = "Postgres lowercases names that aren't in double quotes.";
-
-            for session in [Some("a"), None] {
-                let err: String = execute(&state, &scratch, session, "SELECT * FROM John", 10)
-                    .await
-                    .unwrap_err();
-                assert_eq!(
-                    err,
-                    format!(
-                        "relation \"john\" does not exist (at character 15) Did you mean \"John\"? {hint}"
-                    )
-                );
-            }
-            let found: Value = execute(&state, &scratch, None, "SELECT * FROM \"John\"", 10)
-                .await
-                .unwrap();
-            assert_eq!(found["rows"], json!([["1"]]));
-
-            let err: String = call(
-                &state,
-                "browse",
-                browse(
-                    &scratch,
-                    "public",
-                    "John",
-                    json!({ "filter": "id IN (SELECT id FROM John)" }),
-                ),
-            )
-            .await
-            .unwrap_err();
-            assert_eq!(
-                err,
-                format!("relation \"john\" does not exist Did you mean \"John\"? {hint}")
-            );
-
-            setup
-                .batch_execute("CREATE SCHEMA crm; CREATE TABLE crm.\"John\" (id int)")
-                .await
-                .expect("setup crm schema");
-            let err: String = execute(&state, &scratch, Some("a"), "SELECT * FROM crm.John", 10)
+        for session in [Some("a"), None] {
+            let err: String = execute(&state, &scratch, session, "SELECT * FROM John", 10)
                 .await
                 .unwrap_err();
             assert_eq!(
                 err,
                 format!(
-                    "relation \"crm.john\" does not exist (at character 15) Did you mean \"crm\".\"John\"? {hint}"
+                    "relation \"john\" does not exist{} Did you mean \"John\"? {hint}",
+                    server.at(15)
                 )
             );
-
-            let err: String = execute(&state, &scratch, Some("a"), "SELECT * FROM John", 10)
-                .await
-                .unwrap_err();
-            assert_eq!(err, "relation \"john\" does not exist (at character 15)");
-
-            let err: String = execute(&state, &scratch, Some("a"), "SELECT * FROM nobody", 10)
-                .await
-                .unwrap_err();
-            assert_eq!(err, "relation \"nobody\" does not exist (at character 15)");
         }
+        let found: Value = execute(&state, &scratch, None, "SELECT * FROM \"John\"", 10)
+            .await
+            .unwrap();
+        assert_eq!(found["rows"], json!([["1"]]));
+
+        let err: String = call(
+            &state,
+            "browse",
+            browse(
+                &scratch,
+                "public",
+                "John",
+                json!({ "filter": "id IN (SELECT id FROM John)" }),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err,
+            format!("relation \"john\" does not exist Did you mean \"John\"? {hint}")
+        );
+
+        setup
+            .batch_execute("CREATE SCHEMA crm; CREATE TABLE crm.\"John\" (id int)")
+            .await
+            .expect("setup crm schema");
+        let err: String = execute(&state, &scratch, Some("a"), "SELECT * FROM crm.John", 10)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "relation \"crm.john\" does not exist{} Did you mean \"crm\".\"John\"? {hint}",
+                server.at(15)
+            )
+        );
+
+        let err: String = execute(&state, &scratch, Some("a"), "SELECT * FROM John", 10)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            format!("relation \"john\" does not exist{}", server.at(15))
+        );
+
+        let err: String = execute(&state, &scratch, Some("a"), "SELECT * FROM nobody", 10)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            format!("relation \"nobody\" does not exist{}", server.at(15))
+        );
     })
     .await;
-
-    client
-        .batch_execute(&format!("DROP DATABASE {} WITH (FORCE)", scratch))
-        .await
-        .expect("drop scratch database");
-    if let Err(err) = outcome {
-        std::panic::resume_unwind(err.into_panic());
-    }
 }
 
 const SHAPES_SQL: &str = r#"
@@ -1674,6 +1807,7 @@ COMMENT ON TABLE shapes IS 'All the shapes';
 COMMENT ON COLUMN shapes.label IS 'What it''s called';
 CREATE VIEW shapes_view AS SELECT a, label FROM shapes;
 COMMENT ON VIEW shapes_view IS 'Labels';
+CREATE TABLE notes (body text);
 "#;
 
 async fn structure(state: &State, database: &str, schema: &str, object: &str) -> Value {
@@ -1686,21 +1820,14 @@ async fn structure(state: &State, database: &str, schema: &str, object: &str) ->
     .unwrap()
 }
 
-#[tokio::test]
-async fn structure_of_table_and_view() {
-    let server: Server = match server() {
-        Some(server) => server,
-        None => return,
-    };
+both!(structure_of_table_and_view);
 
-    with_schema(server, |server, schema| async move {
-        let setup: Client = admin(&server, &server.database).await;
-        setup
-            .batch_execute(&format!("SET search_path TO {schema}; {SHAPES_SQL}"))
-            .await
-            .expect("setup shapes");
-        let state: State = connected(&server).await;
-        let db: &str = &server.database;
+async fn structure_of_table_and_view(server: Server) {
+    with_scratch(server, |server, scratch| async move {
+        let schema: String = scratch.schema.clone();
+        setup(&server, &scratch, SHAPES_SQL).await;
+        let state: State = connected(&server, &scratch.database).await;
+        let db: &str = &scratch.database;
 
         let shape: Value = structure(&state, db, &schema, "shapes").await;
         assert_eq!(shape["kind"], "table");
@@ -1710,7 +1837,7 @@ async fn structure_of_table_and_view() {
             json!([
                 { "name": "a", "type": "integer", "nullable": false, "default": null, "comment": null },
                 { "name": "b", "type": "text", "nullable": false, "default": null, "comment": null },
-                { "name": "label", "type": "character varying(40)", "nullable": false, "default": "'none'::character varying", "comment": "What it's called" },
+                { "name": "label", "type": "character varying(40)", "nullable": false, "default": server.pick("'none'::character varying", "'none'::text"), "comment": "What it's called" },
                 { "name": "size", "type": "numeric(10,2)", "nullable": true, "default": null, "comment": null },
                 { "name": "pa", "type": "integer", "nullable": true, "default": null, "comment": null },
                 { "name": "pb", "type": "text", "nullable": true, "default": null, "comment": null },
@@ -1722,8 +1849,8 @@ async fn structure_of_table_and_view() {
             shape["indexes"],
             json!([
                 { "name": "shapes_pkey", "columns": ["a", "b"], "unique": true, "primary": true, "method": "btree", "condition": null },
-                { "name": "shapes_label_idx", "columns": ["label"], "unique": true, "primary": false, "method": "btree", "condition": "size > 0::numeric" },
-                { "name": "shapes_lower_idx", "columns": ["lower(label::text)", "a"], "unique": false, "primary": false, "method": "btree", "condition": null },
+                { "name": "shapes_label_idx", "columns": ["label"], "unique": true, "primary": false, "method": "btree", "condition": server.pick("size > 0::numeric", "size > 0") },
+                { "name": "shapes_lower_idx", "columns": [server.pick("lower(label::text)", "(lower(label::text))"), "a"], "unique": false, "primary": false, "method": "btree", "condition": null },
             ])
         );
         assert_eq!(
@@ -1738,7 +1865,7 @@ async fn structure_of_table_and_view() {
         );
         assert_eq!(
             shape["checks"],
-            json!([{ "name": "shapes_size_check", "expression": "size >= 0::numeric" }])
+            json!([{ "name": "shapes_size_check", "expression": server.pick("size >= 0::numeric", "size >= 0") }])
         );
         assert_eq!(shape["referenced_by"], json!([]));
         let parents: Value = structure(&state, db, &schema, "parents").await;
@@ -1763,28 +1890,42 @@ async fn structure_of_table_and_view() {
         assert!(trigger["definition"].as_str().unwrap().starts_with("CREATE TRIGGER shapes_touch BEFORE INSERT OR UPDATE"));
 
         let ddl: &str = shape["ddl"].as_str().unwrap();
-        for part in [
-            &format!("CREATE TABLE \"{schema}\".\"shapes\" ("),
-            "\"label\" character varying(40) DEFAULT 'none'::character varying NOT NULL",
-            "CONSTRAINT \"shapes_pkey\" PRIMARY KEY (a, b)",
-            "CONSTRAINT \"shapes_size_check\" CHECK (size >= 0::numeric)",
+        let engine_parts: [&str; 4] = if server.cockroach() {
+            [
+                "\"label\" character varying(40) DEFAULT 'none'::text NOT NULL",
+                "CONSTRAINT \"shapes_pkey\" PRIMARY KEY (a ASC, b ASC)",
+                "CONSTRAINT \"shapes_size_check\" CHECK ((size >= 0))",
+                "CONSTRAINT \"shapes_label_idx\" UNIQUE (label ASC) WHERE (size > 0)",
+            ]
+        } else {
+            [
+                "\"label\" character varying(40) DEFAULT 'none'::character varying NOT NULL",
+                "CONSTRAINT \"shapes_pkey\" PRIMARY KEY (a, b)",
+                "CONSTRAINT \"shapes_size_check\" CHECK (size >= 0::numeric)",
+                "CREATE UNIQUE INDEX shapes_label_idx ON",
+            ]
+        };
+        for part in engine_parts.into_iter().chain([
+            format!("CREATE TABLE \"{schema}\".\"shapes\" (").as_str(),
             "CONSTRAINT \"shapes_parent_fkey\" FOREIGN KEY (pa, pb) REFERENCES",
             "ON DELETE CASCADE",
-            "CREATE UNIQUE INDEX shapes_label_idx ON",
-            "WHERE (size > (0)::numeric);",
             "CREATE INDEX shapes_lower_idx ON",
             "CREATE TRIGGER shapes_touch BEFORE INSERT OR UPDATE",
-            &format!("COMMENT ON TABLE \"{schema}\".\"shapes\" IS 'All the shapes';"),
-            &format!("COMMENT ON COLUMN \"{schema}\".\"shapes\".\"label\" IS 'What it''s called';"),
-        ] {
+            format!("COMMENT ON TABLE \"{schema}\".\"shapes\" IS 'All the shapes';").as_str(),
+            format!("COMMENT ON COLUMN \"{schema}\".\"shapes\".\"label\" IS 'What it''s called';").as_str(),
+        ]) {
             assert!(ddl.contains(part), "ddl is missing {}:\n{}", part, ddl);
         }
         assert!(!ddl.contains("CREATE UNIQUE INDEX shapes_pkey"), "{}", ddl);
 
         let size: &Value = &shape["size"];
-        assert!(size["data"].as_i64().unwrap() > 0);
-        assert!(size["indexes"].as_i64().unwrap() > 0);
-        assert!(size["total"].as_i64().unwrap() >= size["data"].as_i64().unwrap() + size["indexes"].as_i64().unwrap());
+        if server.cockroach() {
+            assert_eq!(*size, Value::Null);
+        } else {
+            assert!(size["data"].as_i64().unwrap() > 0);
+            assert!(size["indexes"].as_i64().unwrap() > 0);
+            assert!(size["total"].as_i64().unwrap() >= size["data"].as_i64().unwrap() + size["indexes"].as_i64().unwrap());
+        }
 
         let options: &Value = &shape["options"];
         assert_eq!(options["comments"], true);
@@ -1793,8 +1934,12 @@ async fn structure_of_table_and_view() {
             json!(["no action", "restrict", "cascade", "set null", "set default"])
         );
         let methods: &Vec<Value> = options["index_methods"].as_array().unwrap();
-        for method in ["btree", "hash", "gin", "gist", "brin", "spgist"] {
-            assert!(methods.contains(&json!(method)), "{:?}", methods);
+        if server.cockroach() {
+            assert_eq!(*methods, [json!("btree"), json!("gin")]);
+        } else {
+            for method in ["btree", "hash", "gin", "gist", "brin", "spgist"] {
+                assert!(methods.contains(&json!(method)), "{:?}", methods);
+            }
         }
         let types: &Vec<Value> = options["types"].as_array().unwrap();
         for name in ["integer", "text", "timestamp with time zone", "jsonb"] {
@@ -1815,12 +1960,18 @@ async fn structure_of_table_and_view() {
         assert_eq!(view["size"], Value::Null);
         let ddl: &str = view["ddl"].as_str().unwrap();
         assert!(ddl.starts_with(&format!("CREATE VIEW \"{schema}\".\"shapes_view\" AS\n")), "{}", ddl);
-        assert!(ddl.contains(&format!("FROM {schema}.shapes;")), "{}", ddl);
+        assert!(ddl.contains(&format!("{schema}.shapes;")), "{}", ddl);
         assert!(
             ddl.contains(&format!("COMMENT ON VIEW \"{schema}\".\"shapes_view\" IS 'Labels';")),
             "{}",
             ddl
         );
+
+        let notes: Value = structure(&state, db, &schema, "notes").await;
+        assert_eq!(names(&notes["columns"]), ["body"]);
+        assert_eq!(notes["primary_key"], json!([]));
+        assert_eq!(notes["indexes"], json!([]));
+        assert!(!notes["ddl"].as_str().unwrap().contains("rowid"), "{}", notes["ddl"]);
 
         let err: String = call(
             &state,
@@ -1874,25 +2025,14 @@ fn names(list: &Value) -> Vec<String> {
         .collect()
 }
 
-async fn gadgets(server: &Server, schema: &str) {
-    admin(server, &server.database)
-        .await
-        .batch_execute(&format!("SET search_path TO {schema}; {GADGETS_SQL}"))
-        .await
-        .expect("setup gadgets");
-}
+both!(alter_every_op);
 
-#[tokio::test]
-async fn alter_every_op() {
-    let server: Server = match server() {
-        Some(server) => server,
-        None => return,
-    };
-
-    with_schema(server, |server, schema| async move {
-        gadgets(&server, &schema).await;
-        let state: State = connected(&server).await;
-        let db: &str = &server.database;
+async fn alter_every_op(server: Server) {
+    with_scratch(server, |server, scratch| async move {
+        let schema: String = scratch.schema.clone();
+        setup(&server, &scratch, GADGETS_SQL).await;
+        let state: State = connected(&server, &scratch.database).await;
+        let db: &str = &scratch.database;
         let table: String = format!("\"{schema}\".\"gadgets\"");
 
         let altered: Value = alter(
@@ -1916,9 +2056,7 @@ async fn alter_every_op() {
         )
         .await
         .unwrap();
-        assert_eq!(
-            altered["statements"],
-            json!([
+        let mut expected: Vec<String> = vec![
                 format!("ALTER TABLE {table} ADD COLUMN \"size\" bigint DEFAULT 0"),
                 format!("COMMENT ON COLUMN {table}.\"size\" IS 'Bytes'"),
                 format!("ALTER TABLE {table} RENAME COLUMN \"amount\" TO \"price\""),
@@ -1935,19 +2073,29 @@ async fn alter_every_op() {
                 format!("ALTER TABLE {table} ADD CONSTRAINT \"price_positive\" CHECK (price >= 0)"),
                 format!("DROP TRIGGER \"gadget_touch\" ON {table}"),
                 format!("COMMENT ON TABLE {table} IS 'Gadgets'"),
-            ])
-        );
+        ];
+        if server.cockroach() {
+            expected.splice(
+                8..10,
+                [format!("ALTER TABLE {table} ALTER PRIMARY KEY USING COLUMNS (\"id\", \"name\")")],
+            );
+        }
+        assert_eq!(altered["statements"], json!(expected));
 
         let shape: Value = structure(&state, db, &schema, "gadgets").await;
         assert_eq!(names(&shape["columns"]), ["id", "name", "price", "owner", "size"]);
         assert_eq!(
             shape["columns"][2],
-            json!({ "name": "price", "type": "integer", "nullable": false, "default": "1", "comment": "Cost" })
+            json!({ "name": "price", "type": server.pick("integer", "bigint"), "nullable": false, "default": "1", "comment": "Cost" })
         );
         assert_eq!(shape["columns"][4]["comment"], "Bytes");
         assert_eq!(shape["primary_key"], json!(["id", "name"]));
-        assert_eq!(names(&shape["indexes"]), ["gadgets_pkey", "gadgets_price_idx"]);
-        assert_eq!(shape["indexes"][1]["condition"], "price > 0");
+        let mut indexes: Vec<&str> = vec!["gadgets_pkey", "gadgets_price_idx"];
+        if server.cockroach() {
+            indexes.insert(1, "gadgets_id_key");
+        }
+        assert_eq!(names(&shape["indexes"]), indexes);
+        assert_eq!(shape["indexes"][indexes.len() - 1]["condition"], "price > 0");
         assert_eq!(shape["foreign_keys"][0]["on_delete"], "cascade");
         assert_eq!(shape["checks"], json!([{ "name": "price_positive", "expression": "price >= 0" }]));
         assert_eq!(shape["triggers"], json!([]));
@@ -1956,40 +2104,41 @@ async fn alter_every_op() {
         assert_eq!(column(&page, 0, "price"), "10");
         assert_eq!(column(&page, 1, "size"), "0");
 
-        let altered: Value = alter(
-            &state,
-            db,
-            &schema,
-            "gadgets",
-            json!([
-                { "op": "alter_column", "name": "price", "rename": null, "type": null, "nullable": true, "default": "", "comment": "" },
-                { "op": "drop_foreign_key", "name": "gadgets_owner_fkey" },
-                { "op": "drop_check", "name": "price_positive" },
-                { "op": "set_primary_key", "columns": [] },
-                { "op": "set_comment", "comment": "" },
-            ]),
-            false,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            altered["statements"],
-            json!([
-                format!("ALTER TABLE {table} ALTER COLUMN \"price\" DROP NOT NULL"),
-                format!("ALTER TABLE {table} ALTER COLUMN \"price\" DROP DEFAULT"),
-                format!("COMMENT ON COLUMN {table}.\"price\" IS NULL"),
-                format!("ALTER TABLE {table} DROP CONSTRAINT \"gadgets_owner_fkey\""),
-                format!("ALTER TABLE {table} DROP CONSTRAINT \"price_positive\""),
-                format!("ALTER TABLE {table} DROP CONSTRAINT \"gadgets_pkey\""),
-                format!("COMMENT ON TABLE {table} IS NULL"),
-            ])
-        );
+        let mut changes: Vec<Value> = vec![
+            json!({ "op": "alter_column", "name": "price", "rename": null, "type": null, "nullable": true, "default": "", "comment": "" }),
+            json!({ "op": "drop_foreign_key", "name": "gadgets_owner_fkey" }),
+            json!({ "op": "drop_check", "name": "price_positive" }),
+            json!({ "op": "set_primary_key", "columns": [] }),
+            json!({ "op": "set_comment", "comment": "" }),
+        ];
+        let mut expected: Vec<String> = vec![
+            format!("ALTER TABLE {table} ALTER COLUMN \"price\" DROP NOT NULL"),
+            format!("ALTER TABLE {table} ALTER COLUMN \"price\" DROP DEFAULT"),
+            format!("COMMENT ON COLUMN {table}.\"price\" IS NULL"),
+            format!("ALTER TABLE {table} DROP CONSTRAINT \"gadgets_owner_fkey\""),
+            format!("ALTER TABLE {table} DROP CONSTRAINT \"price_positive\""),
+            format!("ALTER TABLE {table} DROP CONSTRAINT \"gadgets_pkey\""),
+            format!("COMMENT ON TABLE {table} IS NULL"),
+        ];
+        let mut primary_key: Value = json!([]);
+        if server.cockroach() {
+            let err: String = alter(&state, db, &schema, "gadgets", json!([changes.remove(3)]), false)
+                .await
+                .unwrap_err();
+            assert_eq!(err, "Change 1: CockroachDB tables always have a primary key");
+            expected.remove(5);
+            primary_key = json!(["id", "name"]);
+        }
+        let altered: Value = alter(&state, db, &schema, "gadgets", json!(changes), false)
+            .await
+            .unwrap();
+        assert_eq!(altered["statements"], json!(expected));
         let shape: Value = structure(&state, db, &schema, "gadgets").await;
         assert_eq!(
             shape["columns"][2],
-            json!({ "name": "price", "type": "integer", "nullable": true, "default": null, "comment": null })
+            json!({ "name": "price", "type": server.pick("integer", "bigint"), "nullable": true, "default": null, "comment": null })
         );
-        assert_eq!(shape["primary_key"], json!([]));
+        assert_eq!(shape["primary_key"], primary_key);
         assert_eq!(shape["foreign_keys"], json!([]));
         assert_eq!(shape["checks"], json!([]));
         assert_eq!(shape["comment"], Value::Null);
@@ -2014,17 +2163,14 @@ async fn alter_every_op() {
     .await;
 }
 
-#[tokio::test]
-async fn alter_rolls_back() {
-    let server: Server = match server() {
-        Some(server) => server,
-        None => return,
-    };
+both!(alter_rolls_back);
 
-    with_schema(server, |server, schema| async move {
-        gadgets(&server, &schema).await;
-        let state: State = connected(&server).await;
-        let db: &str = &server.database;
+async fn alter_rolls_back(server: Server) {
+    with_scratch(server, |server, scratch| async move {
+        let schema: String = scratch.schema.clone();
+        setup(&server, &scratch, GADGETS_SQL).await;
+        let state: State = connected(&server, &scratch.database).await;
+        let db: &str = &scratch.database;
 
         let err: String = alter(
             &state,
@@ -2040,9 +2186,16 @@ async fn alter_rolls_back() {
         .await
         .unwrap_err();
         assert!(err.starts_with("Change 2: "), "{}", err);
-        assert!(err.contains("contains null values"), "{}", err);
+        let mut columns: Vec<&str> = vec!["id", "name", "amount", "note", "owner"];
+        if server.cockroach() {
+            assert!(err.contains("NOT NULL failed"), "{}", err);
+            assert!(err.ends_with(" (change 1 already applied)"), "{}", err);
+            columns.push("extra");
+        } else {
+            assert!(err.contains("contains null values"), "{}", err);
+        }
         let shape: Value = structure(&state, db, &schema, "gadgets").await;
-        assert_eq!(names(&shape["columns"]), ["id", "name", "amount", "note", "owner"]);
+        assert_eq!(names(&shape["columns"]), columns);
 
         let preview: Value = alter(
             &state,
@@ -2059,7 +2212,7 @@ async fn alter_rolls_back() {
             json!([format!("ALTER TABLE \"{schema}\".\"gadgets\" DROP COLUMN \"note\"")])
         );
         let shape: Value = structure(&state, db, &schema, "gadgets").await;
-        assert_eq!(names(&shape["columns"]), ["id", "name", "amount", "note", "owner"]);
+        assert_eq!(names(&shape["columns"]), columns);
 
         let cases: [(Value, &str); 9] = [
             (
@@ -2106,21 +2259,18 @@ async fn alter_rolls_back() {
             assert_eq!(err, expected);
         }
         let shape: Value = structure(&state, db, &schema, "gadgets").await;
-        assert_eq!(names(&shape["columns"]), ["id", "name", "amount", "note", "owner"]);
+        assert_eq!(names(&shape["columns"]), columns);
     })
     .await;
 }
 
-#[tokio::test]
-async fn alter_whole_tables() {
-    let server: Server = match server() {
-        Some(server) => server,
-        None => return,
-    };
+both!(alter_whole_tables);
 
-    with_schema(server, |server, schema| async move {
-        let state: State = connected(&server).await;
-        let db: &str = &server.database;
+async fn alter_whole_tables(server: Server) {
+    with_scratch(server, |server, scratch| async move {
+        let schema: String = scratch.schema.clone();
+        let state: State = connected(&server, &scratch.database).await;
+        let db: &str = &scratch.database;
         let table: String = format!("\"{schema}\".\"fresh\"");
 
         let altered: Value = alter(
@@ -2178,19 +2328,79 @@ async fn alter_whole_tables() {
     .await;
 }
 
-#[tokio::test]
-async fn alter_read_only() {
-    let server: Server = match server() {
-        Some(server) => server,
-        None => return,
-    };
+both!(alter_keyless_primary_key);
 
-    with_schema(server, |server, schema| async move {
+async fn alter_keyless_primary_key(server: Server) {
+    with_scratch(server, |server, scratch| async move {
+        let schema: String = scratch.schema.clone();
+        setup(
+            &server,
+            &scratch,
+            "CREATE TABLE bare (id int NOT NULL, note text); \
+             INSERT INTO bare VALUES (1, 'one'), (2, 'two');",
+        )
+        .await;
+        let state: State = connected(&server, &scratch.database).await;
+        let db: &str = &scratch.database;
+        let table: String = format!("\"{schema}\".\"bare\"");
+
+        let before: Value = structure(&state, db, &schema, "bare").await;
+        assert_eq!(names(&before["columns"]), ["id", "note"]);
+        assert_eq!(before["primary_key"], json!([]));
+        assert_eq!(before["indexes"], json!([]));
+        let diagram: Value = graph(&state, db, Some(&schema)).await;
+        assert_eq!(names(&diagram["tables"][0]["columns"]), ["id", "note"]);
+
+        let applied: Value = apply(
+            &state,
+            db,
+            &schema,
+            "bare",
+            json!([{ "op": "update", "match": { "id": "1", "note": "one" }, "values": { "note": "uno" } }]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied["affected"], 1);
+
+        let altered: Value = alter(
+            &state,
+            db,
+            &schema,
+            "bare",
+            json!([{ "op": "set_primary_key", "columns": ["id"] }]),
+            false,
+        )
+        .await
+        .unwrap();
+        let expected: String = if server.cockroach() {
+            format!("ALTER TABLE {table} ALTER PRIMARY KEY USING COLUMNS (\"id\")")
+        } else {
+            format!("ALTER TABLE {table} ADD PRIMARY KEY (\"id\")")
+        };
+        assert_eq!(altered["statements"], json!([expected]));
+
+        let after: Value = structure(&state, db, &schema, "bare").await;
+        assert_eq!(names(&after["columns"]), ["id", "note"]);
+        assert_eq!(after["primary_key"], json!(["id"]));
+        assert_eq!(names(&after["indexes"]), ["bare_pkey"]);
+        let page: Value = rows(&state, db, &schema, "bare", "id").await;
+        assert_eq!(page["primary_key"], json!(["id"]));
+        assert_eq!(page["rows"], json!([["1", "uno"], ["2", "two"]]));
+    })
+    .await;
+}
+
+both!(alter_read_only);
+
+async fn alter_read_only(server: Server) {
+    with_scratch(server, |server, scratch| async move {
+        let schema: String = scratch.schema.clone();
         let state: State = State::default();
-        let mut params: Value = connect_params(&server, &server.database, server.mode);
+        let mut params: Value = connect_params(&server, &scratch.database, server.mode);
         params["read_only"] = json!(true);
         call(&state, "connect", params).await.expect("connect");
-        let db: &str = &server.database;
+        let db: &str = &scratch.database;
         let changes: Value = json!([{ "op": "drop_column", "name": "name" }]);
 
         let err: String = alter(&state, db, &schema, "items", changes.clone(), false)
@@ -2247,21 +2457,25 @@ CREATE TABLE account_coupons (
     coupon_id int REFERENCES coupons,
     PRIMARY KEY (account_id, coupon_id)
 );
-CREATE TABLE events (id int) PARTITION BY RANGE (id);
-CREATE TABLE events_low PARTITION OF events FOR VALUES FROM (0) TO (100);
 CREATE VIEW big_orders AS SELECT id, account_id FROM orders;
 CREATE MATERIALIZED VIEW account_counts AS SELECT region, count(*) AS total FROM accounts GROUP BY region;
 "#;
 
+const GRAPH_PARTITIONS_SQL: &str = r#"
+CREATE TABLE events (id int) PARTITION BY RANGE (id);
+CREATE TABLE events_low PARTITION OF events FOR VALUES FROM (0) TO (100);
+"#;
+
 async fn with_graph_schemas<F, Fut>(server: Server, setup: String, body: F)
 where
-    F: FnOnce(Arc<Server>, String, String) -> Fut,
+    F: FnOnce(Arc<Server>, Arc<Scratch>, String) -> Fut,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let schema: String = format!("recordcrate_test_{}", random());
+    let scratch: Scratch = scratch(&server).await;
+    let schema: String = scratch.schema.clone();
     let far: String = format!("{schema}_far");
-    let client: Client = admin(&server, &server.database).await;
-    let created: Result<(), tokio_postgres::Error> = client
+    let created: Result<(), tokio_postgres::Error> = admin(&server, &scratch.database)
+        .await
         .batch_execute(&format!(
             "CREATE SCHEMA {schema}; CREATE SCHEMA {far}; SET search_path TO {schema}; {}",
             setup.replace("{far}", &far)
@@ -2269,19 +2483,19 @@ where
         .await;
 
     let server: Arc<Server> = Arc::new(server);
+    let scratch: Arc<Scratch> = Arc::new(scratch);
     let outcome = match created {
-        Ok(()) => Some(tokio::spawn(body(Arc::clone(&server), schema.clone(), far.clone())).await),
+        Ok(()) => {
+            Some(tokio::spawn(body(Arc::clone(&server), Arc::clone(&scratch), far.clone())).await)
+        }
         Err(_) => None,
     };
 
-    client
-        .batch_execute(&format!("DROP SCHEMA IF EXISTS {schema}, {far} CASCADE"))
-        .await
-        .expect("drop scratch schemas");
+    clean(&server, &scratch, &[&schema, &far]).await;
     match outcome {
         Some(Ok(())) => {}
         Some(Err(err)) => std::panic::resume_unwind(err.into_panic()),
-        None => panic!("graph setup failed"),
+        None => panic!("graph setup failed: {:?}", created.err()),
     }
 }
 
@@ -2310,23 +2524,19 @@ fn table_names(graph: &Value) -> Vec<String> {
         .collect()
 }
 
-#[tokio::test]
-async fn graph_of_schema() {
-    let server: Server = match server() {
-        Some(server) => server,
-        None => return,
-    };
+both!(graph_of_schema);
 
-    with_graph_schemas(server, GRAPH_SQL.to_string(), |server, schema, far| async move {
-        let state: State = connected(&server).await;
-        let db: &str = &server.database;
-        let s: &str = &schema;
+async fn graph_of_schema(server: Server) {
+    let partitions: &str = server.pick(GRAPH_PARTITIONS_SQL, "");
+    let setup: String = format!("{GRAPH_SQL}{partitions}");
+    with_graph_schemas(server, setup, |server, scratch, far| async move {
+        let state: State = connected(&server, &scratch.database).await;
+        let db: &str = &scratch.database;
+        let s: &str = &scratch.schema;
         let f: &str = &far;
 
         let scoped: Value = graph(&state, db, Some(s)).await;
-        assert_eq!(
-            scoped["tables"],
-            json!([
+        let mut tables: Value = json!([
                 { "schema": s, "name": "account_counts", "kind": "view", "columns": [
                     { "name": "region", "type": "text", "primary_key": false, "nullable": true },
                     { "name": "total", "type": "bigint", "primary_key": false, "nullable": true },
@@ -2365,7 +2575,7 @@ async fn graph_of_schema() {
                     { "name": "coupon_id", "type": "integer", "primary_key": false, "nullable": true },
                 ] },
                 { "schema": s, "name": "passports", "kind": "table", "columns": [
-                    { "name": "id", "type": "integer", "primary_key": true, "nullable": false },
+                    { "name": "id", "type": server.pick("integer", "bigint"), "primary_key": true, "nullable": false },
                     { "name": "account_id", "type": "bigint", "primary_key": false, "nullable": false },
                     { "name": "issued_in", "type": "text", "primary_key": false, "nullable": false },
                 ] },
@@ -2379,8 +2589,11 @@ async fn graph_of_schema() {
                     { "name": "bio", "type": "text", "primary_key": false, "nullable": true },
                 ] },
                 { "schema": f, "name": "regions", "kind": "table", "columns": [] },
-            ])
-        );
+        ]);
+        if server.cockroach() {
+            tables.as_array_mut().unwrap().retain(|table| table["name"] != "events");
+        }
+        assert_eq!(scoped["tables"], tables);
 
         let edge = |name: &str, from: (&str, &str, Vec<&str>), to: (&str, &str, Vec<&str>), nullable: bool, unique: bool, on_delete: &str| {
             json!({
@@ -2443,13 +2656,9 @@ async fn graph_of_schema() {
     .await;
 }
 
-#[tokio::test]
-async fn graph_of_many_tables() {
-    let server: Server = match server() {
-        Some(server) => server,
-        None => return,
-    };
+both!(graph_of_many_tables);
 
+async fn graph_of_many_tables(server: Server) {
     let mut setup: String = "CREATE TABLE t0 (id int PRIMARY KEY);".to_string();
     for index in 1..GRAPH_TABLES {
         let second: String = if index % 2 == 0 {
@@ -2463,11 +2672,11 @@ async fn graph_of_many_tables() {
         ));
     }
 
-    with_graph_schemas(server, setup, |server, schema, _far| async move {
-        let state: State = connected(&server).await;
-        let db: &str = &server.database;
+    with_graph_schemas(server, setup, |server, scratch, _far| async move {
+        let state: State = connected(&server, &scratch.database).await;
+        let db: &str = &scratch.database;
         let started: Instant = Instant::now();
-        let result: Value = graph(&state, db, Some(&schema)).await;
+        let result: Value = graph(&state, db, Some(&scratch.schema)).await;
         let elapsed: Duration = started.elapsed();
         println!("graph of {GRAPH_TABLES} tables took {elapsed:?}");
 
