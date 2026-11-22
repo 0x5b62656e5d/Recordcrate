@@ -1,17 +1,19 @@
 pub mod alter;
 pub mod apply;
 pub mod execute;
+pub mod graph;
 pub mod structure;
 pub mod values;
 
 use crate::Error;
+use crate::engines::graph::Diagram;
 use crate::engines::queries::Queries;
 use crate::engines::structure::{Altered, Definition, Token, closing, tokens};
 use crate::engines::{
     Applied, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, Reference,
     TlsMode, Total, offset, order_by, required, tls_mode, where_clause,
 };
-use crate::params::{Alter, Apply, Browse, Connect, Execute, Objects, Structure, Tls};
+use crate::params::{Alter, Apply, Browse, Connect, Execute, Graph, Objects, Structure, Tls};
 use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -308,6 +310,15 @@ impl Session {
             Ok(Altered { statements })
         }
         .await;
+
+        link.settle(outcome)
+    }
+
+    pub async fn graph(&self, params: Graph) -> Result<Diagram, Error> {
+        let link: Arc<Link> = self.link(&params.database, None).await?;
+        let mut client: MutexGuard<'_, Connection> = link.client.lock().await;
+        let outcome: Result<Diagram, Error> =
+            graph::inspect(&mut client, params.schema.as_deref()).await;
 
         link.settle(outcome)
     }
@@ -662,8 +673,7 @@ async fn total(
     Ok(Some(Total { count, exact: true }))
 }
 
-fn info(row: &Row) -> Info {
-    let name: String = text(row, 0).unwrap_or_default();
+pub fn declared_type(row: &Row) -> (String, String, String) {
     let declared: String = text(row, 1).unwrap_or_default();
     let base: Option<String> = text(row, 2);
     let length: i64 = integer(row, 3).unwrap_or_default();
@@ -675,13 +685,20 @@ fn info(row: &Row) -> Info {
         _ => declared.clone(),
     };
     let cast: String = full_type(&system, length, precision, scale);
-    let r#type: String = match (alias, text(row, 8)) {
+    let display: String = match (alias, text(row, 8)) {
         (true, Some(owner)) if owner != "dbo" && owner != "sys" => {
             format!("{}.{}", owner, declared)
         }
         (true, _) => declared,
         (false, _) => cast.clone(),
     };
+
+    (system, cast, display)
+}
+
+fn info(row: &Row) -> Info {
+    let name: String = text(row, 0).unwrap_or_default();
+    let (system, cast, r#type): (String, String, String) = declared_type(row);
     let identity: Option<String> = match (text(row, 11), text(row, 12)) {
         (Some(seed), Some(increment)) => Some(format!("IDENTITY({},{})", seed, increment)),
         _ => None,

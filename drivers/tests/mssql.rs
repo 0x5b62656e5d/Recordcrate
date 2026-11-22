@@ -2100,3 +2100,141 @@ async fn alter_read_only() {
     })
     .await;
 }
+
+const GRAPH: [&str; 4] = [
+    "CREATE SCHEMA far",
+    "CREATE SCHEMA app",
+    "CREATE TABLE far.regions (code nvarchar(5) PRIMARY KEY, name nvarchar(20) NOT NULL); \
+        CREATE TABLE app.accounts (id bigint PRIMARY KEY, email nvarchar(100) NOT NULL, \
+            region nvarchar(5) REFERENCES far.regions (code) ON DELETE SET NULL); \
+        CREATE TABLE app.profiles (account_id bigint PRIMARY KEY \
+            CONSTRAINT profiles_account_fk REFERENCES app.accounts (id) ON DELETE CASCADE, bio nvarchar(max)); \
+        CREATE TABLE app.passports (id int IDENTITY PRIMARY KEY, account_id bigint NOT NULL \
+            CONSTRAINT passports_account_fk REFERENCES app.accounts (id), \
+            CONSTRAINT passports_account_unique UNIQUE (account_id)); \
+        CREATE TABLE app.employees (id int PRIMARY KEY, manager_id int \
+            CONSTRAINT employees_manager_fk REFERENCES app.employees (id)); \
+        CREATE TABLE app.products (sku nvarchar(10) NOT NULL, version int NOT NULL, \
+            title nvarchar(40), PRIMARY KEY (sku, version)); \
+        CREATE TABLE app.order_items (order_id int NOT NULL, sku nvarchar(10) NOT NULL, \
+            version int NOT NULL, PRIMARY KEY (order_id, sku, version), \
+            CONSTRAINT order_items_product_fk FOREIGN KEY (sku, version) \
+            REFERENCES app.products (sku, version))",
+    "CREATE VIEW app.account_counts AS SELECT region, COUNT_BIG(*) AS total FROM app.accounts GROUP BY region",
+];
+
+async fn graph(state: &State, database: &str, schema: Option<&str>) -> Value {
+    call(
+        state,
+        "graph",
+        json!({ "database": database, "schema": schema }),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn graph_of_schema() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+    with_scratch(server, &GRAPH, |server, db| async move {
+        let state: State = connected(&server, &db).await;
+        let scoped: Value = graph(&state, &db, Some("app")).await;
+        assert_eq!(
+            scoped["tables"],
+            json!([
+                { "schema": "app", "name": "account_counts", "kind": "view", "columns": [
+                    { "name": "region", "type": "nvarchar(5)", "primary_key": false, "nullable": true },
+                    { "name": "total", "type": "bigint", "primary_key": false, "nullable": true },
+                ] },
+                { "schema": "app", "name": "accounts", "kind": "table", "columns": [
+                    { "name": "id", "type": "bigint", "primary_key": true, "nullable": false },
+                    { "name": "email", "type": "nvarchar(100)", "primary_key": false, "nullable": false },
+                    { "name": "region", "type": "nvarchar(5)", "primary_key": false, "nullable": true },
+                ] },
+                { "schema": "app", "name": "employees", "kind": "table", "columns": [
+                    { "name": "id", "type": "int", "primary_key": true, "nullable": false },
+                    { "name": "manager_id", "type": "int", "primary_key": false, "nullable": true },
+                ] },
+                { "schema": "app", "name": "order_items", "kind": "table", "columns": [
+                    { "name": "order_id", "type": "int", "primary_key": true, "nullable": false },
+                    { "name": "sku", "type": "nvarchar(10)", "primary_key": true, "nullable": false },
+                    { "name": "version", "type": "int", "primary_key": true, "nullable": false },
+                ] },
+                { "schema": "app", "name": "passports", "kind": "table", "columns": [
+                    { "name": "id", "type": "int", "primary_key": true, "nullable": false },
+                    { "name": "account_id", "type": "bigint", "primary_key": false, "nullable": false },
+                ] },
+                { "schema": "app", "name": "products", "kind": "table", "columns": [
+                    { "name": "sku", "type": "nvarchar(10)", "primary_key": true, "nullable": false },
+                    { "name": "version", "type": "int", "primary_key": true, "nullable": false },
+                    { "name": "title", "type": "nvarchar(40)", "primary_key": false, "nullable": true },
+                ] },
+                { "schema": "app", "name": "profiles", "kind": "table", "columns": [
+                    { "name": "account_id", "type": "bigint", "primary_key": true, "nullable": false },
+                    { "name": "bio", "type": "nvarchar(max)", "primary_key": false, "nullable": true },
+                ] },
+                { "schema": "far", "name": "regions", "kind": "table", "columns": [] },
+            ])
+        );
+
+        let edges: &Vec<Value> = scoped["edges"].as_array().unwrap();
+        let named: Vec<&str> = edges.iter().map(|edge| edge["name"].as_str().unwrap()).collect();
+        assert_eq!(named.len(), 5, "{:?}", named);
+        let edge = |name: &str| -> Value {
+            edges
+                .iter()
+                .find(|edge| edge["name"] == name)
+                .unwrap_or_else(|| panic!("no edge {}", name))
+                .clone()
+        };
+        assert_eq!(
+            edge("profiles_account_fk"),
+            json!({
+                "name": "profiles_account_fk",
+                "from": { "schema": "app", "table": "profiles", "columns": ["account_id"] },
+                "to": { "schema": "app", "table": "accounts", "columns": ["id"] },
+                "nullable": false,
+                "unique": true,
+                "on_delete": "cascade",
+            })
+        );
+        assert_eq!(edge("passports_account_fk")["unique"], true);
+        assert_eq!(edge("employees_manager_fk")["nullable"], true);
+        assert_eq!(
+            edge("order_items_product_fk")["from"]["columns"],
+            json!(["sku", "version"])
+        );
+        let regional: &Value = edges
+            .iter()
+            .find(|edge| edge["to"]["table"] == "regions")
+            .unwrap();
+        assert_eq!(regional["on_delete"], "set null");
+        assert_eq!(regional["nullable"], true);
+        assert_eq!(regional["to"]["schema"], "far");
+
+        let everything: Value = graph(&state, &db, None).await;
+        let names: Vec<String> = everything["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|table| format!("{}.{}", table["schema"].as_str().unwrap(), table["name"].as_str().unwrap()))
+            .collect();
+        assert!(names.contains(&"far.regions".to_string()));
+        assert!(names.iter().all(|name| !name.starts_with("sys.")));
+        let regions: &Value = everything["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|table| table["name"] == "regions")
+            .unwrap();
+        assert_eq!(regions["columns"].as_array().unwrap().len(), 2);
+
+        let far: Value = graph(&state, &db, Some("far")).await;
+        assert_eq!(far["edges"], json!([]));
+        assert_eq!(far["tables"].as_array().unwrap().len(), 1);
+    })
+    .await;
+}

@@ -166,6 +166,7 @@ async fn describe() {
                         "structure",
                         "alter",
                         "comments",
+                        "graph",
                     ],
                 },
             ]

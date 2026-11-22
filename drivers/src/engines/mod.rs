@@ -233,7 +233,7 @@ impl Session {
     pub async fn graph(&self, params: Graph) -> Result<Diagram, Error> {
         match self {
             Session::Clickhouse(_) => Err("ClickHouse has no relationship graph".into()),
-            Session::Mssql(_) => Err("SQL Server relationship graphs aren't supported yet".into()),
+            Session::Mssql(session) => session.graph(params).await,
             Session::Mysql(session) => session.graph(params).await,
             Session::Postgres(session) => session.graph(params).await,
             Session::Redis(_) => Err("Redis has no relationship graph".into()),
