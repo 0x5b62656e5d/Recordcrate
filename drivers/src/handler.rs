@@ -77,7 +77,7 @@ fn describe() -> Value {
                 "tls": true,
                 "schemas": false,
                 "dialect": "mysql",
-                "features": ["browse"],
+                "features": ["browse", "execute", "cancel", "sessions"],
             },
             {
                 "id": "mariadb",
@@ -87,7 +87,7 @@ fn describe() -> Value {
                 "tls": true,
                 "schemas": false,
                 "dialect": "mysql",
-                "features": ["browse"],
+                "features": ["browse", "execute", "cancel", "sessions"],
             },
             {
                 "id": "sqlite",

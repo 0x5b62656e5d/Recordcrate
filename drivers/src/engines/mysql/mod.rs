@@ -1,23 +1,31 @@
 pub mod tls;
 
 use crate::Error;
+use crate::engines::queries::{CANCELLED, Queries};
 use crate::engines::{
-    Column, Connected, Editing, Named, Object, Page, Reference, TlsMode, Total, hex, offset,
-    order_by, required, tls_mode, where_clause,
+    Column, Connected, Editing, Named, Object, Outcome, Page, Reference, TlsMode, Total, hex,
+    keyword, offset, order_by, required, tls_mode, where_clause,
 };
-use crate::params::{Browse, Connect, Objects};
+use crate::params::{Browse, Connect, Execute, Objects};
+use mysql_async::consts::{ColumnFlags, ColumnType, StatusFlags};
 use mysql_async::prelude::Queryable;
-use mysql_async::{Conn, DriverError, IoError, Opts, OptsBuilder, Row, Statement, Value};
+use mysql_async::{
+    Conn, DriverError, IoError, Opts, OptsBuilder, QueryResult, Row, Statement, TextProtocol, Value,
+};
 use std::collections::HashMap;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, MutexGuard};
 
 const APPLICATION_NAME: &str = "Recordcrate";
+const BINARY_CHARSET: u16 = 63;
 const CHECKS_SINCE_MARIADB: (u16, u16, u16) = (10, 2, 22);
 const CHECKS_SINCE_MYSQL: (u16, u16, u16) = (8, 0, 16);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const COUNTED_COMMANDS: [&str; 5] = ["DELETE", "INSERT", "REPLACE", "UPDATE", "WITH"];
 pub const DEFAULT_PORT: u16 = 3306;
+const DRAIN_GRACE: Duration = Duration::from_millis(100);
 const EXACT_COUNT_THRESHOLD: u64 = 1_000_000;
 const NUMERIC_TYPES: [&str; 13] = [
     "bigint",
@@ -71,6 +79,7 @@ pub struct Session {
     pub links: Mutex<HashMap<Key, Arc<Link>>>,
     pub mariadb: bool,
     pub opts: Opts,
+    pub queries: Queries<u32>,
     pub read_only: bool,
     pub version: (u16, u16, u16),
 }
@@ -155,6 +164,7 @@ impl Session {
             links: Mutex::new(HashMap::from([((database.clone(), None), Arc::new(link))])),
             mariadb,
             opts,
+            queries: Queries::default(),
             read_only: params.read_only,
             version: parse_version(number),
         };
@@ -257,6 +267,44 @@ impl Session {
         })
     }
 
+    pub async fn execute(&self, params: Execute) -> Result<Outcome, Error> {
+        self.queries.register(&params.query_id)?;
+        let link: Arc<Link> = match self.link(&params.database, params.session.as_deref()).await {
+            Ok(link) => link,
+            Err(err) => return self.queries.finish(&params.query_id, Err(err)),
+        };
+
+        let mut conn: MutexGuard<'_, Conn> = link.conn.lock().await;
+        let outcome: Result<Outcome, Error> = match self.run(&mut conn, &params).await {
+            Ok(_) if self.queries.cancelled(&params.query_id) => Err(CANCELLED.into()),
+            outcome => outcome,
+        };
+
+        self.queries.finish(&params.query_id, outcome)
+    }
+
+    pub async fn cancel(&self, query_id: &str) -> Result<(), Error> {
+        let id: u32 = match self.queries.cancel(query_id, |id| *id) {
+            Some(id) => id,
+            None => return Ok(()),
+        };
+        self.kill(id).await?;
+        log::info!("Cancelled query {}", query_id);
+
+        Ok(())
+    }
+
+    pub async fn end_session(&self, session: &str) {
+        let mut links = self.links.lock().await;
+        let before: usize = links.len();
+        links.retain(|(_, key), _| key.as_deref() != Some(session));
+        log::info!(
+            "Ended session {}, closing {} connections",
+            session,
+            before - links.len()
+        );
+    }
+
     pub fn checks(&self) -> bool {
         let since: (u16, u16, u16) = if self.mariadb {
             CHECKS_SINCE_MARIADB
@@ -343,6 +391,89 @@ impl Session {
             .collect())
     }
 
+    async fn run(&self, conn: &mut Conn, params: &Execute) -> Result<Outcome, Error> {
+        let id: u32 = conn.id();
+        self.queries.start(&params.query_id, id)?;
+        let limit: usize = params.limit as usize;
+        let counted: bool = COUNTED_COMMANDS.contains(&keyword(&params.statement).as_str());
+        let in_block: bool = in_transaction(conn);
+
+        let mut result: QueryResult<'_, 'static, TextProtocol> = conn
+            .query_iter(params.statement.as_str())
+            .await
+            .map_err(statement_error)?;
+        let mut columns: Option<Vec<Column>> = None;
+        let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+        let mut affected: Option<u64> = None;
+        let mut truncated: bool = false;
+        loop {
+            let described: Vec<Column> = result.columns_ref().iter().map(describe).collect();
+            if described.is_empty() {
+                if counted && columns.is_none() {
+                    affected = Some(result.affected_rows());
+                }
+            } else {
+                columns = Some(described);
+                rows.clear();
+                affected = None;
+            }
+
+            while let Some(row) = result.next().await.map_err(statement_error)? {
+                if rows.len() == limit {
+                    truncated = true;
+
+                    break;
+                }
+                rows.push(cells(&row, columns.as_deref().unwrap_or_default()));
+            }
+            if truncated || result.is_empty() {
+                break;
+            }
+        }
+        if truncated {
+            self.stop(result, id, in_block).await;
+        }
+
+        Ok(Outcome {
+            affected,
+            columns: columns.unwrap_or_default(),
+            rows,
+            truncated,
+        })
+    }
+
+    async fn stop(&self, result: QueryResult<'_, 'static, TextProtocol>, id: u32, in_block: bool) {
+        let mut drain: Pin<&mut _> = pin!(result.drop_result());
+        if !in_block {
+            if tokio::time::timeout(DRAIN_GRACE, drain.as_mut())
+                .await
+                .is_ok()
+            {
+                return;
+            }
+            match self.kill(id).await {
+                Ok(()) => log::debug!("Cancelled the rest of a truncated result"),
+                Err(err) => log::warn!("Could not cancel the rest of a truncated result: {}", err),
+            }
+        }
+
+        if let Err(err) = drain.await {
+            log::debug!("Discarded the rest of a truncated result: {}", err);
+        }
+    }
+
+    async fn kill(&self, id: u32) -> Result<(), Error> {
+        let mut conn: Conn = open(&self.opts, None).await.map_err(db_error)?;
+        conn.query_drop(format!("KILL QUERY {}", id))
+            .await
+            .map_err(db_error)?;
+        if let Err(err) = conn.disconnect().await {
+            log::debug!("Could not close the cancelling connection: {}", err);
+        }
+
+        Ok(())
+    }
+
     async fn link(&self, database: &str, session: Option<&str>) -> Result<Arc<Link>, Error> {
         let key: Key = (database.to_string(), session.map(str::to_string));
         let mut links = self.links.lock().await;
@@ -381,6 +512,18 @@ async fn open(opts: &Opts, database: Option<&str>) -> Result<Conn, mysql_async::
             "Timed out connecting to the server",
         )
         .into()),
+    }
+}
+
+fn in_transaction(conn: &Conn) -> bool {
+    match conn.last_ok_packet() {
+        Some(ok) => {
+            let flags: StatusFlags = ok.status_flags();
+
+            flags.contains(StatusFlags::SERVER_STATUS_IN_TRANS)
+                || !flags.contains(StatusFlags::SERVER_STATUS_AUTOCOMMIT)
+        }
+        None => false,
     }
 }
 
@@ -474,6 +617,71 @@ pub fn kind(data_type: &str, column_type: &str) -> &'static str {
         | "vector" | "geometry" | "point" | "linestring" | "polygon" | "multipoint"
         | "multilinestring" | "multipolygon" | "geometrycollection" | "geomcollection" => "bytes",
         _ => "other",
+    }
+}
+
+fn describe(column: &mysql_async::Column) -> Column {
+    let binary: bool = column.character_set() == BINARY_CHARSET;
+    let flags: ColumnFlags = column.flags();
+    let (name, kind): (&str, &str) = match column.column_type() {
+        ColumnType::MYSQL_TYPE_TINY if column.column_length() == 1 => ("tinyint(1)", "boolean"),
+        ColumnType::MYSQL_TYPE_TINY => ("tinyint", "integer"),
+        ColumnType::MYSQL_TYPE_SHORT => ("smallint", "integer"),
+        ColumnType::MYSQL_TYPE_INT24 => ("mediumint", "integer"),
+        ColumnType::MYSQL_TYPE_LONG => ("int", "integer"),
+        ColumnType::MYSQL_TYPE_LONGLONG => ("bigint", "integer"),
+        ColumnType::MYSQL_TYPE_YEAR => ("year", "integer"),
+        ColumnType::MYSQL_TYPE_FLOAT => ("float", "float"),
+        ColumnType::MYSQL_TYPE_DOUBLE => ("double", "float"),
+        ColumnType::MYSQL_TYPE_DECIMAL | ColumnType::MYSQL_TYPE_NEWDECIMAL => {
+            ("decimal", "decimal")
+        }
+        ColumnType::MYSQL_TYPE_DATE | ColumnType::MYSQL_TYPE_NEWDATE => ("date", "date"),
+        ColumnType::MYSQL_TYPE_TIME | ColumnType::MYSQL_TYPE_TIME2 => ("time", "time"),
+        ColumnType::MYSQL_TYPE_DATETIME | ColumnType::MYSQL_TYPE_DATETIME2 => {
+            ("datetime", "timestamp")
+        }
+        ColumnType::MYSQL_TYPE_TIMESTAMP | ColumnType::MYSQL_TYPE_TIMESTAMP2 => {
+            ("timestamp", "timestamp")
+        }
+        ColumnType::MYSQL_TYPE_JSON => ("json", "json"),
+        ColumnType::MYSQL_TYPE_BIT => ("bit", "bytes"),
+        ColumnType::MYSQL_TYPE_GEOMETRY => ("geometry", "bytes"),
+        ColumnType::MYSQL_TYPE_VECTOR => ("vector", "bytes"),
+        ColumnType::MYSQL_TYPE_NULL => ("null", "other"),
+        _ if flags.contains(ColumnFlags::ENUM_FLAG) => ("enum", "text"),
+        _ if flags.contains(ColumnFlags::SET_FLAG) => ("set", "text"),
+        ColumnType::MYSQL_TYPE_STRING if binary => ("binary", "bytes"),
+        ColumnType::MYSQL_TYPE_STRING => ("char", "text"),
+        ColumnType::MYSQL_TYPE_VAR_STRING | ColumnType::MYSQL_TYPE_VARCHAR if binary => {
+            ("varbinary", "bytes")
+        }
+        ColumnType::MYSQL_TYPE_VAR_STRING | ColumnType::MYSQL_TYPE_VARCHAR => ("varchar", "text"),
+        ColumnType::MYSQL_TYPE_TINY_BLOB
+        | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
+        | ColumnType::MYSQL_TYPE_LONG_BLOB
+        | ColumnType::MYSQL_TYPE_BLOB
+            if binary =>
+        {
+            ("blob", "bytes")
+        }
+        ColumnType::MYSQL_TYPE_TINY_BLOB
+        | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
+        | ColumnType::MYSQL_TYPE_LONG_BLOB
+        | ColumnType::MYSQL_TYPE_BLOB => ("text", "text"),
+        _ => ("unknown", "other"),
+    };
+    let unsigned: bool = kind == "integer" && flags.contains(ColumnFlags::UNSIGNED_FLAG);
+
+    Column {
+        editing: None,
+        kind: kind.to_string(),
+        name: column.name_str().into_owned(),
+        r#type: if unsigned {
+            format!("{} unsigned", name)
+        } else {
+            name.to_string()
+        },
     }
 }
 
@@ -594,6 +802,15 @@ pub fn number(row: &Row, index: usize) -> Option<i64> {
 
 pub fn flag(row: &Row, index: usize) -> bool {
     number(row, index).is_some_and(|number| number != 0)
+}
+
+fn statement_error(err: mysql_async::Error) -> Error {
+    match err {
+        mysql_async::Error::Server(server) => {
+            format!("{} (error {})", server.message, server.code).into()
+        }
+        err => db_error(err),
+    }
 }
 
 fn connect_error(err: mysql_async::Error, mode: TlsMode) -> Error {

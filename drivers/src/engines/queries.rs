@@ -52,6 +52,10 @@ impl<T> Queries<T> {
         query.handle.as_ref().map(interrupt)
     }
 
+    pub fn cancelled(&self, id: &str) -> bool {
+        self.lock().get(id).is_some_and(|query| query.cancelled)
+    }
+
     pub fn finish<V>(&self, id: &str, outcome: Result<V, Error>) -> Result<V, Error> {
         let cancelled: bool = match self.lock().remove(id) {
             Some(query) => query.cancelled,

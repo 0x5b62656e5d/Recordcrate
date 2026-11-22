@@ -216,7 +216,7 @@ impl Session {
         }
 
         match self {
-            Session::Mysql(_) => Err("MySQL queries aren't supported yet".into()),
+            Session::Mysql(session) => session.execute(params).await,
             Session::Postgres(session) => session.execute(params).await,
             Session::Redis(session) => session.execute(params).await.map_err(redis::clean),
             Session::Sqlite(session) => session.execute(params).await,
@@ -225,7 +225,7 @@ impl Session {
 
     pub async fn cancel(&self, params: Cancel) -> Result<(), Error> {
         match self {
-            Session::Mysql(_) => Err("MySQL queries aren't supported yet".into()),
+            Session::Mysql(session) => session.cancel(&params.query_id).await,
             Session::Postgres(session) => session.cancel(&params.query_id).await,
             Session::Redis(_) => Err("Redis can't cancel commands".into()),
             Session::Sqlite(session) => {
@@ -238,8 +238,9 @@ impl Session {
 
     pub async fn end_session(&self, params: EndSession) {
         match self {
+            Session::Mysql(session) => session.end_session(&params.session).await,
             Session::Postgres(session) => session.end_session(&params.session).await,
-            Session::Mysql(_) | Session::Redis(_) | Session::Sqlite(_) => {}
+            Session::Redis(_) | Session::Sqlite(_) => {}
         }
     }
 }
