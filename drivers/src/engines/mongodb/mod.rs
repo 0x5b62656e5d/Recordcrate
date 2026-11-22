@@ -16,8 +16,8 @@ use bson::{Bson, Document, doc};
 use futures_util::TryStreamExt;
 use mongodb::error::{ErrorKind, WriteFailure};
 use mongodb::options::{ClientOptions, Tls as TlsSetting, TlsOptions};
-use mongodb::results::CollectionType;
-use mongodb::{Client, Collection, Database};
+use mongodb::results::{CollectionSpecification, CollectionType};
+use mongodb::{Client, Collection, Cursor, Database};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -142,7 +142,7 @@ impl Session {
     }
 
     pub async fn objects(&self, database: &str) -> Result<Vec<Object>, Error> {
-        let mut cursor = self
+        let mut cursor: Cursor<CollectionSpecification> = self
             .client
             .database(database)
             .list_collections()

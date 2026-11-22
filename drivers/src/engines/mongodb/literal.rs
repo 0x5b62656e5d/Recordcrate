@@ -1,7 +1,7 @@
 use super::values;
 use crate::Error;
 use bson::{Bson, DateTime, Decimal128, Document, Regex, oid::ObjectId};
-use std::str::FromStr;
+use std::str::{CharIndices, FromStr};
 
 const CONTEXT: usize = 24;
 
@@ -171,7 +171,7 @@ impl<'a> Parser<'a> {
         let start: usize = self.position;
         self.position += 1;
         let mut text: String = String::new();
-        let mut characters = self.rest().char_indices();
+        let mut characters: CharIndices<'_> = self.rest().char_indices();
         while let Some((index, character)) = characters.next() {
             if character == quote {
                 self.position += index + 1;

@@ -1,9 +1,10 @@
 use super::flatten;
 use super::literal::Parser;
 use crate::Error;
-use crate::engines::Outcome;
+use crate::engines::{Column, Outcome};
 use bson::{Bson, Document, doc};
 use futures_util::TryStreamExt;
+use mongodb::action::Find;
 use mongodb::options::UpdateModifications;
 use mongodb::results::{DatabaseSpecification, UpdateResult};
 use mongodb::{Client, Collection, Cursor, Database};
@@ -173,7 +174,7 @@ pub async fn run(
         "find" | "findOne" => {
             arity(call, 2)?;
             let projection: Document = optional(call, 1)?;
-            let mut find = collection.find(optional(call, 0)?).comment(comment);
+            let mut find: Find<'_, Document> = collection.find(optional(call, 0)?).comment(comment);
             if !projection.is_empty() {
                 find = find.projection(projection);
             }
@@ -445,7 +446,7 @@ async fn table(mut cursor: Cursor<Document>, limit: usize) -> Result<Outcome, Er
 }
 
 fn rows(documents: &[Document], truncated: bool) -> Outcome {
-    let (columns, rows) = flatten(documents, false);
+    let (columns, rows): (Vec<Column>, Vec<Vec<Option<String>>>) = flatten(documents, false);
 
     Outcome {
         affected: None,
