@@ -1,6 +1,7 @@
 pub mod changes;
 pub mod clickhouse;
 pub mod graph;
+pub mod mssql;
 pub mod mysql;
 pub mod postgres;
 pub mod queries;
@@ -23,6 +24,7 @@ pub const READ_ONLY: &str = "This connection is read-only";
 
 pub enum Session {
     Clickhouse(clickhouse::Session),
+    Mssql(mssql::Session),
     Mysql(mysql::Session),
     Postgres(postgres::Session),
     Redis(redis::Session),
@@ -116,6 +118,11 @@ impl Session {
 
                 Ok((Session::Clickhouse(session), connected))
             }
+            "mssql" => {
+                let (session, connected) = mssql::Session::connect(params).await?;
+
+                Ok((Session::Mssql(session), connected))
+            }
             "mysql" | "mariadb" => {
                 let (session, connected) = mysql::Session::connect(params).await?;
 
@@ -145,6 +152,7 @@ impl Session {
     pub async fn databases(&self) -> Result<Vec<Named>, Error> {
         match self {
             Session::Clickhouse(session) => session.databases().await,
+            Session::Mssql(session) => session.databases().await,
             Session::Mysql(session) => session.databases().await,
             Session::Postgres(session) => session.databases().await,
             Session::Redis(session) => session.databases().await.map_err(redis::clean),
@@ -155,6 +163,7 @@ impl Session {
     pub async fn schemas(&self, params: Schemas) -> Result<Vec<Named>, Error> {
         match self {
             Session::Clickhouse(_) => Err("ClickHouse has no schemas".into()),
+            Session::Mssql(session) => session.schemas(&params.database).await,
             Session::Mysql(_) => Err("MySQL has no schemas".into()),
             Session::Postgres(session) => session.schemas(&params.database).await,
             Session::Redis(_) => Err("Redis has no schemas".into()),
@@ -165,6 +174,7 @@ impl Session {
     pub async fn objects(&self, params: Objects) -> Result<Vec<Object>, Error> {
         match self {
             Session::Clickhouse(session) => session.objects(params).await,
+            Session::Mssql(session) => session.objects(params).await,
             Session::Mysql(session) => session.objects(params).await,
             Session::Postgres(session) => session.objects(params).await,
             Session::Redis(_) => Ok(Vec::new()),
@@ -179,6 +189,7 @@ impl Session {
 
         match self {
             Session::Clickhouse(session) => session.browse(params).await,
+            Session::Mssql(session) => session.browse(params).await,
             Session::Mysql(session) => session.browse(params).await,
             Session::Postgres(session) => session.browse(params).await,
             Session::Redis(session) => session.browse(params).await.map_err(redis::clean),
@@ -189,6 +200,7 @@ impl Session {
     pub async fn apply(&self, params: Apply) -> Result<Applied, Error> {
         match self {
             Session::Clickhouse(_) => Err("ClickHouse row editing isn't supported".into()),
+            Session::Mssql(_) => Err("SQL Server row editing isn't supported yet".into()),
             Session::Mysql(session) => session.apply(params).await,
             Session::Postgres(session) => session.apply(params).await,
             Session::Redis(_) => Err("Redis key editing isn't supported yet".into()),
@@ -199,6 +211,7 @@ impl Session {
     pub async fn structure(&self, params: Structure) -> Result<Definition, Error> {
         match self {
             Session::Clickhouse(session) => session.structure(params).await,
+            Session::Mssql(_) => Err("SQL Server table structure isn't supported yet".into()),
             Session::Mysql(session) => session.structure(params).await,
             Session::Postgres(session) => session.structure(params).await,
             Session::Redis(_) => Err("Redis keys have no table structure".into()),
@@ -209,6 +222,7 @@ impl Session {
     pub async fn alter(&self, params: Alter) -> Result<Altered, Error> {
         match self {
             Session::Clickhouse(session) => session.alter(params).await,
+            Session::Mssql(_) => Err("SQL Server table structure isn't supported yet".into()),
             Session::Mysql(session) => session.alter(params).await,
             Session::Postgres(session) => session.alter(params).await,
             Session::Redis(_) => Err("Redis keys have no table structure".into()),
@@ -219,6 +233,7 @@ impl Session {
     pub async fn graph(&self, params: Graph) -> Result<Diagram, Error> {
         match self {
             Session::Clickhouse(_) => Err("ClickHouse has no relationship graph".into()),
+            Session::Mssql(_) => Err("SQL Server relationship graphs aren't supported yet".into()),
             Session::Mysql(session) => session.graph(params).await,
             Session::Postgres(session) => session.graph(params).await,
             Session::Redis(_) => Err("Redis has no relationship graph".into()),
@@ -233,6 +248,7 @@ impl Session {
 
         match self {
             Session::Clickhouse(session) => session.execute(params).await,
+            Session::Mssql(_) => Err("SQL Server queries aren't supported yet".into()),
             Session::Mysql(session) => session.execute(params).await,
             Session::Postgres(session) => session.execute(params).await,
             Session::Redis(session) => session.execute(params).await.map_err(redis::clean),
@@ -243,6 +259,7 @@ impl Session {
     pub async fn cancel(&self, params: Cancel) -> Result<(), Error> {
         match self {
             Session::Clickhouse(session) => session.cancel(&params.query_id).await,
+            Session::Mssql(_) => Err("SQL Server queries aren't supported yet".into()),
             Session::Mysql(session) => session.cancel(&params.query_id).await,
             Session::Postgres(session) => session.cancel(&params.query_id).await,
             Session::Redis(_) => Err("Redis can't cancel commands".into()),
@@ -259,7 +276,7 @@ impl Session {
             Session::Mysql(session) => session.end_session(&params.session).await,
             Session::Postgres(session) => session.end_session(&params.session).await,
             Session::Clickhouse(session) => session.end_session(&params.session).await,
-            Session::Redis(_) | Session::Sqlite(_) => {}
+            Session::Mssql(_) | Session::Redis(_) | Session::Sqlite(_) => {}
         }
     }
 }

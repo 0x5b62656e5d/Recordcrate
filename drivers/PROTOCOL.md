@@ -101,6 +101,8 @@ TLS modes:
 
 `server_name`, when set, replaces `host` for the certificate check and for SNI. The app sets it to the real database host when it connects through an SSH tunnel, where `host` is `127.0.0.1`. Engines that can't do this return an error for `verify-full` with a `server_name` instead of silently checking the wrong name.
 
+SQL Server can't check a certificate's chain without also checking its name, so its `verify-ca` behaves like `verify-full`. Its `disable` turns encryption off entirely, which only works when the server allows it.
+
 Result:
 
 ```json

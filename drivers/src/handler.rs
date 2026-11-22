@@ -1,5 +1,5 @@
 use crate::Error;
-use crate::engines::{Session, clickhouse, mysql, postgres, redis, sqlite};
+use crate::engines::{Session, clickhouse, mssql, mysql, postgres, redis, sqlite};
 use crate::params::{
     self, Alter, Apply, Browse, Cancel, Connect, EndSession, Execute, Graph, Objects, Schemas,
     Structure,
@@ -173,6 +173,17 @@ fn describe() -> Value {
                     "alter",
                     "comments",
                 ],
+            },
+            {
+                "id": "mssql",
+                "name": "SQL Server",
+                "connection": "network",
+                "default_port": mssql::DEFAULT_PORT,
+                "tls": true,
+                "schemas": true,
+                "types": mssql::TYPES,
+                "dialect": "tsql",
+                "features": ["browse"],
             },
         ]
     })

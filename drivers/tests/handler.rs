@@ -149,6 +149,16 @@ async fn describe() {
                     "comments",
                 ],
                 },
+                {
+                    "id": "mssql",
+                    "name": "SQL Server",
+                    "connection": "network",
+                    "default_port": 1433,
+                    "tls": true,
+                    "schemas": true,
+                    "dialect": "tsql",
+                    "features": ["browse"],
+                },
             ]
         })
     );

@@ -1,0 +1,690 @@
+pub mod values;
+
+use crate::Error;
+use crate::engines::structure::{Token, closing, tokens};
+use crate::engines::{
+    Column, Connected, Editing, Named, Object, Page, Reference, TlsMode, Total, offset, order_by,
+    required, tls_mode, where_clause,
+};
+use crate::params::{Browse, Connect, Objects, Tls};
+use futures_util::StreamExt;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tiberius::{
+    AuthMethod, Client, Config, EncryptionLevel, QueryItem, QueryStream, Row, SqlBrowser, ToSql,
+};
+use tokio::net::TcpStream;
+use tokio::sync::{Mutex, MutexGuard};
+use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
+
+const APPLICATION_NAME: &str = "Recordcrate";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_DATABASE: &str = "master";
+pub const DEFAULT_PORT: u16 = 1433;
+const EXACT_COUNT_LIMIT: i64 = 1_000_000;
+const MULTIPLE_STATEMENTS: &str = "Filters can't contain more than one statement";
+const UNBALANCED: &str = "Filters can't close parentheses they didn't open";
+pub const TYPES: [&str; 20] = [
+    "bigint",
+    "int",
+    "smallint",
+    "tinyint",
+    "bit",
+    "decimal(18,2)",
+    "money",
+    "float",
+    "real",
+    "nvarchar(255)",
+    "nvarchar(max)",
+    "varchar(255)",
+    "char(10)",
+    "uniqueidentifier",
+    "date",
+    "datetime2",
+    "datetimeoffset",
+    "time",
+    "varbinary(max)",
+    "xml",
+];
+
+const VERSION_SQL: &str = "SELECT CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(128)), \
+    CAST(SERVERPROPERTY('Edition') AS nvarchar(128)), DB_NAME()";
+
+const DATABASES_SQL: &str = "SELECT name FROM sys.databases \
+    WHERE name NOT IN (N'tempdb', N'model', N'msdb') AND state = 0 AND HAS_DBACCESS(name) = 1 \
+    ORDER BY name";
+
+const SCHEMAS_SQL: &str = "SELECT name FROM sys.schemas \
+    WHERE schema_id < 16384 AND name NOT IN (N'sys', N'INFORMATION_SCHEMA', N'guest') \
+    ORDER BY name";
+
+const OBJECTS_SQL: &str = "SELECT name, CASE type WHEN 'V' THEN 'view' ELSE 'table' END \
+    FROM sys.objects WHERE schema_id = SCHEMA_ID(@P1) AND type IN ('U', 'V') \
+    AND is_ms_shipped = 0 ORDER BY name";
+
+const RELATION_SQL: &str = "SELECT object_id, CAST(CASE type WHEN 'V' THEN 1 ELSE 0 END AS bit) \
+    FROM sys.objects WHERE schema_id = SCHEMA_ID(@P1) AND name = @P2 AND type IN ('U', 'V')";
+
+const INFO_SQL: &str = "SELECT c.name, t.name, b.name, CAST(c.max_length AS int), \
+    CAST(c.precision AS int), CAST(c.scale AS int), c.is_nullable, \
+    CAST(t.is_user_defined AS bit), SCHEMA_NAME(t.schema_id), \
+    d.definition, d.name, CAST(i.seed_value AS nvarchar(64)), \
+    CAST(i.increment_value AS nvarchar(64)), m.definition, \
+    CAST(e.value AS nvarchar(max)), r.schema_name, r.table_name, r.column_name \
+    FROM sys.columns c \
+    JOIN sys.types t ON t.user_type_id = c.user_type_id \
+    LEFT JOIN sys.types b ON b.user_type_id = c.system_type_id \
+    LEFT JOIN sys.default_constraints d ON d.object_id = c.default_object_id \
+    LEFT JOIN sys.identity_columns i ON i.object_id = c.object_id AND i.column_id = c.column_id \
+    LEFT JOIN sys.computed_columns m ON m.object_id = c.object_id AND m.column_id = c.column_id \
+    LEFT JOIN sys.extended_properties e ON e.class = 1 AND e.major_id = c.object_id \
+        AND e.minor_id = c.column_id AND e.name = N'MS_Description' \
+    OUTER APPLY ( \
+        SELECT TOP 1 SCHEMA_NAME(rt.schema_id) AS schema_name, rt.name AS table_name, \
+            rc.name AS column_name \
+        FROM sys.foreign_key_columns k \
+        JOIN sys.foreign_keys f ON f.object_id = k.constraint_object_id \
+        JOIN sys.objects rt ON rt.object_id = k.referenced_object_id \
+        JOIN sys.columns rc ON rc.object_id = k.referenced_object_id \
+            AND rc.column_id = k.referenced_column_id \
+        WHERE k.parent_object_id = c.object_id AND k.parent_column_id = c.column_id \
+        AND NOT EXISTS (SELECT 1 FROM sys.foreign_key_columns o \
+            WHERE o.constraint_object_id = k.constraint_object_id AND o.constraint_column_id > 1) \
+        ORDER BY f.name \
+    ) r \
+    WHERE c.object_id = @P1 ORDER BY c.column_id";
+
+const PRIMARY_KEY_SQL: &str = "SELECT c.name FROM sys.indexes i \
+    JOIN sys.index_columns k ON k.object_id = i.object_id AND k.index_id = i.index_id \
+    JOIN sys.columns c ON c.object_id = k.object_id AND c.column_id = k.column_id \
+    WHERE i.object_id = @P1 AND i.is_primary_key = 1 AND k.key_ordinal > 0 \
+    ORDER BY k.key_ordinal";
+
+const ROW_COUNT_SQL: &str = "SELECT CAST(SUM(row_count) AS bigint) \
+    FROM sys.dm_db_partition_stats WHERE object_id = @P1 AND index_id IN (0, 1)";
+
+type Key = (String, Option<String>);
+
+pub type Connection = Client<Compat<TcpStream>>;
+
+pub struct Settings {
+    pub host: String,
+    pub mode: TlsMode,
+    pub password: String,
+    pub port: u16,
+    pub tls: Option<Tls>,
+    pub user: String,
+}
+
+pub struct Session {
+    pub database: String,
+    pub links: Mutex<HashMap<Key, Arc<Link>>>,
+    pub read_only: bool,
+    pub settings: Settings,
+}
+
+pub struct Link {
+    pub broken: AtomicBool,
+    pub client: Mutex<Connection>,
+}
+
+pub struct Info {
+    pub cast: String,
+    pub comment: Option<String>,
+    pub computed: Option<String>,
+    pub default: Option<String>,
+    pub default_name: Option<String>,
+    pub identity: Option<String>,
+    pub name: String,
+    pub nullable: bool,
+    pub references: Option<Reference>,
+    pub system: String,
+    pub r#type: String,
+}
+
+pub struct Relation {
+    pub id: i32,
+    pub view: bool,
+}
+
+impl Session {
+    pub async fn connect(params: Connect) -> Result<(Session, Connected), Error> {
+        let settings: Settings = Settings {
+            host: required(&params.host, "host")?.to_string(),
+            mode: tls_mode(&params.tls)?,
+            password: params.password.clone().unwrap_or_default(),
+            port: params.port.unwrap_or(DEFAULT_PORT),
+            tls: params.tls.clone(),
+            user: required(&params.user, "user")?.to_string(),
+        };
+        let requested: String = params
+            .database
+            .clone()
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| DEFAULT_DATABASE.to_string());
+
+        let mut client: Connection = open(&settings, &requested).await?;
+        let rows: Vec<Row> = fetch(&mut client, VERSION_SQL, &[]).await?;
+        let row: &Row = rows.first().ok_or("The server didn't report its version")?;
+        let version: String = text(row, 0).unwrap_or_default();
+        let edition: String = text(row, 1).unwrap_or_default();
+        let database: String = text(row, 2).unwrap_or(requested);
+        let edition: &str = edition.split(" (").next().unwrap_or_default();
+        let server: String = format!("SQL Server {} {}", version, edition)
+            .trim_end()
+            .to_string();
+        log::info!("Connected to {} on {}", database, server);
+
+        let link: Link = Link {
+            broken: AtomicBool::new(false),
+            client: Mutex::new(client),
+        };
+        let session: Session = Session {
+            database: database.clone(),
+            links: Mutex::new(HashMap::from([((database.clone(), None), Arc::new(link))])),
+            read_only: params.read_only,
+            settings,
+        };
+
+        Ok((session, Connected { database, server }))
+    }
+
+    pub async fn databases(&self) -> Result<Vec<Named>, Error> {
+        let rows: Vec<Row> = self.fetch(&self.database, DATABASES_SQL, &[]).await?;
+
+        Ok(rows.iter().map(named).collect())
+    }
+
+    pub async fn schemas(&self, database: &str) -> Result<Vec<Named>, Error> {
+        let rows: Vec<Row> = self.fetch(database, SCHEMAS_SQL, &[]).await?;
+
+        Ok(rows.iter().map(named).collect())
+    }
+
+    pub async fn objects(&self, params: Objects) -> Result<Vec<Object>, Error> {
+        let schema: &str = required(&params.schema, "schema")?;
+        let rows: Vec<Row> = self
+            .fetch(&params.database, OBJECTS_SQL, &[&schema])
+            .await?;
+
+        Ok(rows
+            .iter()
+            .map(|row| Object {
+                kind: text(row, 1).unwrap_or_default(),
+                name: text(row, 0).unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    pub async fn browse(&self, params: Browse) -> Result<Page, Error> {
+        let schema: &str = required(&params.schema, "schema")?;
+        let object: &str = required(&params.object, "object")?;
+        if let Some(filter) = &params.filter {
+            single_statement(filter)?;
+        }
+        let link: Arc<Link> = self.link(&params.database, None).await?;
+        let mut client: MutexGuard<'_, Connection> = link.client.lock().await;
+        let outcome: Result<Page, Error> = browse(&mut client, schema, object, &params).await;
+
+        link.settle(outcome)
+    }
+
+    pub async fn fetch(
+        &self,
+        database: &str,
+        sql: &str,
+        parameters: &[&dyn ToSql],
+    ) -> Result<Vec<Row>, Error> {
+        let link: Arc<Link> = self.link(database, None).await?;
+        let mut client: MutexGuard<'_, Connection> = link.client.lock().await;
+        let outcome: Result<Vec<Row>, Error> = fetch(&mut client, sql, parameters).await;
+
+        link.settle(outcome)
+    }
+
+    pub async fn link(&self, database: &str, session: Option<&str>) -> Result<Arc<Link>, Error> {
+        let key: Key = (database.to_string(), session.map(str::to_string));
+        let mut links = self.links.lock().await;
+        match links.get(&key) {
+            Some(link) if !link.broken.load(Ordering::SeqCst) => return Ok(Arc::clone(link)),
+            _ => {}
+        }
+
+        let link: Arc<Link> = Arc::new(Link {
+            broken: AtomicBool::new(false),
+            client: Mutex::new(open(&self.settings, database).await?),
+        });
+        links.insert(key, Arc::clone(&link));
+        match session {
+            Some(session) => log::info!(
+                "Opened connection to database {} for session {}",
+                database,
+                session
+            ),
+            None => log::info!("Opened connection to database {}", database),
+        }
+
+        Ok(link)
+    }
+}
+
+impl Link {
+    pub fn settle<T>(&self, outcome: Result<T, Error>) -> Result<T, Error> {
+        if let Err(err) = &outcome {
+            let broken: bool = err
+                .downcast_ref::<tiberius::error::Error>()
+                .is_some_and(|err| !matches!(err, tiberius::error::Error::Server(_)));
+            if broken {
+                self.broken.store(true, Ordering::SeqCst);
+            }
+        }
+
+        outcome.map_err(|err| match err.downcast::<tiberius::error::Error>() {
+            Ok(err) => describe_error(*err).into(),
+            Err(err) => err,
+        })
+    }
+}
+
+async fn open(settings: &Settings, database: &str) -> Result<Connection, Error> {
+    let config: Config = config(settings, database);
+    let address: String = config.get_addr();
+    let connecting = async {
+        if settings.host.contains('\\') {
+            return TcpStream::connect_named(&config).await;
+        }
+
+        TcpStream::connect(&address)
+            .await
+            .map_err(tiberius::error::Error::from)
+    };
+    let tcp: TcpStream = match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
+        Ok(Ok(tcp)) => tcp,
+        Ok(Err(err)) => return Err(format!("Could not connect to {}: {}", address, err).into()),
+        Err(_) => return Err(format!("Timed out connecting to {}", address).into()),
+    };
+    tcp.set_nodelay(true)?;
+
+    Client::connect(config, tcp.compat_write())
+        .await
+        .map_err(connect_error)
+}
+
+fn config(settings: &Settings, database: &str) -> Config {
+    let mut config: Config = Config::new();
+    match settings.host.split_once('\\') {
+        Some((host, instance)) => {
+            config.host(host);
+            config.instance_name(instance);
+        }
+        None => config.host(&settings.host),
+    }
+    config.port(settings.port);
+    config.database(database);
+    config.application_name(APPLICATION_NAME);
+    config.authentication(AuthMethod::sql_server(&settings.user, &settings.password));
+    config.handshake_timeout(Some(CONNECT_TIMEOUT));
+    config.command_timeout(None);
+
+    let (ca_file, server_name): (Option<&str>, Option<&str>) = match &settings.tls {
+        Some(tls) => (
+            tls.ca_file.as_deref().filter(|path| !path.is_empty()),
+            tls.server_name.as_deref().filter(|name| !name.is_empty()),
+        ),
+        None => (None, None),
+    };
+    match settings.mode {
+        TlsMode::Disable => config.encryption(EncryptionLevel::NotSupported),
+        TlsMode::Prefer => {
+            config.encryption(EncryptionLevel::On);
+            config.trust_cert();
+        }
+        TlsMode::Require => {
+            config.encryption(EncryptionLevel::Required);
+            config.trust_cert();
+        }
+        TlsMode::VerifyCa | TlsMode::VerifyFull => {
+            config.encryption(EncryptionLevel::Required);
+            if let Some(ca_file) = ca_file {
+                config.trust_cert_ca(ca_file);
+            }
+            if let Some(server_name) = server_name {
+                config.hostname_in_certificate(server_name);
+            }
+        }
+    }
+
+    config
+}
+
+pub async fn fetch(
+    client: &mut Connection,
+    sql: &str,
+    parameters: &[&dyn ToSql],
+) -> Result<Vec<Row>, Error> {
+    let mut stream: QueryStream<'_> = client.query(sql, parameters).await?;
+    let mut rows: Vec<Row> = Vec::new();
+    while let Some(item) = stream.next().await {
+        if let QueryItem::Row(row) = item? {
+            rows.push(row);
+        }
+    }
+
+    Ok(rows)
+}
+
+pub async fn relation(
+    client: &mut Connection,
+    schema: &str,
+    object: &str,
+) -> Result<Relation, Error> {
+    let rows: Vec<Row> = fetch(client, RELATION_SQL, &[&schema, &object]).await?;
+    let row: &Row = match rows.first() {
+        Some(row) => row,
+        None => return Err(format!("No such table: {}.{}", schema, object).into()),
+    };
+
+    Ok(Relation {
+        id: integer(row, 0).unwrap_or_default() as i32,
+        view: integer(row, 1) == Some(1),
+    })
+}
+
+pub async fn infos(client: &mut Connection, id: i32) -> Result<Vec<Info>, Error> {
+    let rows: Vec<Row> = fetch(client, INFO_SQL, &[&id]).await?;
+
+    Ok(rows.iter().map(info).collect())
+}
+
+pub async fn primary_key(client: &mut Connection, id: i32) -> Result<Vec<String>, Error> {
+    let rows: Vec<Row> = fetch(client, PRIMARY_KEY_SQL, &[&id]).await?;
+
+    Ok(rows.iter().filter_map(|row| text(row, 0)).collect())
+}
+
+pub fn columns(infos: &[Info]) -> Vec<Column> {
+    infos
+        .iter()
+        .map(|info| Column {
+            editing: Some(Editing {
+                default: match &info.identity {
+                    Some(identity) => Some(identity.clone()),
+                    None => info.default.clone(),
+                },
+                nullable: info.nullable,
+                references: info.references.as_ref().map(|reference| Reference {
+                    column: reference.column.clone(),
+                    schema: reference.schema.clone(),
+                    table: reference.table.clone(),
+                }),
+                values: None,
+            }),
+            kind: values::kind(&info.system).to_string(),
+            name: info.name.clone(),
+            r#type: info.r#type.clone(),
+        })
+        .collect()
+}
+
+async fn browse(
+    client: &mut Connection,
+    schema: &str,
+    object: &str,
+    params: &Browse,
+) -> Result<Page, Error> {
+    let relation: Relation = relation(client, schema, object).await?;
+    let infos: Vec<Info> = infos(client, relation.id).await?;
+    let columns: Vec<Column> = columns(&infos);
+    let primary_key: Vec<String> = primary_key(client, relation.id).await?;
+
+    let table: String = format!("{}.{}", quote(schema), quote(object));
+    let select: String = infos
+        .iter()
+        .map(|info| format!("{} AS {}", selected(info), quote(&info.name)))
+        .collect::<Vec<String>>()
+        .join(", ");
+    let filter: String = where_clause(&params.filter);
+    let mut order: String = order_by(&params.sort, &columns, &quote(object), quote)?;
+    if order.is_empty() {
+        order = match primary_key.is_empty() {
+            true => " ORDER BY (SELECT NULL)".to_string(),
+            false => format!(
+                " ORDER BY {}",
+                primary_key
+                    .iter()
+                    .map(|name| format!("{}.{}", quote(object), quote(name)))
+                    .collect::<Vec<String>>()
+                    .join(", ")
+            ),
+        };
+    }
+    let sql: String = format!(
+        "SELECT {} FROM {}{}{} OFFSET @P1 ROWS FETCH NEXT @P2 ROWS ONLY",
+        select, table, filter, order
+    );
+    let offset: i64 = offset(&params.page)?;
+    let limit: i64 = i64::from(params.limit);
+
+    let rows: Vec<Row> = fetch(client, &sql, &[&offset, &(limit + 1)]).await?;
+    let next_page: Option<String> = if rows.len() > params.limit as usize {
+        Some((offset + limit).to_string())
+    } else {
+        None
+    };
+    let rows: Vec<Vec<Option<String>>> =
+        rows.iter().take(params.limit as usize).map(cells).collect();
+
+    let total: Option<Total> = if relation.view {
+        None
+    } else {
+        total(client, relation.id, &table, &filter).await?
+    };
+
+    Ok(Page {
+        columns,
+        next_page,
+        primary_key,
+        rows,
+        total,
+    })
+}
+
+async fn total(
+    client: &mut Connection,
+    id: i32,
+    table: &str,
+    filter: &str,
+) -> Result<Option<Total>, Error> {
+    let stored: Option<i64> = match fetch(client, ROW_COUNT_SQL, &[&id]).await {
+        Ok(rows) => rows.first().and_then(|row| integer(row, 0)),
+        Err(err) => {
+            log::debug!("Could not read the stored row count: {}", err);
+            None
+        }
+    };
+    match (stored, filter.is_empty()) {
+        (Some(count), true) => return Ok(Some(Total { count, exact: true })),
+        (Some(count), false) if count > EXACT_COUNT_LIMIT => return Ok(None),
+        _ => {}
+    }
+
+    let sql: String = format!(
+        "SELECT COUNT_BIG(*) FROM (SELECT TOP (@P1) 1 AS found FROM {}{}) AS counted",
+        table, filter
+    );
+    let rows: Vec<Row> = fetch(client, &sql, &[&(EXACT_COUNT_LIMIT + 1)]).await?;
+    let count: i64 = rows
+        .first()
+        .and_then(|row| integer(row, 0))
+        .unwrap_or_default();
+    if count > EXACT_COUNT_LIMIT {
+        return Ok(None);
+    }
+
+    Ok(Some(Total { count, exact: true }))
+}
+
+fn info(row: &Row) -> Info {
+    let name: String = text(row, 0).unwrap_or_default();
+    let declared: String = text(row, 1).unwrap_or_default();
+    let base: Option<String> = text(row, 2);
+    let length: i64 = integer(row, 3).unwrap_or_default();
+    let precision: i64 = integer(row, 4).unwrap_or_default();
+    let scale: i64 = integer(row, 5).unwrap_or_default();
+    let alias: bool = integer(row, 7) == Some(1) && base.is_some();
+    let system: String = match (&base, alias) {
+        (Some(base), true) => base.clone(),
+        _ => declared.clone(),
+    };
+    let cast: String = full_type(&system, length, precision, scale);
+    let r#type: String = match (alias, text(row, 8)) {
+        (true, Some(owner)) if owner != "dbo" && owner != "sys" => {
+            format!("{}.{}", owner, declared)
+        }
+        (true, _) => declared,
+        (false, _) => cast.clone(),
+    };
+    let identity: Option<String> = match (text(row, 11), text(row, 12)) {
+        (Some(seed), Some(increment)) => Some(format!("IDENTITY({},{})", seed, increment)),
+        _ => None,
+    };
+    let references: Option<Reference> = match (text(row, 16), text(row, 17)) {
+        (Some(table), Some(column)) => Some(Reference {
+            column,
+            schema: text(row, 15),
+            table,
+        }),
+        _ => None,
+    };
+
+    Info {
+        cast,
+        comment: text(row, 14),
+        computed: text(row, 13),
+        default: text(row, 9).map(|default| unwrap_parentheses(&default)),
+        default_name: text(row, 10),
+        identity,
+        name,
+        nullable: integer(row, 6) == Some(1),
+        references,
+        system,
+        r#type,
+    }
+}
+
+pub fn full_type(system: &str, length: i64, precision: i64, scale: i64) -> String {
+    match system {
+        "varchar" | "char" | "varbinary" | "binary" => match length {
+            -1 => format!("{}(max)", system),
+            length => format!("{}({})", system, length),
+        },
+        "nvarchar" | "nchar" => match length {
+            -1 => format!("{}(max)", system),
+            length => format!("{}({})", system, length / 2),
+        },
+        "decimal" | "numeric" => format!("{}({},{})", system, precision, scale),
+        "datetime2" | "datetimeoffset" | "time" => format!("{}({})", system, scale),
+        _ => system.to_string(),
+    }
+}
+
+fn selected(info: &Info) -> String {
+    let column: String = quote(&info.name);
+    match info.system.as_str() {
+        "money" | "smallmoney" => format!("CAST({} AS decimal(19,4))", column),
+        "sql_variant" => format!("CAST({} AS nvarchar(4000))", column),
+        "hierarchyid" | "geometry" | "geography" => format!("{}.ToString()", column),
+        _ => column,
+    }
+}
+
+pub fn unwrap_parentheses(expression: &str) -> String {
+    let mut current: &str = expression.trim();
+    loop {
+        let tokens: Vec<Token> = tokens(current);
+        let wrapped: bool = tokens.len() >= 2
+            && tokens[0].symbol(current, '(')
+            && closing(current, &tokens, 0) == Some(tokens.len() - 1);
+        if !wrapped {
+            return current.to_string();
+        }
+        current = current[tokens[0].end..tokens[tokens.len() - 1].start].trim();
+    }
+}
+
+pub fn single_statement(sql: &str) -> Result<(), Error> {
+    let tokens: Vec<Token> = tokens(sql);
+    let mut depth: i64 = 0;
+    for token in &tokens {
+        if token.symbol(sql, ';') {
+            return Err(MULTIPLE_STATEMENTS.into());
+        }
+        if token.symbol(sql, '(') {
+            depth += 1;
+        }
+        if token.symbol(sql, ')') {
+            depth -= 1;
+            if depth < 0 {
+                return Err(UNBALANCED.into());
+            }
+        }
+        if token.is(sql, "GO") && alone(sql, token) {
+            return Err(MULTIPLE_STATEMENTS.into());
+        }
+    }
+
+    Ok(())
+}
+
+fn alone(sql: &str, token: &Token) -> bool {
+    let before: &str = sql[..token.start].rsplit('\n').next().unwrap_or_default();
+    let after: &str = sql[token.end..].split('\n').next().unwrap_or_default();
+
+    before.trim().is_empty() && after.trim().is_empty()
+}
+
+pub fn quote(identifier: &str) -> String {
+    format!("[{}]", identifier.replace(']', "]]"))
+}
+
+pub fn unicode_literal(value: &str) -> String {
+    format!("N'{}'", value.replace('\'', "''"))
+}
+
+pub fn cells(row: &Row) -> Vec<Option<String>> {
+    row.cells().map(|(_, data)| values::cell(data)).collect()
+}
+
+pub fn text(row: &Row, index: usize) -> Option<String> {
+    row.get_column_data(index).ok().and_then(values::cell)
+}
+
+pub fn integer(row: &Row, index: usize) -> Option<i64> {
+    row.get_column_data(index).ok().and_then(values::integer)
+}
+
+fn named(row: &Row) -> Named {
+    Named {
+        name: text(row, 0).unwrap_or_default(),
+    }
+}
+
+fn connect_error(err: tiberius::error::Error) -> Error {
+    let message: String = describe_error(err);
+
+    match message.split_once(". To connect anyway") {
+        Some((first, _)) => format!("{}.", first).into(),
+        None => message.into(),
+    }
+}
+
+pub fn describe_error(err: tiberius::error::Error) -> String {
+    match err {
+        tiberius::error::Error::Server(token) => {
+            format!("{} (error {})", token.message(), token.code())
+        }
+        err => err.to_string(),
+    }
+}
