@@ -17,7 +17,16 @@ async fn ping() {
 
 #[tokio::test]
 async fn describe() {
-    let result: Value = call("describe").await;
+    let mut result: Value = call("describe").await;
+    for engine in result["engines"].as_array_mut().unwrap() {
+        let types: Value = engine.as_object_mut().unwrap().remove("types").unwrap();
+        let keys: bool = engine["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("keys"));
+        assert_eq!(types.as_array().unwrap().is_empty(), keys);
+    }
+
     assert_eq!(
         result,
         json!({

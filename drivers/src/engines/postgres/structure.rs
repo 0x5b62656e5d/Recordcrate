@@ -6,7 +6,7 @@ use crate::engines::structure::{
 use crate::engines::{quote, string_literal};
 use tokio_postgres::{Client, Row};
 
-const BUILT_IN_TYPES: [&str; 26] = [
+pub const BUILT_IN_TYPES: [&str; 26] = [
     "bigint",
     "bigserial",
     "boolean",

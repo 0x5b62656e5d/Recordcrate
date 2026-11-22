@@ -8,7 +8,7 @@ use mysql_async::{Conn, Row};
 
 pub const ACTIONS: [&str; 4] = ["no action", "restrict", "cascade", "set null"];
 pub const INDEX_METHODS: [&str; 4] = ["btree", "hash", "fulltext", "spatial"];
-const TYPES: [&str; 28] = [
+pub const TYPES: [&str; 28] = [
     "bigint",
     "binary(16)",
     "bit(1)",

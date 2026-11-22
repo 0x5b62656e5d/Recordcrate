@@ -4,7 +4,7 @@ use crate::engines::structure::{
 };
 use rusqlite::{Connection, OptionalExtension, Rows, Statement};
 
-const TYPES: [&str; 9] = [
+pub const TYPES: [&str; 9] = [
     "INTEGER", "TEXT", "REAL", "BLOB", "NUMERIC", "BOOLEAN", "DATE", "DATETIME", "JSON",
 ];
 

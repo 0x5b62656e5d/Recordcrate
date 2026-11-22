@@ -1,5 +1,5 @@
 use crate::Error;
-use crate::engines::{Session, mysql, postgres, redis};
+use crate::engines::{Session, mysql, postgres, redis, sqlite};
 use crate::params::{
     self, Alter, Apply, Browse, Cancel, Connect, EndSession, Execute, Graph, Objects, Schemas,
     Structure,
@@ -56,6 +56,7 @@ fn describe() -> Value {
                 "default_port": postgres::DEFAULT_PORT,
                 "tls": true,
                 "schemas": true,
+                "types": postgres::structure::BUILT_IN_TYPES,
                 "dialect": "postgres",
                 "features": [
                     "browse",
@@ -76,6 +77,7 @@ fn describe() -> Value {
                 "default_port": postgres::COCKROACH_PORT,
                 "tls": true,
                 "schemas": true,
+                "types": postgres::structure::BUILT_IN_TYPES,
                 "dialect": "postgres",
                 "features": [
                     "browse",
@@ -96,6 +98,7 @@ fn describe() -> Value {
                 "default_port": mysql::DEFAULT_PORT,
                 "tls": true,
                 "schemas": false,
+                "types": mysql::structure::TYPES,
                 "dialect": "mysql",
                 "features": [
                     "browse",
@@ -116,6 +119,7 @@ fn describe() -> Value {
                 "default_port": mysql::DEFAULT_PORT,
                 "tls": true,
                 "schemas": false,
+                "types": mysql::structure::TYPES,
                 "dialect": "mysql",
                 "features": [
                     "browse",
@@ -136,6 +140,7 @@ fn describe() -> Value {
                 "default_port": null,
                 "tls": false,
                 "schemas": false,
+                "types": sqlite::structure::TYPES,
                 "dialect": "sqlite",
                 "features": ["browse", "execute", "cancel", "apply", "structure", "alter", "graph"],
             },
@@ -146,6 +151,7 @@ fn describe() -> Value {
                 "default_port": redis::DEFAULT_PORT,
                 "tls": true,
                 "schemas": false,
+                "types": [],
                 "dialect": "redis",
                 "features": ["browse", "execute", "keys"],
             },

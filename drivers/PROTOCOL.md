@@ -40,6 +40,7 @@ What the driver can connect to.
       "tls": true,
       "schemas": true,
       "dialect": "postgres",
+      "types": ["bigint", "boolean", "text", "…"],
       "features": ["browse", "execute", "cancel", "sessions", "apply", "structure", "alter", "comments", "graph"]
     }
   ]
@@ -49,6 +50,7 @@ What the driver can connect to.
 - `connection` is `"network"` (host, port, user, password, database) or `"file"` (path).
 - `tls` says whether the SSL tab applies.
 - `schemas` says whether a database contains schemas. Without them, objects sit directly under the database.
+- `types` lists the engine's common column types, offered when creating a table. `structure` adds the database's own types for existing tables.
 - `dialect` names the language the query editor speaks, which picks its highlighting, statement splitting and quoting: `postgres`, `mysql`, `sqlite`, `tsql`, `clickhouse`, `redis`, `mongo` or `partiql`.
 - `features` lists what the engine supports, and the app shows only those parts:
 
