@@ -1,13 +1,16 @@
+pub mod alter;
+pub mod structure;
 pub mod tls;
 
 use crate::Error;
 use crate::engines::changes::{self, Dialect, Write};
 use crate::engines::queries::{CANCELLED, Queries};
+use crate::engines::structure::{Altered, Definition};
 use crate::engines::{
     Applied, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, Reference,
     TlsMode, Total, hex, keyword, offset, order_by, required, tls_mode, unhex, where_clause,
 };
-use crate::params::{Apply, Browse, Connect, Execute, Objects};
+use crate::params::{Alter, Apply, Browse, Connect, Execute, Objects, Structure};
 use mysql_async::consts::{ColumnFlags, ColumnType, StatusFlags};
 use mysql_async::prelude::Queryable;
 use mysql_async::{
@@ -324,6 +327,58 @@ impl Session {
         })
     }
 
+    pub async fn structure(&self, params: Structure) -> Result<Definition, Error> {
+        let object: &str = required(&params.object, "object")?;
+        let link: Arc<Link> = self.link(&params.database, None).await?;
+        let mut conn: MutexGuard<'_, Conn> = link.conn.lock().await;
+        let inspected: structure::Inspected =
+            structure::inspect(&mut conn, &self.flavor(), &params.database, object).await?;
+
+        Ok(inspected.definition)
+    }
+
+    pub async fn alter(&self, params: Alter) -> Result<Altered, Error> {
+        if self.read_only && !params.preview {
+            return Err(READ_ONLY.into());
+        }
+
+        let object: &str = required(&params.object, "object")?;
+        let database: &str = &params.database;
+        let link: Arc<Link> = self.link(database, None).await?;
+        let mut conn: MutexGuard<'_, Conn> = link.conn.lock().await;
+
+        let creating: bool = params
+            .changes
+            .first()
+            .is_some_and(|change| change.op == "create_table");
+        let current: Option<structure::Inspected> = if creating {
+            None
+        } else {
+            Some(structure::inspect(&mut conn, &self.flavor(), database, object).await?)
+        };
+        let steps: Vec<alter::Step> = alter::plan(
+            self.mariadb,
+            database,
+            object,
+            current.as_ref(),
+            &params.changes,
+        )?;
+        let statements: Vec<String> = steps.iter().map(|step| step.sql.clone()).collect();
+        if params.preview {
+            return Ok(Altered { statements });
+        }
+
+        alter::run(&mut conn, &steps).await?;
+        log::info!(
+            "Altered {}.{} with {} statements",
+            database,
+            object,
+            steps.len()
+        );
+
+        Ok(Altered { statements })
+    }
+
     pub async fn execute(&self, params: Execute) -> Result<Outcome, Error> {
         self.queries.register(&params.query_id)?;
         let link: Arc<Link> = match self.link(&params.database, params.session.as_deref()).await {
@@ -360,6 +415,13 @@ impl Session {
             session,
             before - links.len()
         );
+    }
+
+    fn flavor(&self) -> structure::Flavor {
+        structure::Flavor {
+            checks: self.checks(),
+            mariadb: self.mariadb,
+        }
     }
 
     pub fn checks(&self) -> bool {

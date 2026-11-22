@@ -1,3 +1,4 @@
+use drivers::engines::mysql::alter;
 use drivers::handler::{self, State};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, OptsBuilder, Row};
@@ -204,6 +205,9 @@ async fn connected(server: &Server, scratch: &Scratch) -> State {
 }
 
 async fn setup(server: &Server, scratch: &Scratch, sql: &str) {
+    if sql.trim().is_empty() {
+        return;
+    }
     let mut conn: Conn = admin(server, Some(&scratch.database)).await;
     conn.query_drop(sql.replace("{p}", &scratch.prefix))
         .await
@@ -1496,6 +1500,641 @@ async fn read_only(server: Server) {
             .await
             .unwrap();
         assert_eq!(page["total"]["count"], 25);
+    })
+    .await;
+}
+
+const SHAPES_SQL: &str = r#"
+CREATE TABLE {p}parents (pa int, pb varchar(10), PRIMARY KEY (pa, pb));
+INSERT INTO {p}parents VALUES (1, 'x'), (2, 'y');
+CREATE TABLE {p}shapes (
+    a int,
+    b varchar(10),
+    label varchar(40) NOT NULL DEFAULT 'none' COMMENT 'What it''s called',
+    size decimal(10, 2),
+    pa int,
+    pb varchar(10),
+    PRIMARY KEY (a, b),
+    CONSTRAINT {p}size_check CHECK (size >= 0),
+    CONSTRAINT {p}parent_fkey FOREIGN KEY (pa, pb) REFERENCES {p}parents (pa, pb)
+        ON UPDATE NO ACTION ON DELETE CASCADE,
+    UNIQUE INDEX {p}label_idx (label),
+    INDEX {p}multi_idx (size, a) USING BTREE
+) COMMENT = 'All the shapes';
+INSERT INTO {p}shapes VALUES (1, 'one', 'first', 1.5, 1, 'x'), (2, 'two', 'second', NULL, 2, 'y');
+CREATE TRIGGER {p}shapes_touch BEFORE UPDATE ON {p}shapes FOR EACH ROW SET NEW.label = NEW.label;
+CREATE VIEW {p}shapes_view AS SELECT a, label FROM {p}shapes;
+"#;
+
+const GADGETS_SQL: &str = r#"
+CREATE TABLE {p}owners (id int PRIMARY KEY, code varchar(10) UNIQUE);
+INSERT INTO {p}owners VALUES (1, 'a'), (2, 'b');
+CREATE TABLE {p}gadgets (
+    id int AUTO_INCREMENT PRIMARY KEY,
+    name varchar(20) NOT NULL,
+    amount varchar(10),
+    note text,
+    owner int,
+    made timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+);
+INSERT INTO {p}gadgets (id, name, amount, note, owner) VALUES (1, 'one', '10', NULL, 1), (2, 'two', '20', 'x', 2);
+CREATE TRIGGER {p}gadget_touch BEFORE UPDATE ON {p}gadgets FOR EACH ROW SET NEW.name = NEW.name;
+CREATE INDEX {p}gadgets_name_idx ON {p}gadgets (name);
+"#;
+
+async fn structure(state: &State, scratch: &Scratch, object: &str) -> Value {
+    call(
+        state,
+        "structure",
+        json!({ "database": scratch.database, "schema": null, "object": scratch.name(object) }),
+    )
+    .await
+    .unwrap()
+}
+
+async fn alter(
+    state: &State,
+    scratch: &Scratch,
+    object: &str,
+    changes: Value,
+    preview: bool,
+) -> Result<Value, String> {
+    call(
+        state,
+        "alter",
+        json!({
+            "database": scratch.database,
+            "schema": null,
+            "object": scratch.name(object),
+            "preview": preview,
+            "changes": changes,
+        }),
+    )
+    .await
+}
+
+fn names(list: &Value) -> Vec<String> {
+    list.as_array()
+        .expect("list")
+        .iter()
+        .map(|item| item["name"].as_str().expect("name").to_string())
+        .collect()
+}
+
+fn int(server: &Server) -> &'static str {
+    if server.engine == "mysql" {
+        "int"
+    } else {
+        "int(11)"
+    }
+}
+
+both!(structure_of_table_and_view);
+async fn structure_of_table_and_view(server: Server) {
+    with_scratch(server, SHAPES_SQL, |server, scratch| async move {
+        let state: State = connected(&server, &scratch).await;
+        let p: &str = &scratch.prefix;
+
+        let shape: Value = structure(&state, &scratch, "shapes").await;
+        assert_eq!(shape["kind"], "table");
+        assert_eq!(shape["comment"], "All the shapes");
+        assert_eq!(
+            shape["columns"],
+            json!([
+                { "name": "a", "type": int(&server), "nullable": false, "default": null, "comment": null },
+                { "name": "b", "type": "varchar(10)", "nullable": false, "default": null, "comment": null },
+                { "name": "label", "type": "varchar(40)", "nullable": false, "default": "'none'", "comment": "What it's called" },
+                { "name": "size", "type": "decimal(10,2)", "nullable": true, "default": null, "comment": null },
+                { "name": "pa", "type": int(&server), "nullable": true, "default": null, "comment": null },
+                { "name": "pb", "type": "varchar(10)", "nullable": true, "default": null, "comment": null },
+            ])
+        );
+        assert_eq!(shape["primary_key"], json!(["a", "b"]));
+        let indexes: &Vec<Value> = shape["indexes"].as_array().unwrap();
+        assert_eq!(
+            indexes[0],
+            json!({ "name": "PRIMARY", "columns": ["a", "b"], "unique": true, "primary": true, "method": "btree", "condition": null })
+        );
+        assert!(indexes.contains(&json!({
+            "name": format!("{p}label_idx"), "columns": ["label"], "unique": true, "primary": false, "method": "btree", "condition": null
+        })), "{:?}", indexes);
+        assert!(indexes.contains(&json!({
+            "name": format!("{p}multi_idx"), "columns": ["size", "a"], "unique": false, "primary": false, "method": "btree", "condition": null
+        })), "{:?}", indexes);
+        let fkey: &Value = &shape["foreign_keys"][0];
+        assert_eq!(shape["foreign_keys"].as_array().unwrap().len(), 1);
+        assert_eq!(fkey["name"], format!("{p}parent_fkey"));
+        assert_eq!(fkey["columns"], json!(["pa", "pb"]));
+        assert_eq!(
+            fkey["references"],
+            json!({ "schema": null, "table": scratch.name("parents"), "columns": ["pa", "pb"] })
+        );
+        assert_eq!(fkey["on_delete"], "cascade");
+        assert_eq!(fkey["on_update"], "no action");
+        assert_eq!(shape["checks"].as_array().unwrap().len(), 1);
+        assert_eq!(shape["checks"][0]["name"], format!("{p}size_check"));
+        assert!(
+            shape["checks"][0]["expression"].as_str().unwrap().contains("`size` >= 0"),
+            "{}",
+            shape["checks"][0]["expression"]
+        );
+        assert_eq!(shape["referenced_by"], json!([]));
+
+        let parents: Value = structure(&state, &scratch, "parents").await;
+        assert_eq!(parents["referenced_by"].as_array().unwrap().len(), 1);
+        let reference: &Value = &parents["referenced_by"][0];
+        assert_eq!(reference["name"], format!("{p}parent_fkey"));
+        assert_eq!(reference["schema"], Value::Null);
+        assert_eq!(reference["table"], scratch.name("shapes"));
+        assert_eq!(reference["columns"], json!(["pa", "pb"]));
+        assert_eq!(reference["references"], json!(["pa", "pb"]));
+        assert_eq!(reference["on_delete"], "cascade");
+
+        assert_eq!(shape["triggers"].as_array().unwrap().len(), 1);
+        let trigger: &Value = &shape["triggers"][0];
+        assert_eq!(trigger["name"], format!("{p}shapes_touch"));
+        assert_eq!(trigger["timing"], "before");
+        assert_eq!(trigger["events"], json!(["update"]));
+        assert_eq!(trigger["enabled"], true);
+        let definition: &str = trigger["definition"].as_str().unwrap();
+        assert!(definition.starts_with("CREATE "), "{}", definition);
+        assert!(definition.contains(&format!("{p}shapes_touch")), "{}", definition);
+        assert!(definition.contains("BEFORE UPDATE ON"), "{}", definition);
+
+        let ddl: &str = shape["ddl"].as_str().unwrap();
+        for part in [
+            format!("CREATE TABLE `{p}shapes` ("),
+            "`label` varchar(40) NOT NULL DEFAULT 'none' COMMENT 'What it''s called'".to_string(),
+            "PRIMARY KEY (`a`,`b`)".to_string(),
+            format!("CONSTRAINT `{p}parent_fkey` FOREIGN KEY (`pa`, `pb`) REFERENCES `{p}parents` (`pa`, `pb`)"),
+            "ON DELETE CASCADE".to_string(),
+            format!("CONSTRAINT `{p}size_check` CHECK"),
+            "COMMENT='All the shapes';".to_string(),
+            "FOR EACH ROW SET NEW.label = NEW.label;".to_string(),
+        ] {
+            assert!(ddl.contains(&part), "ddl is missing {}:\n{}", part, ddl);
+        }
+
+        let size: &Value = &shape["size"];
+        assert!(size["data"].as_i64().unwrap() > 0);
+        assert_eq!(
+            size["total"].as_i64().unwrap(),
+            size["data"].as_i64().unwrap() + size["indexes"].as_i64().unwrap()
+        );
+
+        let options: &Value = &shape["options"];
+        assert_eq!(options["comments"], true);
+        assert_eq!(
+            options["actions"],
+            json!(["no action", "restrict", "cascade", "set null"])
+        );
+        assert_eq!(
+            options["index_methods"],
+            json!(["btree", "hash", "fulltext", "spatial"])
+        );
+        let types: &Vec<Value> = options["types"].as_array().unwrap();
+        for name in ["int", "varchar(255)", "datetime", "json"] {
+            assert!(types.contains(&json!(name)), "{:?}", types);
+        }
+
+        let view: Value = structure(&state, &scratch, "shapes_view").await;
+        assert_eq!(view["kind"], "view");
+        assert_eq!(view["comment"], Value::Null);
+        assert_eq!(names(&view["columns"]), ["a", "label"]);
+        assert_eq!(view["columns"][1]["type"], "varchar(40)");
+        assert_eq!(view["primary_key"], json!([]));
+        assert_eq!(view["indexes"], json!([]));
+        assert_eq!(view["foreign_keys"], json!([]));
+        assert_eq!(view["checks"], json!([]));
+        assert_eq!(view["referenced_by"], json!([]));
+        assert_eq!(view["triggers"], json!([]));
+        assert_eq!(view["size"], Value::Null);
+        let ddl: &str = view["ddl"].as_str().unwrap();
+        assert!(ddl.starts_with("CREATE "), "{}", ddl);
+        assert!(ddl.contains(&format!("VIEW `{p}shapes_view` AS")), "{}", ddl);
+
+        let err: String = call(
+            &state,
+            "structure",
+            json!({ "database": scratch.database, "schema": null, "object": "nope" }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, format!("No such table: {}.nope", scratch.database));
+    })
+    .await;
+}
+
+both!(alter_every_op);
+async fn alter_every_op(server: Server) {
+    with_scratch(server, GADGETS_SQL, |server, scratch| async move {
+        let state: State = connected(&server, &scratch).await;
+        let p: &str = &scratch.prefix;
+        let db: &str = &scratch.database;
+        let table: String = format!("`{db}`.`{p}gadgets`");
+        let int: &str = int(&server);
+        let now: &str = if server.engine == "mysql" {
+            "CURRENT_TIMESTAMP"
+        } else {
+            "current_timestamp()"
+        };
+
+        let altered: Value = alter(
+            &state,
+            &scratch,
+            "gadgets",
+            json!([
+                { "op": "add_column", "column": { "name": "size", "type": "bigint", "nullable": true, "default": "0", "comment": "Bytes" } },
+                { "op": "alter_column", "name": "amount", "rename": "price", "type": "int", "nullable": false, "default": "1", "comment": "Cost" },
+                { "op": "drop_column", "name": "note" },
+                { "op": "set_primary_key", "columns": ["id", "name"] },
+                { "op": "add_index", "index": { "name": format!("{p}price_idx"), "columns": ["price"], "unique": true, "method": "btree", "condition": null } },
+                { "op": "drop_index", "name": format!("{p}gadgets_name_idx") },
+                { "op": "add_foreign_key", "foreign_key": { "name": format!("{p}owner_fkey"), "columns": ["owner"], "references": { "schema": null, "table": scratch.name("owners"), "columns": ["id"] }, "on_update": "no action", "on_delete": "cascade" } },
+                { "op": "add_check", "check": { "name": format!("{p}price_positive"), "expression": "price >= 0" } },
+                { "op": "drop_trigger", "name": format!("{p}gadget_touch") },
+                { "op": "set_comment", "comment": "Gadgets" },
+                { "op": "alter_column", "name": "id", "rename": null, "type": null, "nullable": null, "default": null, "comment": "Key" },
+                { "op": "alter_column", "name": "made", "rename": null, "type": null, "nullable": null, "default": null, "comment": "Touched" },
+            ]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            altered["statements"],
+            json!([
+                format!(
+                    "ALTER TABLE {table}\n    \
+                     ADD COLUMN `size` bigint DEFAULT 0 COMMENT 'Bytes',\n    \
+                     CHANGE COLUMN `amount` `price` int NOT NULL DEFAULT 1 COMMENT 'Cost',\n    \
+                     DROP COLUMN `note`,\n    \
+                     DROP PRIMARY KEY,\n    \
+                     ADD PRIMARY KEY (`id`, `name`),\n    \
+                     ADD UNIQUE INDEX `{p}price_idx` (`price`) USING BTREE,\n    \
+                     DROP INDEX `{p}gadgets_name_idx`,\n    \
+                     ADD CONSTRAINT `{p}owner_fkey` FOREIGN KEY (`owner`) REFERENCES `{db}`.`{p}owners` (`id`) ON UPDATE NO ACTION ON DELETE CASCADE,\n    \
+                     ADD CONSTRAINT `{p}price_positive` CHECK (price >= 0),\n    \
+                     COMMENT = 'Gadgets',\n    \
+                     CHANGE COLUMN `id` `id` {int} NOT NULL AUTO_INCREMENT COMMENT 'Key',\n    \
+                     CHANGE COLUMN `made` `made` timestamp NOT NULL DEFAULT {now} ON UPDATE {now} COMMENT 'Touched'"
+                ),
+                format!("DROP TRIGGER `{db}`.`{p}gadget_touch`"),
+            ])
+        );
+
+        let shape: Value = structure(&state, &scratch, "gadgets").await;
+        assert_eq!(names(&shape["columns"]), ["id", "name", "price", "owner", "made", "size"]);
+        assert_eq!(
+            shape["columns"][2],
+            json!({ "name": "price", "type": int, "nullable": false, "default": "1", "comment": "Cost" })
+        );
+        assert_eq!(shape["columns"][0]["comment"], "Key");
+        assert_eq!(shape["columns"][4]["comment"], "Touched");
+        assert_eq!(shape["columns"][5]["comment"], "Bytes");
+        assert_eq!(shape["primary_key"], json!(["id", "name"]));
+        let indexes: Vec<String> = names(&shape["indexes"]);
+        assert!(indexes.contains(&format!("{p}price_idx")), "{:?}", indexes);
+        assert!(!indexes.contains(&format!("{p}gadgets_name_idx")), "{:?}", indexes);
+        assert_eq!(shape["foreign_keys"][0]["on_delete"], "cascade");
+        assert_eq!(names(&shape["checks"]), [format!("{p}price_positive")]);
+        assert_eq!(shape["triggers"], json!([]));
+        assert_eq!(shape["comment"], "Gadgets");
+        let ddl: String = shape["ddl"].as_str().unwrap().to_lowercase();
+        assert!(ddl.contains("auto_increment comment 'key'"), "{}", ddl);
+        assert!(ddl.contains("on update current_timestamp"), "{}", ddl);
+        let page: Value = rows(&state, &scratch, "gadgets", "id").await;
+        assert_eq!(column(&page, 0, "price"), "10");
+        assert_eq!(column(&page, 1, "size"), "0");
+
+        let drop_check: &str = if server.engine == "mysql" {
+            "CHECK"
+        } else {
+            "CONSTRAINT"
+        };
+        let altered: Value = alter(
+            &state,
+            &scratch,
+            "gadgets",
+            json!([
+                { "op": "alter_column", "name": "price", "rename": null, "type": null, "nullable": true, "default": "", "comment": "" },
+                { "op": "drop_foreign_key", "name": format!("{p}owner_fkey") },
+                { "op": "drop_check", "name": format!("{p}price_positive") },
+                { "op": "set_primary_key", "columns": ["id"] },
+                { "op": "set_comment", "comment": "" },
+            ]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            altered["statements"],
+            json!([format!(
+                "ALTER TABLE {table}\n    \
+                 CHANGE COLUMN `price` `price` {int},\n    \
+                 DROP FOREIGN KEY `{p}owner_fkey`,\n    \
+                 DROP {drop_check} `{p}price_positive`,\n    \
+                 DROP PRIMARY KEY,\n    \
+                 ADD PRIMARY KEY (`id`),\n    \
+                 COMMENT = ''"
+            )])
+        );
+        let shape: Value = structure(&state, &scratch, "gadgets").await;
+        assert_eq!(
+            shape["columns"][2],
+            json!({ "name": "price", "type": int, "nullable": true, "default": null, "comment": null })
+        );
+        assert_eq!(shape["primary_key"], json!(["id"]));
+        assert_eq!(shape["foreign_keys"], json!([]));
+        assert_eq!(shape["checks"], json!([]));
+        assert_eq!(shape["comment"], Value::Null);
+
+        let altered: Value = alter(
+            &state,
+            &scratch,
+            "owners",
+            json!([{ "op": "drop_index", "name": "code" }]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            altered["statements"],
+            json!([format!("ALTER TABLE `{db}`.`{p}owners`\n    DROP INDEX `code`")])
+        );
+        let owners: Value = structure(&state, &scratch, "owners").await;
+        assert_eq!(names(&owners["indexes"]), ["PRIMARY"]);
+    })
+    .await;
+}
+
+both!(alter_rolls_back);
+async fn alter_rolls_back(server: Server) {
+    with_scratch(server, GADGETS_SQL, |server, scratch| async move {
+        let state: State = connected(&server, &scratch).await;
+        let p: &str = &scratch.prefix;
+        let db: &str = &scratch.database;
+        let original: [&str; 6] = ["id", "name", "amount", "note", "owner", "made"];
+
+        let err: String = alter(
+            &state,
+            &scratch,
+            "gadgets",
+            json!([
+                { "op": "add_column", "column": { "name": "extra", "type": "text", "nullable": true, "default": null, "comment": null } },
+                { "op": "alter_column", "name": "note", "rename": null, "type": null, "nullable": false, "default": null, "comment": null },
+            ]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        println!("{} rollback: {}", server.engine, err);
+        assert!(err.starts_with("Changes 1, 2: "), "{}", err);
+        let shape: Value = structure(&state, &scratch, "gadgets").await;
+        assert_eq!(names(&shape["columns"]), original);
+
+        let preview: Value = alter(
+            &state,
+            &scratch,
+            "gadgets",
+            json!([
+                { "op": "drop_column", "name": "note" },
+                { "op": "add_column", "column": { "name": "kind", "type": "enum('a','it''s')", "nullable": true, "default": null, "comment": null } },
+            ]),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            preview["statements"],
+            json!([format!(
+                "ALTER TABLE `{db}`.`{p}gadgets`\n    DROP COLUMN `note`,\n    ADD COLUMN `kind` enum('a','it''s')"
+            )])
+        );
+        let shape: Value = structure(&state, &scratch, "gadgets").await;
+        assert_eq!(names(&shape["columns"]), original);
+
+        let owners: String = scratch.name("owners");
+        let cases: [(Value, String); 12] = [
+            (
+                json!([{ "op": "add_column", "column": { "name": "x", "type": "text; DROP TABLE owners", "nullable": true, "default": null, "comment": null } }]),
+                "Change 1: Invalid type: text; DROP TABLE owners".to_string(),
+            ),
+            (
+                json!([{ "op": "alter_column", "name": "amount", "type": "int --", "rename": null, "nullable": null, "default": null, "comment": null }]),
+                "Change 1: Invalid type: int --".to_string(),
+            ),
+            (
+                json!([{ "op": "add_column", "column": { "name": "x", "type": "enum('a)", "nullable": true, "default": null, "comment": null } }]),
+                "Change 1: Invalid type: enum('a)".to_string(),
+            ),
+            (
+                json!([
+                    { "op": "drop_column", "name": "note" },
+                    { "op": "drop_column", "name": "nope" },
+                ]),
+                "Change 2: No such column: nope".to_string(),
+            ),
+            (
+                json!([{ "op": "add_index", "index": { "name": "i", "columns": ["name"], "unique": false, "method": "zigzag", "condition": null } }]),
+                "Change 1: Unknown index method: zigzag".to_string(),
+            ),
+            (
+                json!([{ "op": "add_index", "index": { "name": "i", "columns": ["name"], "unique": false, "method": "btree", "condition": "id > 0" } }]),
+                "Change 1: MySQL indexes can't have a WHERE condition".to_string(),
+            ),
+            (
+                json!([{ "op": "add_foreign_key", "foreign_key": { "name": "f", "columns": ["owner"], "references": { "schema": null, "table": owners, "columns": ["id"] }, "on_update": "explode", "on_delete": "cascade" } }]),
+                "Change 1: Invalid action: explode".to_string(),
+            ),
+            (
+                json!([{ "op": "add_foreign_key", "foreign_key": { "name": "f", "columns": ["owner"], "references": { "schema": null, "table": owners, "columns": ["id"] }, "on_update": "no action", "on_delete": "set default" } }]),
+                "Change 1: Invalid action: set default".to_string(),
+            ),
+            (
+                json!([{ "op": "drop_check", "name": "nope" }]),
+                "Change 1: No such check: nope".to_string(),
+            ),
+            (
+                json!([{ "op": "add_index", "index": { "name": format!("{p}gadgets_name_idx"), "columns": ["name"], "unique": false, "method": null, "condition": null } }]),
+                format!("Change 1: The index {p}gadgets_name_idx already exists"),
+            ),
+            (
+                json!([{ "op": "drop_column", "name": "note" }, { "op": "truncate_table" }]),
+                "truncate_table must be the only change".to_string(),
+            ),
+            (json!([{ "op": "explode" }]), "Change 1: Unknown op: explode".to_string()),
+        ];
+        for (changes, expected) in cases {
+            let err: String = alter(&state, &scratch, "gadgets", changes, false)
+                .await
+                .unwrap_err();
+            assert_eq!(err, expected);
+        }
+        let shape: Value = structure(&state, &scratch, "gadgets").await;
+        assert_eq!(names(&shape["columns"]), original);
+
+        let steps: Vec<alter::Step> = vec![
+            alter::Step {
+                changes: vec![1, 2],
+                prepared: true,
+                sql: format!("ALTER TABLE `{db}`.`{p}gadgets` ADD COLUMN `later` int, COMMENT = 'x'"),
+            },
+            alter::Step {
+                changes: vec![3],
+                prepared: false,
+                sql: format!("DROP TRIGGER `{db}`.`{p}missing`"),
+            },
+        ];
+        let mut conn: Conn = admin(&server, Some(db)).await;
+        let err: String = alter::run(&mut conn, &steps).await.unwrap_err().to_string();
+        assert_eq!(err, "Change 3: Trigger does not exist (changes 1, 2 already applied)");
+        let shape: Value = structure(&state, &scratch, "gadgets").await;
+        assert_eq!(names(&shape["columns"]).last().unwrap(), "later");
+    })
+    .await;
+}
+
+both!(alter_trigger_drop);
+async fn alter_trigger_drop(server: Server) {
+    with_scratch(server, GADGETS_SQL, |server, scratch| async move {
+        let state: State = connected(&server, &scratch).await;
+        let p: &str = &scratch.prefix;
+        let db: &str = &scratch.database;
+
+        let altered: Value = alter(
+            &state,
+            &scratch,
+            "gadgets",
+            json!([{ "op": "drop_trigger", "name": format!("{p}gadget_touch") }]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            altered["statements"],
+            json!([format!("DROP TRIGGER `{db}`.`{p}gadget_touch`")])
+        );
+        let shape: Value = structure(&state, &scratch, "gadgets").await;
+        assert_eq!(shape["triggers"], json!([]));
+
+        let err: String = alter(
+            &state,
+            &scratch,
+            "gadgets",
+            json!([{ "op": "drop_trigger", "name": format!("{p}gadget_touch") }]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, format!("Change 1: No such trigger: {p}gadget_touch"));
+    })
+    .await;
+}
+
+both!(alter_whole_tables);
+async fn alter_whole_tables(server: Server) {
+    with_scratch(server, "", |server, scratch| async move {
+        let state: State = connected(&server, &scratch).await;
+        let db: &str = &scratch.database;
+        let table: String = format!("`{db}`.`{}`", scratch.name("fresh"));
+
+        let altered: Value = alter(
+            &state,
+            &scratch,
+            "fresh",
+            json!([{
+                "op": "create_table",
+                "columns": [
+                    { "name": "id", "type": "int", "nullable": false, "default": null, "comment": null },
+                    { "name": "label", "type": "varchar(20)", "nullable": true, "default": "'x'", "comment": "Label" },
+                ],
+                "primary_key": ["id"],
+            }]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            altered["statements"],
+            json!([format!(
+                "CREATE TABLE {table} (\n    `id` int NOT NULL,\n    `label` varchar(20) DEFAULT 'x' COMMENT 'Label',\n    PRIMARY KEY (`id`)\n)"
+            )])
+        );
+        let shape: Value = structure(&state, &scratch, "fresh").await;
+        assert_eq!(shape["primary_key"], json!(["id"]));
+        assert_eq!(shape["columns"][1]["type"], "varchar(20)");
+        assert_eq!(shape["columns"][1]["default"], "'x'");
+        assert_eq!(shape["columns"][1]["comment"], "Label");
+
+        execute(
+            &state,
+            db,
+            None,
+            &format!("INSERT INTO {table} (id) VALUES (1), (2)"),
+            10,
+        )
+        .await
+        .unwrap();
+        let altered: Value = alter(
+            &state,
+            &scratch,
+            "fresh",
+            json!([{ "op": "truncate_table" }]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            altered["statements"],
+            json!([format!("TRUNCATE TABLE {table}")])
+        );
+        let page: Value = rows(&state, &scratch, "fresh", "id").await;
+        assert_eq!(page["total"]["count"], 0);
+
+        let altered: Value = alter(&state, &scratch, "fresh", json!([{ "op": "drop_table" }]), false)
+            .await
+            .unwrap();
+        assert_eq!(altered["statements"], json!([format!("DROP TABLE {table}")]));
+        let err: String = call(
+            &state,
+            "structure",
+            json!({ "database": db, "schema": null, "object": scratch.name("fresh") }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, format!("No such table: {db}.{}", scratch.name("fresh")));
+    })
+    .await;
+}
+
+both!(alter_read_only);
+async fn alter_read_only(server: Server) {
+    with_scratch(server, SETUP_SQL, |server, scratch| async move {
+        let state: State = State::default();
+        let mut params: Value = connect_params(&server, &scratch.database, "prefer");
+        params["read_only"] = json!(true);
+        call(&state, "connect", params).await.expect("connect");
+        let changes: Value = json!([{ "op": "drop_column", "name": "name" }]);
+
+        let err: String = alter(&state, &scratch, "items", changes.clone(), false)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "This connection is read-only");
+
+        let preview: Value = alter(&state, &scratch, "items", changes, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            preview["statements"],
+            json!([format!(
+                "ALTER TABLE `{}`.`{}`\n    DROP COLUMN `name`",
+                scratch.database,
+                scratch.name("items")
+            )])
+        );
+        let shape: Value = structure(&state, &scratch, "items").await;
+        assert_eq!(names(&shape["columns"]), ["id", "name"]);
     })
     .await;
 }

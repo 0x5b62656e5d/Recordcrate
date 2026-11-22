@@ -185,7 +185,7 @@ impl Session {
 
     pub async fn structure(&self, params: Structure) -> Result<Definition, Error> {
         match self {
-            Session::Mysql(_) => Err("MySQL table structure isn't supported yet".into()),
+            Session::Mysql(session) => session.structure(params).await,
             Session::Postgres(session) => session.structure(params).await,
             Session::Redis(_) => Err("Redis keys have no table structure".into()),
             Session::Sqlite(session) => session.structure(params).await,
@@ -194,7 +194,7 @@ impl Session {
 
     pub async fn alter(&self, params: Alter) -> Result<Altered, Error> {
         match self {
-            Session::Mysql(_) => Err("MySQL table structure isn't supported yet".into()),
+            Session::Mysql(session) => session.alter(params).await,
             Session::Postgres(session) => session.alter(params).await,
             Session::Redis(_) => Err("Redis keys have no table structure".into()),
             Session::Sqlite(session) => session.alter(params).await,
