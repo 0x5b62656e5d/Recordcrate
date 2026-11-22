@@ -62,6 +62,40 @@ struct ConnectionURLTests {
         #expect(plain.tlsMode == .disable)
     }
 
+    @Test(arguments: [("clickhouse", TLSMode.disable), ("clickhouses", .require), ("clickhouse+https", .require)])
+    func parsesClickHouse(scheme: String, mode: TLSMode) throws {
+        let url = try #require(ConnectionURL("\(scheme)://default:p%40ss@ch.example.com:8443/analytics"))
+
+        #expect(url.engine == "clickhouse")
+        #expect(url.user == "default")
+        #expect(url.password == "p@ss")
+        #expect(url.host == "ch.example.com")
+        #expect(url.port == 8443)
+        #expect(url.database == "analytics")
+        #expect(url.tlsMode == mode)
+        #expect(try #require(ConnectionURL("\(scheme)://localhost")).port == nil)
+    }
+
+    @Test func parsesWebURLsOnlyForClickHouse() throws {
+        let railway = try #require(ConnectionURL("https://user:pass@ch.up.railway.app:443/railway", engine: "clickhouse"))
+        #expect(railway.engine == "clickhouse")
+        #expect(railway.user == "user")
+        #expect(railway.password == "pass")
+        #expect(railway.host == "ch.up.railway.app")
+        #expect(railway.port == 443)
+        #expect(railway.database == "railway")
+        #expect(railway.tlsMode == .require)
+
+        let plain = try #require(ConnectionURL("http://ch.example.com", engine: "clickhouse"))
+        #expect(plain.port == 80)
+        #expect(plain.database == "")
+        #expect(plain.tlsMode == .disable)
+        #expect(try #require(ConnectionURL("https://ch.example.com/db", engine: "clickhouse")).port == 443)
+
+        #expect(ConnectionURL("https://user:pass@ch.up.railway.app:443/railway") == nil)
+        #expect(ConnectionURL("https://user:pass@ch.up.railway.app:443/railway", engine: "postgres") == nil)
+    }
+
     @Test(arguments: ["mysql", "mariadb"])
     func parsesMySQL(scheme: String) throws {
         let url = try #require(ConnectionURL("\(scheme)://ro%40ot:p%40ss%3Aw%2F0rd@db.example.com:59118/railway?ssl-mode=REQUIRED"))
@@ -139,6 +173,16 @@ struct ConnectionURLTests {
         mariadb.tls.mode = .prefer
         #expect(mariadb.url == "mariadb://railway@maria")
 
+        var clickhouse = SavedConnection(engine: "clickhouse")
+        clickhouse.host = "ch.example.com"
+        clickhouse.port = 443
+        clickhouse.user = "default"
+        clickhouse.database = "railway"
+        clickhouse.tls.mode = .verifyFull
+        #expect(clickhouse.url == "clickhouses://default@ch.example.com:443/railway")
+        clickhouse.tls.mode = .disable
+        #expect(clickhouse.url == "clickhouse://default@ch.example.com:443/railway")
+
         var sqlite = SavedConnection(engine: "sqlite")
         sqlite.path = "/Users/me/notes book.db"
         #expect(sqlite.url == "sqlite:///Users/me/notes%20book.db")
@@ -149,6 +193,8 @@ struct ConnectionURLTests {
         ("mysql://root@db.example.com:3306/shop?ssl-mode=VERIFY_CA", "mysql"),
         ("mariadb://railway@db.example.com/railway?ssl-mode=DISABLED", "mariadb"),
         ("cockroachdb://root@db.example.com:26257/defaultdb?sslmode=disable", "cockroachdb"),
+        ("clickhouse://default@ch.example.com:8123/analytics", "clickhouse"),
+        ("clickhouses://default@ch.example.com:8443/analytics", "clickhouse"),
     ])
     func roundTripsThroughSavedConnections(string: String, engine: String) throws {
         var connection = SavedConnection(engine: "sqlite")

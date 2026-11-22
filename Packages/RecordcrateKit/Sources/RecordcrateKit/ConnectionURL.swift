@@ -12,7 +12,7 @@ public nonisolated struct ConnectionURL: Equatable, Sendable {
 
     private static let mysqlModes: [TLSMode: String] = [.disable: "DISABLED", .prefer: "PREFERRED", .require: "REQUIRED", .verifyCA: "VERIFY_CA", .verifyFull: "VERIFY_IDENTITY"]
 
-    public init?(_ string: String) {
+    public init?(_ string: String, engine selected: String? = nil) {
         let string = string.trimmingCharacters(in: .whitespacesAndNewlines)
         if string.hasPrefix("/") || string.lowercased().hasPrefix("sqlite://") {
             let path = string.hasPrefix("/") ? string : String(string.dropFirst("sqlite://".count)).removingPercentEncoding ?? ""
@@ -23,6 +23,7 @@ public nonisolated struct ConnectionURL: Equatable, Sendable {
         }
 
         guard let components = URLComponents(string: string), let scheme = components.scheme?.lowercased() else { return nil }
+        var impliedPort: Int?
         switch scheme {
         case "postgres", "postgresql", "cockroachdb":
             engine = scheme == "cockroachdb" ? scheme : "postgres"
@@ -38,11 +39,20 @@ public nonisolated struct ConnectionURL: Equatable, Sendable {
             engine = "redis"
             database = Int(components.path.dropFirst()).map { "db\($0)" } ?? ""
             tlsMode = scheme == "rediss" ? .require : .disable
+        case "clickhouse", "clickhouses", "clickhouse+https":
+            engine = "clickhouse"
+            database = String(components.path.dropFirst())
+            tlsMode = scheme == "clickhouse" ? .disable : .require
+        case "http", "https" where selected == "clickhouse":
+            engine = "clickhouse"
+            database = String(components.path.dropFirst())
+            tlsMode = scheme == "https" ? .require : .disable
+            impliedPort = scheme == "https" ? 443 : 80
         default:
             return nil
         }
         host = components.host ?? ""
-        port = components.port
+        port = components.port ?? impliedPort
         user = components.user ?? ""
         password = components.password
     }
@@ -70,6 +80,9 @@ public nonisolated struct ConnectionURL: Equatable, Sendable {
         if engine == "redis" {
             components.scheme = [.disable, .prefer].contains(tlsMode) ? "redis" : "rediss"
             if database.hasPrefix("db"), let index = Int(database.dropFirst(2)) { components.path = "/\(index)" }
+        } else if engine == "clickhouse" {
+            components.scheme = tlsMode == .disable ? "clickhouse" : "clickhouses"
+            if !database.isEmpty { components.path = "/" + database }
         } else if ["mysql", "mariadb"].contains(engine) {
             components.scheme = engine
             if !database.isEmpty { components.path = "/" + database }
