@@ -50,9 +50,11 @@ pub struct Session {
 
 const DIALECT: Dialect = Dialect {
     default,
+    default_values: "DEFAULT VALUES",
     literal,
     omits_defaults: true,
     placeholder,
+    quote,
     target,
 };
 
@@ -271,7 +273,7 @@ fn browse(connection: &Connection, params: Browse) -> Result<Page, Error> {
         select,
         quote(object),
         filter,
-        order_by(&params.sort, &columns, &quote(object))?
+        order_by(&params.sort, &columns, &quote(object), quote)?
     );
     let offset: i64 = offset(&params.page)?;
     let limit: i64 = i64::from(params.limit);

@@ -89,9 +89,11 @@ const TYPES_SQL: &str = "SELECT pg_catalog.now() <> pg_catalog.statement_timesta
 
 const DIALECT: Dialect = Dialect {
     default,
+    default_values: "DEFAULT VALUES",
     literal,
     omits_defaults: false,
     placeholder,
+    quote,
     target,
 };
 
@@ -247,7 +249,7 @@ impl Session {
             select,
             table,
             filter,
-            order_by(&params.sort, &columns, &table)?
+            order_by(&params.sort, &columns, &table, quote)?
         );
         let offset: i64 = offset(&params.page)?;
         let limit: i64 = i64::from(params.limit);

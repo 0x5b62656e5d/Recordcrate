@@ -269,6 +269,7 @@ pub fn order_by(
     sort: &Option<Vec<Sort>>,
     columns: &[Column],
     table: &str,
+    quote: fn(&str) -> String,
 ) -> Result<String, Error> {
     let sort: &[Sort] = match sort {
         Some(sort) if !sort.is_empty() => sort,

@@ -1,13 +1,15 @@
 use crate::Error;
-use crate::engines::{Column, quote};
+use crate::engines::Column;
 use crate::params::Change;
 use std::collections::HashMap;
 
 pub struct Dialect {
     pub default: fn(&Column) -> String,
+    pub default_values: &'static str,
     pub literal: fn(&str, &Column, bool) -> String,
     pub omits_defaults: bool,
     pub placeholder: fn(usize, &Column, bool) -> String,
+    pub quote: fn(&str) -> String,
     pub target: fn(&Column, bool) -> String,
 }
 
@@ -150,7 +152,7 @@ fn write(
                 }
                 assigned += 1;
 
-                write.text(&format!("{} = ", quote(&column.name)));
+                write.text(&format!("{} = ", (dialect.quote)(&column.name)));
                 match value {
                     Some(value) => write.value(index, column, value, true, dialect),
                     None => write.text(&(dialect.default)(column)),
@@ -172,14 +174,14 @@ fn write(
                 })
                 .collect();
             if chosen.is_empty() {
-                write.text(&format!("INSERT INTO {} DEFAULT VALUES", table));
+                write.text(&format!("INSERT INTO {} {}", table, dialect.default_values));
 
                 return Ok(write);
             }
 
             let names: Vec<String> = chosen
                 .iter()
-                .map(|(_, column)| quote(&column.name))
+                .map(|(_, column)| (dialect.quote)(&column.name))
                 .collect();
             write.text(&format!(
                 "INSERT INTO {} ({}) VALUES (",
