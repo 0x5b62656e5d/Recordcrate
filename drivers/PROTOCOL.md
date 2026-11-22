@@ -240,6 +240,8 @@ Saves edited rows in one transaction. Either every change lands or none do.
 
 Result: `{ "statements": ["UPDATE …", "INSERT …", "DELETE …"], "affected": 3 }`. With `"preview": true`, nothing runs, `affected` is null, and `statements` shows the SQL with the values written in as literals so the user can read what will happen.
 
+MongoDB turns each change into one operation on the document whose `_id` is in `match`: `updateOne` with `$set` for an update, where null sets the field to null, `insertOne` for an insert, and `deleteOne` for a delete. A value is read as the BSON type the field already has in that document, or else the type it has in a sample of the collection, so an edited int stays an int and an edited object or array is read as JSON, Extended JSON or a mongosh literal. A field of unknown type is read as a mongosh literal when it is one, and as a string otherwise. `defaults` may only hold `_id` on an insert, which lets the server make a new ObjectId. `statements` are mongosh calls such as `db.users.updateOne({ _id: ObjectId("…") }, { $set: { name: "Ada" } })`. On a replica set or sharded cluster every change runs in one transaction; a standalone server has no transactions, so the changes run in order and an error also says what already applied, e.g. `"Change 3: … (changes 1, 2 already applied)"`.
+
 Key-value browse returns the columns `key`, `type`, `ttl` (seconds, null when the key never expires) and `value` (a short preview).
 
 Key-value databases are named `db0`, `db1`, and so on. Keys can't be sorted, so `sort` must be empty.

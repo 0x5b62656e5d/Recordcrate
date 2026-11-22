@@ -1,3 +1,4 @@
+pub mod apply;
 pub mod execute;
 pub mod literal;
 pub mod values;
@@ -5,10 +6,10 @@ pub mod values;
 use crate::Error;
 use crate::engines::queries::{CANCELLED, Queries};
 use crate::engines::{
-    Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, TlsMode, Total, offset,
-    required, tls_mode,
+    Applied, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, TlsMode, Total,
+    offset, required, tls_mode,
 };
-use crate::params::{Browse, Connect, Execute, Sort, Tls};
+use crate::params::{Apply, Browse, Connect, Execute, Sort, Tls};
 use bson::{Bson, Document, doc};
 use futures_util::TryStreamExt;
 use mongodb::error::{ErrorKind, WriteFailure};
@@ -31,6 +32,7 @@ const HIDDEN_DATABASES: [&str; 3] = ["admin", "config", "local"];
 const ID: &str = "_id";
 const NEW_ID: &str = "ObjectId()";
 const PREFER_TLS_TIMEOUT: Duration = Duration::from_secs(5);
+const SAMPLE_SIZE: i32 = 100;
 const SEPARATE_KEY: &str =
     "MongoDB needs the client certificate and its key in one PEM file; choose it for both";
 const SRV_OPTION: &str = "srv";
@@ -222,6 +224,14 @@ impl Session {
 }
 
 impl Session {
+    pub async fn apply(&self, params: Apply) -> Result<Applied, Error> {
+        if self.read_only && !params.preview {
+            return Err(READ_ONLY.into());
+        }
+
+        apply::apply(self, &params).await
+    }
+
     pub async fn execute(&self, params: Execute) -> Result<Outcome, Error> {
         self.queries.register(&params.query_id)?;
         let statement: execute::Statement = match execute::parse(&params.statement) {
@@ -415,6 +425,16 @@ pub async fn info(database: &Database, name: &str) -> Result<Document, Error> {
         Some(info) => Ok(info.clone()),
         None => Err(format!("No such collection: {}", name).into()),
     }
+}
+
+pub async fn sample(collection: &Collection<Document>) -> Result<Vec<Document>, Error> {
+    let documents: Vec<Document> = collection
+        .aggregate([doc! { "$sample": { "size": SAMPLE_SIZE } }])
+        .await?
+        .try_collect()
+        .await?;
+
+    Ok(documents)
 }
 
 pub fn is_view(info: &Document) -> bool {

@@ -216,7 +216,7 @@ impl Session {
     pub async fn apply(&self, params: Apply) -> Result<Applied, Error> {
         match self {
             Session::Clickhouse(_) => Err("ClickHouse row editing isn't supported".into()),
-            Session::Mongodb(_) => Err("MongoDB document editing isn't supported yet".into()),
+            Session::Mongodb(session) => session.apply(params).await.map_err(mongodb::clean),
             Session::Mssql(session) => session.apply(params).await,
             Session::Mysql(session) => session.apply(params).await,
             Session::Postgres(session) => session.apply(params).await,

@@ -725,3 +725,191 @@ async fn execute_cancel() {
     })
     .await;
 }
+
+async fn apply(
+    state: &State,
+    database: &str,
+    object: &str,
+    preview: bool,
+    changes: Value,
+) -> Result<Value, String> {
+    call(
+        state,
+        "apply",
+        json!({ "database": database, "schema": null, "object": object, "preview": preview, "changes": changes }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn apply_changes() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_scratch(server, |server, name| async move {
+        let client: Client = admin(&server).await;
+        let typed = client.database(&name).collection::<Document>("typed");
+        let id: ObjectId = ObjectId::parse_str("64b7f0c2a1b2c3d4e5f60718").unwrap();
+        let reference: ObjectId = ObjectId::parse_str("64b7f0c2a1b2c3d4e5f60719").unwrap();
+        typed
+            .insert_one(doc! {
+                "_id": id,
+                "i": 5,
+                "l": 7_i64,
+                "d": 1.5,
+                "dec": "2.50".parse::<bson::Decimal128>().unwrap(),
+                "b": true,
+                "dt": DateTime::from_millis(0),
+                "s": "text",
+                "o": { "a": 1, "ref": reference },
+                "arr": [1, 2],
+                "n": Bson::Null,
+                "gone": "x",
+            })
+            .await
+            .expect("seed typed");
+        let state: State = connected(&server, &name).await;
+
+        let page: Value = call(&state, "browse", browse(&name, "typed", json!({})))
+            .await
+            .expect("browse typed");
+        let object: String = column(&page, 0, "o").as_str().unwrap().replace("\"a\":1", "\"a\":2");
+        assert!(object.contains("$oid"), "{}", object);
+
+        let changes: Value = json!([
+            {
+                "op": "update",
+                "match": { "_id": "64b7f0c2a1b2c3d4e5f60718" },
+                "values": {
+                    "i": "6", "l": "8", "d": "2", "dec": "3.75", "b": "false",
+                    "dt": "2026-01-02 03:04:05+00:00", "s": "42", "o": object,
+                    "arr": "[3, { x: 'y' }]", "n": "7", "gone": null,
+                },
+                "defaults": [],
+            },
+            { "op": "insert", "match": null, "values": { "i": "9", "s": "hello" }, "defaults": ["_id"] },
+            { "op": "delete", "match": { "_id": "3" }, "values": {}, "defaults": [] },
+        ]);
+        let preview: Value = apply(&state, &name, "typed", true, json!([changes[0].clone()]))
+            .await
+            .expect("preview update");
+        assert_eq!(preview["affected"], Value::Null);
+        assert_eq!(
+            preview["statements"][0],
+            "db.typed.updateOne({ _id: ObjectId(\"64b7f0c2a1b2c3d4e5f60718\") }, { $set: { i: 6, l: NumberLong(8), d: 2.0, dec: NumberDecimal(\"3.75\"), b: false, dt: ISODate(\"2026-01-02T03:04:05Z\"), s: \"42\", o: { a: 2, ref: ObjectId(\"64b7f0c2a1b2c3d4e5f60719\") }, arr: [3, { x: \"y\" }], n: 7, gone: null } })"
+        );
+        assert_eq!(typed.find_one(doc! {}).await.unwrap().unwrap().get_i32("i").unwrap(), 5);
+
+        let inserts: Value = apply(&state, &name, "typed", true, json!([changes[1].clone()]))
+            .await
+            .expect("preview insert");
+        assert_eq!(inserts["statements"][0], "db.typed.insertOne({ i: 9, s: \"hello\" })");
+        let deletes: Value = apply(&state, &name, "people", true, json!([changes[2].clone()]))
+            .await
+            .expect("preview delete");
+        assert_eq!(deletes["statements"][0], "db.people.deleteOne({ _id: 3 })");
+
+        let applied: Value = apply(&state, &name, "typed", false, json!([changes[0].clone(), changes[1].clone()]))
+            .await
+            .expect("apply");
+        assert_eq!(applied["affected"], 2);
+        let stored: Document = typed.find_one(doc! { "_id": id }).await.unwrap().unwrap();
+        assert_eq!(stored.get("i"), Some(&Bson::Int32(6)));
+        assert_eq!(stored.get("l"), Some(&Bson::Int64(8)));
+        assert_eq!(stored.get("d"), Some(&Bson::Double(2.0)));
+        assert_eq!(stored.get("dec"), Some(&Bson::Decimal128("3.75".parse().unwrap())));
+        assert_eq!(stored.get("b"), Some(&Bson::Boolean(false)));
+        assert_eq!(stored.get("dt"), Some(&Bson::DateTime(DateTime::parse_rfc3339_str("2026-01-02T03:04:05Z").unwrap())));
+        assert_eq!(stored.get("s"), Some(&Bson::String("42".to_string())));
+        assert_eq!(stored.get("o"), Some(&Bson::Document(doc! { "a": 2, "ref": reference })));
+        assert_eq!(stored.get("arr"), Some(&Bson::Array(vec![Bson::Int32(3), Bson::Document(doc! { "x": "y" })])));
+        assert_eq!(stored.get("n"), Some(&Bson::Int32(7)));
+        assert_eq!(stored.get("gone"), Some(&Bson::Null));
+        let added: Document = typed.find_one(doc! { "s": "hello" }).await.unwrap().unwrap();
+        assert_eq!(added.get("i"), Some(&Bson::Int32(9)));
+        assert!(matches!(added.get("_id"), Some(Bson::ObjectId(_))));
+
+        apply(&state, &name, "people", false, json!([changes[2].clone()]))
+            .await
+            .expect("delete");
+        let people = client.database(&name).collection::<Document>("people");
+        assert_eq!(people.count_documents(doc! {}).await.unwrap(), 2);
+
+        let missing: String = apply(
+            &state,
+            &name,
+            "people",
+            false,
+            json!([{ "op": "update", "match": { "_id": "999" }, "values": { "name": "x" }, "defaults": [] }]),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing, "Change 1: No document has _id 999");
+
+        let invalid: String = apply(
+            &state,
+            &name,
+            "typed",
+            false,
+            json!([{ "op": "update", "match": { "_id": "64b7f0c2a1b2c3d4e5f60718" }, "values": { "i": "six" }, "defaults": [] }]),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(invalid, "Change 1: Invalid int: six");
+
+        let defaults: String = apply(
+            &state,
+            &name,
+            "typed",
+            false,
+            json!([{ "op": "insert", "match": null, "values": {}, "defaults": ["s"] }]),
+        )
+        .await
+        .unwrap_err();
+        assert!(defaults.starts_with("Change 1: MongoDB fields have no defaults"), "{}", defaults);
+
+        let duplicate: Value = json!({ "op": "insert", "match": null, "values": { "_id": "50" }, "defaults": [] });
+        let partial: String = apply(&state, &name, "people", false, json!([duplicate.clone(), duplicate]))
+            .await
+            .unwrap_err();
+        let hello: Document = client.database("admin").run_command(doc! { "hello": 1 }).await.unwrap();
+        assert!(partial.starts_with("Change 2: E11000"), "{}", partial);
+        match hello.contains_key("setName") {
+            true => assert!(!partial.contains("already applied"), "{}", partial),
+            false => assert!(partial.ends_with("(change 1 already applied)"), "{}", partial),
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn apply_read_only() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_scratch(server, |server, name| async move {
+        let state: State = State::default();
+        let mut params: Value = connect_params(&server, &name, "disable");
+        params["read_only"] = json!(true);
+        call(&state, "connect", params).await.expect("connect");
+
+        let changes: Value =
+            json!([{ "op": "delete", "match": { "_id": "1" }, "values": {}, "defaults": [] }]);
+        let preview: Value = apply(&state, &name, "people", true, changes.clone())
+            .await
+            .expect("preview");
+        assert_eq!(
+            preview["statements"],
+            json!(["db.people.deleteOne({ _id: 1 })"])
+        );
+        let refused: String = apply(&state, &name, "people", false, changes)
+            .await
+            .unwrap_err();
+        assert_eq!(refused, "This connection is read-only");
+    })
+    .await;
+}
