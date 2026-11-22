@@ -197,7 +197,7 @@ struct DriverProcessTests {
             for part in '"method":"structure"' '"object":"files"' '"schema":"public"'; do
                 case "$line" in *"$part"*) ;; *) exit 1 ;; esac
             done
-            echo '{"jsonrpc":"2.0","id":'$id',"result":{"kind":"table","comment":null,"columns":[{"name":"id","type":"text","nullable":false,"default":null,"comment":"Key"}],"primary_key":["id"],"indexes":[{"name":"files_pkey","columns":["id"],"unique":true,"primary":true,"method":"btree","condition":null}],"foreign_keys":[{"name":"files_owner_fkey","columns":["owner_id"],"references":{"schema":"public","table":"account","columns":["id"]},"on_update":"no action","on_delete":"cascade"}],"checks":[{"name":"files_size_check","expression":"size >= 0"}],"referenced_by":[{"name":"uploads_file_fkey","schema":"public","table":"uploads","columns":["file_id"],"references":["id"],"on_update":"no action","on_delete":"cascade"}],"triggers":[{"name":"touch","timing":"before","events":["update"],"enabled":true,"definition":"CREATE TRIGGER touch"}],"ddl":"CREATE TABLE files ();","size":null,"options":{"types":["text"],"index_methods":[],"actions":["cascade"],"comments":false,"sections":["primary_key","indexes"]}}}'
+            echo '{"jsonrpc":"2.0","id":'$id',"result":{"kind":"table","comment":null,"columns":[{"name":"id","type":"text","nullable":false,"default":null,"comment":"Key"}],"primary_key":["id"],"indexes":[{"name":"files_pkey","columns":["id"],"unique":true,"primary":true,"method":"btree","condition":null}],"foreign_keys":[{"name":"files_owner_fkey","columns":["owner_id"],"references":{"schema":"public","table":"account","columns":["id"]},"on_update":"no action","on_delete":"cascade"}],"checks":[{"name":"files_size_check","expression":"size >= 0"}],"referenced_by":[{"name":"uploads_file_fkey","schema":"public","table":"uploads","columns":["file_id"],"references":["id"],"on_update":"no action","on_delete":"cascade"}],"triggers":[{"name":"touch","timing":"before","events":["update"],"enabled":true,"definition":"CREATE TRIGGER touch"}],"ddl":"CREATE TABLE files ();","size":null,"options":{"types":["text"],"index_methods":[],"actions":["cascade"],"comments":false,"sections":["columns","primary_key","indexes"]}}}'
             """))
 
         let structure = try await driver.structure(database: "main", schema: "public", object: "files")
@@ -215,7 +215,7 @@ struct DriverProcessTests {
         #expect(structure.size == nil)
         #expect(structure.options.indexMethods.isEmpty)
         #expect(!structure.options.comments)
-        #expect(structure.options.sections == [.primaryKey, .indexes])
+        #expect(structure.options.sections == [.columns, .primaryKey, .indexes])
     }
 
     @Test func sendsAlterAndDecodesTheResult() async throws {

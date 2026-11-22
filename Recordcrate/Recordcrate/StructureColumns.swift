@@ -20,13 +20,13 @@ struct StructureColumns: View {
                     .onExitCommand { editor.filter = "" }
             }
             ForEach(editor.draft.columns.filter { editor.matches($0.value.name) }) { row in
-                if expanded == row.id, editor.isEditable, !row.isRemoved {
+                if expanded == row.id, editor.canEdit(.columns), !row.isRemoved {
                     card(row)
                 } else {
                     line(row)
                 }
             }
-            if editor.isEditable {
+            if editor.canEdit(.columns) {
                 Button(action: add) {
                     Label("Add column", systemImage: "plus")
                         .frame(maxWidth: .infinity, minHeight: 40)
@@ -96,7 +96,7 @@ struct StructureColumns: View {
         .padding(.vertical, 8)
         .frame(minHeight: 52)
         .container(editor.tint(row, isEdited: isEdited))
-        .tappable(editor.isEditable && !row.isRemoved) {
+        .tappable(editor.canEdit(.columns) && !row.isRemoved) {
             endEditing()
             expanded = row.id
         }

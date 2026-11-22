@@ -307,6 +307,7 @@ public nonisolated struct Structure: Decodable, Sendable {
     }
 
     public enum Section: String, Decodable, Hashable, Sendable {
+        case columns
         case primaryKey = "primary_key"
         case indexes
         case foreignKeys = "foreign_keys"
