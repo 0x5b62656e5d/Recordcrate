@@ -5,10 +5,14 @@ use serde_json::{Value, json};
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 const SERVER_NAME: &str = "db.example.test";
+
+const RESULT_HEADERS: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+    X-ClickHouse-Format: JSONCompactEachRowWithNamesAndTypes\r\n\
+    X-ClickHouse-Exception-Tag: abcdefgh\r\nConnection: close\r\n";
 
 const SETUP_SQL: &[&str] = &[
     "CREATE TABLE {db}.items (id UInt32, name String) ENGINE = MergeTree ORDER BY id",
@@ -732,4 +736,505 @@ async fn browse_types() {
         assert_eq!(page["total"], json!({ "count": 2, "exact": true }));
     })
     .await;
+}
+
+async fn execute(
+    state: &State,
+    database: &str,
+    session: Option<&str>,
+    statement: &str,
+    limit: u32,
+) -> Result<Value, String> {
+    call(
+        state,
+        "execute",
+        json!({
+            "database": database,
+            "session": session,
+            "query_id": random(),
+            "statement": statement,
+            "limit": limit,
+        }),
+    )
+    .await
+}
+
+async fn running(server: &Server, query_id: &str) -> String {
+    admin(
+        server,
+        &format!(
+            "SELECT count() FROM system.processes WHERE query_id = '{}'",
+            query_id
+        ),
+    )
+    .await
+    .expect("processes")
+    .trim()
+    .to_string()
+}
+
+#[tokio::test]
+async fn execute_statements() {
+    with_scratch(&[], |server, scratch| async move {
+        let state: State = connected(&server, &scratch).await;
+        let database: &str = &scratch.database;
+
+        let selected: Value = execute(
+            &state,
+            database,
+            None,
+            "SELECT 1 AS one, 'two' AS two, NULL AS nothing, [1, 2] AS list",
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            selected,
+            json!({
+                "columns": [
+                    { "name": "one", "type": "UInt8", "kind": "integer" },
+                    { "name": "two", "type": "String", "kind": "text" },
+                    { "name": "nothing", "type": "Nullable(Nothing)", "kind": "other" },
+                    { "name": "list", "type": "Array(UInt8)", "kind": "json" },
+                ],
+                "rows": [["1", "two", null, "[1,2]"]],
+                "affected": null,
+                "truncated": false,
+            })
+        );
+
+        let created: Value = execute(
+            &state,
+            database,
+            None,
+            "CREATE TABLE notes (id UInt32, body String) ENGINE = MergeTree ORDER BY id",
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            created,
+            json!({ "columns": [], "rows": [], "affected": null, "truncated": false })
+        );
+
+        let inserted: Value = execute(
+            &state,
+            database,
+            None,
+            "INSERT INTO notes VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(inserted["affected"], 3);
+        assert_eq!(inserted["columns"], json!([]));
+
+        let copied: Value = execute(
+            &state,
+            database,
+            None,
+            "INSERT INTO notes SELECT number + 10, 'n' FROM numbers(4)",
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(copied["affected"], 4);
+
+        let empty: Value = execute(&state, database, None, "SELECT * FROM notes WHERE 0", 10)
+            .await
+            .unwrap();
+        assert_eq!(empty["rows"], json!([]));
+        assert_eq!(empty["columns"].as_array().unwrap().len(), 2);
+
+        let shown: Value = execute(&state, database, None, "SHOW TABLES", 10)
+            .await
+            .unwrap();
+        assert_eq!(shown["rows"], json!([["notes"]]));
+
+        let missing: String = execute(&state, database, None, "SELECT * FROM missing", 10)
+            .await
+            .unwrap_err();
+        println!("missing table: {}", missing);
+        assert!(
+            missing.starts_with("Code: 60. DB::Exception:"),
+            "{}",
+            missing
+        );
+        assert!(missing.contains("missing"), "{}", missing);
+        assert!(!missing.contains("(version"), "{}", missing);
+
+        let formatted: String = execute(&state, database, None, "SELECT 1 FORMAT CSV", 10)
+            .await
+            .unwrap_err();
+        assert!(
+            formatted.contains("remove the FORMAT clause"),
+            "{}",
+            formatted
+        );
+
+        let err: String = call(
+            &state,
+            "execute",
+            json!({
+                "database": database,
+                "session": null,
+                "query_id": "x' OR 1 --",
+                "statement": "SELECT 1",
+                "limit": 10,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Invalid query_id: x' OR 1 --");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn execute_errors_mid_stream() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+    let scratch: Scratch = Scratch {
+        database: server.database.clone(),
+    };
+    let state: State = connected(&server, &scratch).await;
+    let err: String = execute(
+        &state,
+        &scratch.database,
+        None,
+        "SELECT number, repeat('x', 20000) FROM numbers(1000) \
+         WHERE throwIf(number = 500, 'boom mid-stream') = 0 SETTINGS max_block_size = 10",
+        10_000,
+    )
+    .await
+    .unwrap_err();
+    println!("mid-stream: {}", err);
+    assert!(
+        err.starts_with("Code: 395. DB::Exception: boom mid-stream"),
+        "{}",
+        err
+    );
+    assert!(!err.contains("__exception__"), "{}", err);
+    assert!(!err.contains("(version"), "{}", err);
+
+    let next: Value = execute(&state, &scratch.database, None, "SELECT 2", 10)
+        .await
+        .unwrap();
+    assert_eq!(next["rows"], json!([["2"]]));
+}
+
+#[tokio::test]
+async fn execute_truncates() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+    let scratch: Scratch = Scratch {
+        database: server.database.clone(),
+    };
+    let state: State = connected(&server, &scratch).await;
+    let query_id: String = random();
+    let started: std::time::Instant = std::time::Instant::now();
+    let result: Value = call(
+        &state,
+        "execute",
+        json!({
+            "database": scratch.database,
+            "session": "paged",
+            "query_id": query_id,
+            "statement": "SELECT number FROM system.numbers",
+            "limit": 5,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        started.elapsed().as_secs() < 10,
+        "took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(result["truncated"], true);
+    assert_eq!(result["rows"], json!([["0"], ["1"], ["2"], ["3"], ["4"]]));
+    assert_eq!(running(&server, &query_id).await, "0");
+
+    let next: Value = execute(&state, &scratch.database, Some("paged"), "SELECT 1", 10)
+        .await
+        .unwrap();
+    assert_eq!(next["rows"], json!([["1"]]));
+    assert_eq!(next["truncated"], false);
+
+    let exact: Value = execute(
+        &state,
+        &scratch.database,
+        None,
+        "SELECT number FROM numbers(5)",
+        5,
+    )
+    .await
+    .unwrap();
+    assert_eq!(exact["truncated"], false);
+    assert_eq!(exact["rows"].as_array().unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn execute_sessions() {
+    with_scratch(&[], |server, scratch| async move {
+        let state: State = connected(&server, &scratch).await;
+        let database: &str = &scratch.database;
+        execute(
+            &state,
+            database,
+            Some("a"),
+            "CREATE TEMPORARY TABLE scratchpad (x UInt8)",
+            10,
+        )
+        .await
+        .unwrap();
+        execute(
+            &state,
+            database,
+            Some("a"),
+            "INSERT INTO scratchpad VALUES (1), (2)",
+            10,
+        )
+        .await
+        .unwrap();
+
+        let mine: Value = execute(
+            &state,
+            database,
+            Some("a"),
+            "SELECT count() FROM scratchpad",
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(mine["rows"], json!([["2"]]));
+
+        for session in [Some("b"), None] {
+            let err: String = execute(&state, database, session, "SELECT * FROM scratchpad", 10)
+                .await
+                .unwrap_err();
+            assert!(err.starts_with("Code: 60."), "{:?}: {}", session, err);
+        }
+
+        let together = futures_util::future::join_all((0..4).map(|index| {
+            let state: State = Arc::clone(&state);
+            let database: String = database.to_string();
+            async move {
+                execute(
+                    &state,
+                    &database,
+                    Some("a"),
+                    &format!(
+                        "SELECT {} FROM scratchpad LIMIT 1 SETTINGS max_block_size = 1",
+                        index
+                    ),
+                    10,
+                )
+                .await
+            }
+        }))
+        .await;
+        for result in together {
+            result.expect("statements in one session take turns");
+        }
+
+        let ended: Value = call(&state, "end_session", json!({ "session": "a" }))
+            .await
+            .unwrap();
+        assert_eq!(ended, json!({}));
+        let err: String = execute(&state, database, Some("a"), "SELECT * FROM scratchpad", 10)
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("Code: 60."), "{}", err);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn execute_cancel() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+    let scratch: Scratch = Scratch {
+        database: server.database.clone(),
+    };
+    let state: State = connected(&server, &scratch).await;
+    let database: String = scratch.database.clone();
+    let query_id: String = random();
+    let slow = tokio::spawn({
+        let state: State = Arc::clone(&state);
+        let query_id: String = query_id.clone();
+        async move {
+            call(
+                &state,
+                "execute",
+                json!({
+                    "database": database,
+                    "session": "slow",
+                    "query_id": query_id,
+                    "statement": "SELECT sleepEachRow(1) FROM numbers(30) SETTINGS max_block_size = 1",
+                    "limit": 100,
+                }),
+            )
+            .await
+        }
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert_eq!(running(&server, &query_id).await, "1");
+    let started: std::time::Instant = std::time::Instant::now();
+    let cancelled: Value = call(&state, "cancel", json!({ "query_id": query_id }))
+        .await
+        .unwrap();
+    assert_eq!(cancelled, json!({}));
+    let err: String = slow.await.unwrap().unwrap_err();
+    assert_eq!(err, "Query cancelled");
+    assert!(
+        started.elapsed().as_secs() < 5,
+        "took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(running(&server, &query_id).await, "0");
+
+    let next: Value = execute(&state, &scratch.database, Some("slow"), "SELECT 1", 10)
+        .await
+        .unwrap();
+    assert_eq!(next["rows"], json!([["1"]]));
+
+    let again: Value = call(&state, "cancel", json!({ "query_id": query_id }))
+        .await
+        .unwrap();
+    assert_eq!(again, json!({}));
+}
+
+async fn fake(replies: Vec<(&'static str, String)>) -> u16 {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port: u16 = listener.local_addr().expect("local address").port();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _): (TcpStream, _) = match listener.accept().await {
+                Ok(accepted) => accepted,
+                Err(_) => return,
+            };
+            let mut request: Vec<u8> = Vec::new();
+            let mut buffer: [u8; 4096] = [0; 4096];
+            let body: String = loop {
+                let read: usize = stream.read(&mut buffer).await.unwrap_or_default();
+                if read == 0 {
+                    break String::new();
+                }
+                request.extend_from_slice(&buffer[..read]);
+                let text: String = String::from_utf8_lossy(&request).into_owned();
+                let (head, body) = match text.split_once("\r\n\r\n") {
+                    Some(parts) => parts,
+                    None => continue,
+                };
+                let length: usize = head
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|value| value.trim().parse::<usize>().unwrap_or_default())
+                    })
+                    .unwrap_or_default();
+                if body.len() >= length {
+                    break body.to_string();
+                }
+            };
+            let reply: String = replies
+                .iter()
+                .find(|(needle, _)| body.contains(needle))
+                .map(|(_, reply)| reply.clone())
+                .unwrap_or_else(|| format!("{}\r\n", RESULT_HEADERS));
+            stream.write_all(reply.as_bytes()).await.ok();
+            stream.shutdown().await.ok();
+        }
+    });
+
+    port
+}
+
+#[tokio::test]
+async fn result_stream_errors() {
+    let names: &str = "[\"n\"]\n[\"UInt64\"]\n[0]\n[1]\n[2]\n";
+    let port: u16 = fake(vec![
+        (
+            "version()",
+            format!(
+                "{}\r\n[\"version()\", \"currentDatabase()\"]\n[\"String\", \"String\"]\n[\"26.9.1.1\", \"fake\"]\n",
+                RESULT_HEADERS
+            ),
+        ),
+        (
+            "framed",
+            format!(
+                "{}\r\n{}[3]\n\r\n__exception__\r\nabcdefgh\r\nCode: 395. DB::Exception: boom framed. (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO) (version 26.9.1.1 (official build))\n104 abcdefgh\r\n__exception__\r\n",
+                RESULT_HEADERS, names
+            ),
+        ),
+        (
+            "legacy",
+            format!(
+                "{}\r\n{}Code: 241. DB::Exception: boom legacy. (MEMORY_LIMIT_EXCEEDED) (version 23.8.1.1)\nStack trace:\n0. foo\n",
+                RESULT_HEADERS, names
+            ),
+        ),
+        (
+            "broken",
+            format!("{}Content-Length: 1000\r\n\r\n{}", RESULT_HEADERS, names),
+        ),
+        (
+            "failed",
+            "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\nCode: 60. DB::Exception: Table fake.t doesn't exist. (UNKNOWN_TABLE) (version 26.9.1.1 (official build))\n".to_string(),
+        ),
+    ])
+    .await;
+
+    let state: State = State::default();
+    let connected: Value = call(
+        &state,
+        "connect",
+        json!({ "engine": "clickhouse", "host": "127.0.0.1", "port": port, "user": "u", "password": "p" }),
+    )
+    .await
+    .expect("connect to the fake server");
+    assert_eq!(
+        connected,
+        json!({ "server": "ClickHouse 26.9.1.1", "database": "fake" })
+    );
+
+    for (statement, expected) in [
+        (
+            "SELECT 'framed'",
+            "Code: 395. DB::Exception: boom framed. (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO)",
+        ),
+        (
+            "SELECT 'legacy'",
+            "Code: 241. DB::Exception: boom legacy. (MEMORY_LIMIT_EXCEEDED)",
+        ),
+        (
+            "SELECT 'failed'",
+            "Code: 60. DB::Exception: Table fake.t doesn't exist. (UNKNOWN_TABLE)",
+        ),
+    ] {
+        let err: String = execute(&state, "fake", None, statement, 100)
+            .await
+            .unwrap_err();
+        assert_eq!(err, expected);
+    }
+
+    let err: String = execute(&state, "fake", None, "SELECT 'broken'", 100)
+        .await
+        .unwrap_err();
+    println!("broken: {}", err);
+    assert!(
+        err.starts_with("ClickHouse stopped sending results: "),
+        "{}",
+        err
+    );
 }

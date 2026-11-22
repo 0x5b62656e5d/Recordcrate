@@ -8,6 +8,7 @@ pub const FORMAT: &str = "JSONCompactEachRowWithNamesAndTypes";
 const EXCEPTION_MARKER: &[u8] = b"__exception__";
 const FORMAT_CLAUSE: &str = "Recordcrate reads ClickHouse results as JSONCompactEachRowWithNamesAndTypes; remove the FORMAT clause";
 const MAX_ERROR_BYTES: usize = 1 << 20;
+const MAX_ERROR_LINES: usize = 20;
 const STACK_TRACE: &str = "Stack trace:";
 const VERSION_SUFFIX: &str = " (version ";
 
@@ -184,12 +185,18 @@ impl Reader {
 pub async fn failure(response: Response) -> Error {
     let status: String = response.status().to_string();
     let mut reader: Reader = Reader::new(response);
-    let body: String = reader.rest().await;
-    if body.trim().is_empty() {
-        return format!("ClickHouse answered {}", status).into();
+    let mut body: Vec<String> = Vec::new();
+    loop {
+        match reader.line().await {
+            Ok(Some(line)) if body.len() < MAX_ERROR_LINES => {
+                body.push(String::from_utf8_lossy(&line).into_owned())
+            }
+            Ok(Some(_)) => {}
+            Ok(None) if body.is_empty() => return format!("ClickHouse answered {}", status).into(),
+            Ok(None) => return clean(&body.join("\n")).into(),
+            Err(err) => return err,
+        }
     }
-
-    clean(&body).into()
 }
 
 pub fn clean(text: &str) -> String {

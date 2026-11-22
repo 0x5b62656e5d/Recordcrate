@@ -232,7 +232,7 @@ impl Session {
         }
 
         match self {
-            Session::Clickhouse(_) => Err("ClickHouse statements aren't supported yet".into()),
+            Session::Clickhouse(session) => session.execute(params).await,
             Session::Mysql(session) => session.execute(params).await,
             Session::Postgres(session) => session.execute(params).await,
             Session::Redis(session) => session.execute(params).await.map_err(redis::clean),
@@ -242,7 +242,7 @@ impl Session {
 
     pub async fn cancel(&self, params: Cancel) -> Result<(), Error> {
         match self {
-            Session::Clickhouse(_) => Err("ClickHouse statements aren't supported yet".into()),
+            Session::Clickhouse(session) => session.cancel(&params.query_id).await,
             Session::Mysql(session) => session.cancel(&params.query_id).await,
             Session::Postgres(session) => session.cancel(&params.query_id).await,
             Session::Redis(_) => Err("Redis can't cancel commands".into()),
@@ -258,7 +258,8 @@ impl Session {
         match self {
             Session::Mysql(session) => session.end_session(&params.session).await,
             Session::Postgres(session) => session.end_session(&params.session).await,
-            Session::Clickhouse(_) | Session::Redis(_) | Session::Sqlite(_) => {}
+            Session::Clickhouse(session) => session.end_session(&params.session).await,
+            Session::Redis(_) | Session::Sqlite(_) => {}
         }
     }
 }

@@ -139,7 +139,7 @@ async fn describe() {
                     "tls": true,
                     "schemas": false,
                     "dialect": "clickhouse",
-                    "features": ["browse"],
+                    "features": ["browse", "execute", "cancel", "sessions"],
                 },
             ]
         })

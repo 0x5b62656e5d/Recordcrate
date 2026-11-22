@@ -1,28 +1,34 @@
 pub mod http;
 
 use crate::Error;
-use crate::engines::clickhouse::http::{FORMAT, Reader};
+use crate::engines::clickhouse::http::{FORMAT, Header, Reader};
+use crate::engines::queries::{CANCELLED, Queries};
 use crate::engines::structure::{self, Field};
 use crate::engines::{
-    Column, Connected, Editing, Named, Object, Page, TlsMode, Total, offset, order_by, required,
-    tls, tls_mode, where_clause,
+    Column, Connected, Editing, Named, Object, Outcome, Page, TlsMode, Total, keyword, offset,
+    order_by, required, tls, tls_mode, where_clause,
 };
-use crate::params::{Browse, Connect, Objects};
+use crate::params::{Browse, Connect, Execute, Objects};
 use reqwest::{Client, ClientBuilder, Response, Url};
+use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::{Mutex, MutexGuard, Notify};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_PORT: u16 = 8123;
 const DEFAULT_USER: &str = "default";
 const EXACT_COUNT_THRESHOLD: u64 = 1_000_000;
+const MAX_QUERY_ID: usize = 128;
 const INTEGER_TYPES: [&str; 12] = [
     "Int8", "Int16", "Int32", "Int64", "Int128", "Int256", "UInt8", "UInt16", "UInt32", "UInt64",
     "UInt128", "UInt256",
 ];
 const READ_ONLY_SETTING: (&str, &str) = ("readonly", "2");
+const SESSION_TIMEOUT: &str = "3600";
 const SETTINGS: [(&str, &str); 4] = [
     ("cancel_http_readonly_queries_on_client_close", "1"),
     ("default_format", FORMAT),
@@ -74,8 +80,15 @@ pub struct Session {
     pub database: String,
     pub endpoint: Url,
     pub password: String,
+    pub queries: Queries<Arc<Notify>>,
     pub read_only: bool,
+    pub sessions: Mutex<HashMap<String, Arc<Slot>>>,
     pub user: String,
+}
+
+pub struct Slot {
+    pub id: String,
+    pub turn: Mutex<()>,
 }
 
 pub struct Request<'a> {
@@ -136,7 +149,9 @@ impl Session {
             database: requested.clone(),
             endpoint: endpoint(scheme, &address, port)?,
             password: params.password.clone().unwrap_or_default(),
+            queries: Queries::default(),
             read_only: params.read_only,
+            sessions: Mutex::new(HashMap::new()),
             user,
         };
 
@@ -265,6 +280,135 @@ impl Session {
         })
     }
 
+    pub async fn execute(&self, params: Execute) -> Result<Outcome, Error> {
+        checked(&params.query_id)?;
+        self.queries.register(&params.query_id)?;
+        let slot: Option<Arc<Slot>> = match params.session.as_deref() {
+            Some(session) => Some(self.slot(session).await),
+            None => None,
+        };
+        let _turn: Option<MutexGuard<'_, ()>> = match &slot {
+            Some(slot) => Some(slot.turn.lock().await),
+            None => None,
+        };
+
+        let notify: Arc<Notify> = Arc::new(Notify::new());
+        let outcome: Result<Outcome, Error> =
+            match self.queries.start(&params.query_id, Arc::clone(&notify)) {
+                Ok(()) => tokio::select! {
+                    outcome = self.run(&params, slot.as_deref()) => outcome,
+                    _ = notify.notified() => {
+                        self.kill(&params.query_id).await;
+
+                        Err(CANCELLED.into())
+                    }
+                },
+                Err(err) => Err(err),
+            };
+
+        self.queries.finish(&params.query_id, outcome)
+    }
+
+    pub async fn cancel(&self, query_id: &str) -> Result<(), Error> {
+        if self
+            .queries
+            .cancel(query_id, |notify| notify.notify_one())
+            .is_some()
+        {
+            log::info!("Cancelling query {}", query_id);
+        }
+
+        Ok(())
+    }
+
+    pub async fn end_session(&self, session: &str) {
+        if self.sessions.lock().await.remove(session).is_some() {
+            log::info!("Forgot session {}", session);
+        }
+    }
+
+    async fn run(&self, params: &Execute, slot: Option<&Slot>) -> Result<Outcome, Error> {
+        let mut reader: Reader = self
+            .open(Request {
+                database: &params.database,
+                parameters: &[],
+                query_id: &params.query_id,
+                session: slot.map(|slot| slot.id.as_str()),
+                sql: &params.statement,
+            })
+            .await?;
+        let affected: Option<u64> = if keyword(&params.statement) == "INSERT" {
+            reader.written
+        } else {
+            None
+        };
+        let header: Header = match reader.header().await? {
+            Some(header) => header,
+            None => {
+                return Ok(Outcome {
+                    affected,
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    truncated: false,
+                });
+            }
+        };
+
+        let columns: Vec<Column> = header
+            .names
+            .into_iter()
+            .zip(header.types)
+            .map(|(name, r#type)| Column {
+                editing: None,
+                kind: kind(&r#type).to_string(),
+                name,
+                r#type,
+            })
+            .collect();
+        let limit: usize = params.limit as usize;
+        let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+        let mut truncated: bool = false;
+        while let Some(row) = reader.row().await? {
+            if rows.len() == limit {
+                truncated = true;
+
+                break;
+            }
+            rows.push(row);
+        }
+        if truncated {
+            drop(reader);
+            self.kill(&params.query_id).await;
+        }
+
+        Ok(Outcome {
+            affected,
+            columns,
+            rows,
+            truncated,
+        })
+    }
+
+    async fn kill(&self, query_id: &str) {
+        let sql: String = format!("KILL QUERY WHERE query_id = {} SYNC", literal(query_id));
+        match self.rows(&self.database, &sql, &[]).await {
+            Ok(_) => log::debug!("Stopped query {}", query_id),
+            Err(err) => log::warn!("Could not stop query {}: {}", query_id, err),
+        }
+    }
+
+    async fn slot(&self, session: &str) -> Arc<Slot> {
+        let mut sessions = self.sessions.lock().await;
+        let slot: &Arc<Slot> = sessions.entry(session.to_string()).or_insert_with(|| {
+            Arc::new(Slot {
+                id: generated(),
+                turn: Mutex::new(()),
+            })
+        });
+
+        Arc::clone(slot)
+    }
+
     pub async fn table(&self, database: &str, object: &str) -> Result<Table, Error> {
         let rows: Vec<Vec<Option<String>>> = self
             .rows(
@@ -350,6 +494,10 @@ impl Session {
             if self.read_only {
                 pairs.append_pair(READ_ONLY_SETTING.0, READ_ONLY_SETTING.1);
             }
+            if let Some(session) = request.session {
+                pairs.append_pair("session_id", session);
+                pairs.append_pair("session_timeout", SESSION_TIMEOUT);
+            }
             for (name, value) in request.parameters {
                 pairs.append_pair(&format!("param_{}", name), &escaped(value));
             }
@@ -391,6 +539,19 @@ async fn resolve(host: &str, port: u16) -> Result<SocketAddr, Error> {
     addresses
         .next()
         .ok_or_else(|| format!("Could not resolve {}", host).into())
+}
+
+fn checked(query_id: &str) -> Result<(), Error> {
+    let valid: bool = !query_id.is_empty()
+        && query_id.len() <= MAX_QUERY_ID
+        && query_id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || "-_".contains(character));
+    if !valid {
+        return Err(format!("Invalid query_id: {}", query_id).into());
+    }
+
+    Ok(())
 }
 
 fn generated() -> String {

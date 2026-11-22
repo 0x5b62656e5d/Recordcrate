@@ -164,7 +164,7 @@ fn describe() -> Value {
                 "schemas": false,
                 "types": clickhouse::TYPES,
                 "dialect": "clickhouse",
-                "features": ["browse"],
+                "features": ["browse", "execute", "cancel", "sessions"],
             },
         ]
     })
