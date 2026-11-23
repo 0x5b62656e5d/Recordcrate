@@ -14,13 +14,12 @@ use crate::engines::{
 use crate::params::{Alter, Apply, Browse, Connect, Execute, Structure};
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::{
-    Connection, InterruptHandle, OpenFlags, Row, Rows, Statement, Transaction, params,
-    params_from_iter,
+    Connection, InterruptHandle, OpenFlags, Rows, Statement, Transaction, params_from_iter,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-const COUNTED_COMMANDS: [&str; 5] = ["DELETE", "INSERT", "REPLACE", "UPDATE", "WITH"];
+pub const COUNTED_COMMANDS: [&str; 5] = ["DELETE", "INSERT", "REPLACE", "UPDATE", "WITH"];
 const DATABASE: &str = "main";
 
 const OBJECTS_SQL: &str = r"SELECT name, type FROM sqlite_schema
@@ -57,6 +56,15 @@ const DIALECT: Dialect = Dialect {
     quote,
     target,
 };
+
+pub struct Listing {
+    pub columns: Vec<Column>,
+    pub count: String,
+    pub limit: u32,
+    pub offset: i64,
+    pub primary_key: Vec<String>,
+    pub select: String,
+}
 
 struct Table {
     columns: Vec<Column>,
@@ -188,7 +196,7 @@ fn open(path: &str, read_only: bool) -> Result<Connection, Error> {
     Ok(connection)
 }
 
-fn objects(connection: &Connection) -> Result<Vec<Object>, Error> {
+pub fn objects(connection: &Connection) -> Result<Vec<Object>, Error> {
     let mut statement = connection.prepare(OBJECTS_SQL)?;
     let objects: Vec<Object> = statement
         .query_map([], |row| {
@@ -255,7 +263,7 @@ fn table(connection: &Connection, object: &str) -> Result<Table, Error> {
     })
 }
 
-fn browse(connection: &Connection, params: Browse) -> Result<Page, Error> {
+pub fn listing(connection: &Connection, params: &Browse) -> Result<Listing, Error> {
     let object: &str = required(&params.object, "object")?;
     let Table {
         columns,
@@ -268,45 +276,72 @@ fn browse(connection: &Connection, params: Browse) -> Result<Page, Error> {
         .collect::<Vec<String>>()
         .join(", ");
     let filter: String = where_clause(&params.filter);
-    let sql: String = format!(
-        "SELECT {} FROM {}{}{} LIMIT ?1 OFFSET ?2",
-        select,
-        quote(object),
-        filter,
-        order_by(&params.sort, &columns, &quote(object), quote)?
-    );
-    let offset: i64 = offset(&params.page)?;
-    let limit: i64 = i64::from(params.limit);
+    let order: String = order_by(&params.sort, &columns, &quote(object), quote)?;
 
-    let mut statement = connection.prepare(&sql).map_err(message)?;
-    let mut rows: Vec<Vec<Option<String>>> = statement
-        .query_map(params![limit + 1, offset], |row| cells(row, &columns))?
-        .collect::<Result<Vec<Vec<Option<String>>>, rusqlite::Error>>()?;
-    let next_page: Option<String> = if rows.len() > params.limit as usize {
-        Some((offset + limit).to_string())
-    } else {
-        None
-    };
-    rows.truncate(params.limit as usize);
-
-    let count: i64 = connection
-        .query_row(
-            &format!("SELECT count(*) FROM {}{}", quote(object), filter),
-            [],
-            |row| row.get(0),
-        )
-        .map_err(message)?;
-
-    Ok(Page {
+    Ok(Listing {
+        count: format!("SELECT count(*) FROM {}{}", quote(object), filter),
+        limit: params.limit,
+        offset: offset(&params.page)?,
+        select: format!(
+            "SELECT {} FROM {}{}{} LIMIT ?1 OFFSET ?2",
+            select,
+            quote(object),
+            filter,
+            order
+        ),
         columns,
-        next_page,
         primary_key,
-        rows,
-        total: Some(Total { count, exact: true }),
     })
 }
 
-fn apply(connection: &Connection, params: Apply) -> Result<Applied, Error> {
+impl Listing {
+    pub fn arguments(&self) -> Vec<Value> {
+        vec![
+            Value::Integer(i64::from(self.limit) + 1),
+            Value::Integer(self.offset),
+        ]
+    }
+
+    pub fn page(self, rows: Vec<Vec<Value>>, count: i64) -> Page {
+        let limit: usize = self.limit as usize;
+        let next_page: Option<String> = if rows.len() > limit {
+            Some((self.offset + i64::from(self.limit)).to_string())
+        } else {
+            None
+        };
+        let rows: Vec<Vec<Option<String>>> = rows
+            .iter()
+            .take(limit)
+            .map(|row| cells(row, &self.columns))
+            .collect();
+
+        Page {
+            columns: self.columns,
+            next_page,
+            primary_key: self.primary_key,
+            rows,
+            total: Some(Total { count, exact: true }),
+        }
+    }
+}
+
+fn browse(connection: &Connection, params: Browse) -> Result<Page, Error> {
+    let listing: Listing = listing(connection, &params)?;
+    let mut statement: Statement = connection.prepare(&listing.select).map_err(message)?;
+    let width: usize = statement.column_count();
+    let rows: Vec<Vec<Value>> = statement
+        .query_map(params_from_iter(listing.arguments()), |row| {
+            (0..width).map(|index| row.get(index)).collect()
+        })?
+        .collect::<Result<Vec<Vec<Value>>, rusqlite::Error>>()?;
+    let count: i64 = connection
+        .query_row(&listing.count, [], |row| row.get(0))
+        .map_err(message)?;
+
+    Ok(listing.page(rows, count))
+}
+
+pub fn writes(connection: &Connection, params: &Apply) -> Result<(Vec<Column>, Vec<Write>), Error> {
     let object: &str = required(&params.object, "object")?;
     let Table {
         columns,
@@ -319,6 +354,20 @@ fn apply(connection: &Connection, params: Apply) -> Result<Applied, Error> {
         &params.changes,
         &DIALECT,
     )?;
+
+    Ok((columns, writes))
+}
+
+pub fn arguments(write: &Write, columns: &[Column]) -> Vec<Value> {
+    write
+        .parameters
+        .iter()
+        .map(|parameter| bound(&parameter.value, &columns[parameter.column]))
+        .collect()
+}
+
+fn apply(connection: &Connection, params: Apply) -> Result<Applied, Error> {
+    let (columns, writes): (Vec<Column>, Vec<Write>) = writes(connection, &params)?;
     let statements: Vec<String> = writes.iter().map(|write| write.preview.clone()).collect();
     if params.preview {
         return Ok(Applied {
@@ -331,13 +380,8 @@ fn apply(connection: &Connection, params: Apply) -> Result<Applied, Error> {
     let mut affected: u64 = 0;
     for (index, write) in writes.iter().enumerate() {
         let number: usize = index + 1;
-        let values: Vec<Value> = write
-            .parameters
-            .iter()
-            .map(|parameter| bound(&parameter.value, &columns[parameter.column]))
-            .collect();
         let count: usize = transaction
-            .execute(&write.sql, params_from_iter(values))
+            .execute(&write.sql, params_from_iter(arguments(write, &columns)))
             .map_err(|err| format!("Change {}: {}", number, message(err)))?;
         if write.checked && count != 1 {
             return Err(format!("Change {} matched {} rows", number, count).into());
@@ -345,7 +389,11 @@ fn apply(connection: &Connection, params: Apply) -> Result<Applied, Error> {
         affected += count as u64;
     }
     transaction.commit()?;
-    log::info!("Applied {} changes to {}", writes.len(), object);
+    log::info!(
+        "Applied {} changes to {}",
+        writes.len(),
+        params.object.as_deref().unwrap_or_default()
+    );
 
     Ok(Applied {
         affected: Some(affected),
@@ -414,7 +462,10 @@ fn execute(connection: &Connection, params: &Execute) -> Result<Outcome, Error> 
 
             break;
         }
-        rows.push(cells(row, &columns)?);
+        let values: Vec<Value> = (0..columns.len())
+            .map(|index| row.get(index))
+            .collect::<Result<Vec<Value>, rusqlite::Error>>()?;
+        rows.push(cells(&values, &columns));
     }
     drop(results);
 
@@ -433,11 +484,10 @@ fn execute(connection: &Connection, params: &Execute) -> Result<Outcome, Error> 
     })
 }
 
-fn cells(row: &Row, columns: &[Column]) -> Result<Vec<Option<String>>, rusqlite::Error> {
-    columns
-        .iter()
-        .enumerate()
-        .map(|(index, column)| Ok(render(row.get_ref(index)?, column.kind == "boolean")))
+pub fn cells(row: &[Value], columns: &[Column]) -> Vec<Option<String>> {
+    row.iter()
+        .zip(columns)
+        .map(|(value, column)| render(ValueRef::from(value), column.kind == "boolean"))
         .collect()
 }
 
@@ -462,7 +512,7 @@ fn message(err: rusqlite::Error) -> Error {
     }
 }
 
-fn kind(declared: &str) -> &'static str {
+pub fn kind(declared: &str) -> &'static str {
     let name: String = declared.to_uppercase();
     let has = |part: &str| name.contains(part);
 
