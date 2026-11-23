@@ -425,7 +425,7 @@ struct Editing: Identifiable {
 
             let connected = try await process.connect(connection.connectParams(password: password, tunnelPort: tunnelPort))
             servers[id] = connected.server
-            current = DatabaseRef(connection: id, database: connected.database)
+            if current == nil { current = DatabaseRef(connection: id, database: connected.database) }
             databases[id] = try await process.databases()
         } catch {
             guard processes[id] === process else { return }
