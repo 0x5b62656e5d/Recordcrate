@@ -60,7 +60,7 @@ struct ConnectionSheet: View {
 
     private var isComplete: Bool {
         (engine?.fields ?? []).filter(\.required).allSatisfy { field in
-            (field.kind == .secret ? secrets[field.id] : draft.fields[field.id])?.isEmpty == false
+            (field.kind == .secret ? secrets[field.id] : field.id == "database" ? draft.database : draft.fields[field.id])?.isEmpty == false
         }
     }
 
@@ -192,14 +192,14 @@ struct ConnectionSheet: View {
         } else if let engine, engine.connection == .fields {
             ForEach(engine.fields) { field in
                 switch field.kind {
+                case .text where field.id == "database":
+                    database
                 case .text:
                     TextField(field.label, text: $draft.fields[field.id].orEmpty, prompt: field.placeholder.map { Text($0) })
                 case .secret:
                     SecureField(field.label, text: $secrets[field.id].orEmpty, prompt: field.placeholder.map { Text($0) })
                 }
             }
-
-            database
         } else {
             LabeledContent("Host") {
                 HStack {
