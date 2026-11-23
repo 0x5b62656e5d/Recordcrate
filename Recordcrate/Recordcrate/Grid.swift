@@ -359,13 +359,13 @@ struct Grid: NSViewRepresentable {
         }
 
         private func rebuild(_ table: NSTableView) {
-            table.tableColumns.forEach(table.removeTableColumn)
-            table.reloadData()
-
             let number = NSTableColumn(identifier: Self.number)
             number.title = ""
             number.resizingMask = []
+            let stale: [NSTableColumn] = table.tableColumns
             table.addTableColumn(number)
+            stale.forEach(table.removeTableColumn)
+            table.reloadData()
 
             for (index, column) in columns.enumerated() {
                 let header = NSMutableAttributedString(string: column.name, attributes: [.foregroundColor: NSColor.labelColor])
