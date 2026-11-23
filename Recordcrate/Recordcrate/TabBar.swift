@@ -46,6 +46,7 @@ private struct TabItem: View {
                 .fontWeight(isActive ? .semibold : nil)
                 .foregroundStyle(isActive ? .primary : .secondary)
                 .lineLimit(1)
+                .layoutPriority(1)
             if tab.pending > 0 {
                 Circle()
                     .fill(.secondary)
@@ -66,7 +67,6 @@ private struct TabItem: View {
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
                     .background(.quaternary, in: .rect(cornerRadius: 4))
-                    .fixedSize()
             }
             Spacer(minLength: 0)
             Button("Close Tab", systemImage: "xmark") { workspace.close(tab.id) }
