@@ -107,6 +107,7 @@ struct ConnectionURLTests {
 
         #expect(ConnectionURL("https://user:pass@ch.up.railway.app:443/railway") == nil)
         #expect(ConnectionURL("https://user:pass@ch.up.railway.app:443/railway", engine: "postgres") == nil)
+        #expect(ConnectionURL("http://ch.example.com", engine: "postgres") == nil)
     }
 
     @Test(arguments: ["mysql", "mariadb"])

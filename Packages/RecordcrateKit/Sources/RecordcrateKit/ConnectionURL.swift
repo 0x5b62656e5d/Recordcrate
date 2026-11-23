@@ -66,7 +66,7 @@ public nonisolated struct ConnectionURL: Equatable, Sendable {
             let items = components.queryItems ?? []
             let value = { (name: String) in items.first { $0.name.lowercased() == name.lowercased() }?.value }
             tlsMode = Self.sqlServerMode(encrypt: value("encrypt"), trust: value("trustServerCertificate"))
-        case "http", "https" where selected == "clickhouse":
+        case "http" where selected == "clickhouse", "https" where selected == "clickhouse":
             engine = "clickhouse"
             database = String(components.path.dropFirst())
             tlsMode = scheme == "https" ? .require : .disable
