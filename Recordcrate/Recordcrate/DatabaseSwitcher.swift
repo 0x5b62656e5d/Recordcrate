@@ -15,14 +15,30 @@ struct DatabaseSwitcher: View {
                 }
             }
         } label: {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(workspace.target == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tint))
-                    .frame(width: 7, height: 7)
-                Text(title)
+            HStack(spacing: 7) {
+                if let connection = target?.connection {
+                    EngineIcon(engine: connection.engine)
+                        .frame(width: 14, height: 14)
+                    Text(connection.name)
+                        .fontWeight(.medium)
+                    Image(systemName: "chevron.compact.right")
+                        .imageScale(.small)
+                        .foregroundStyle(.tertiary)
+                    Text(target?.database ?? "")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("No Database")
+                        .foregroundStyle(.secondary)
+                }
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.tertiary)
             }
+            .padding(.horizontal, 6)
         }
-        .menuIndicator(.visible)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
         .disabled(workspace.target == nil)
     }
 
@@ -31,8 +47,8 @@ struct DatabaseSwitcher: View {
         return workspace.activeQuery.map { $0.id.connection == connection.id } ?? true
     }
 
-    private var title: String {
-        guard let target = workspace.target, let connection = workspace.connection(target.connection) else { return "No Database" }
-        return "\(connection.name) · \(target.database)"
+    private var target: (connection: SavedConnection, database: String)? {
+        guard let target = workspace.target, let connection = workspace.connection(target.connection) else { return nil }
+        return (connection, target.database)
     }
 }
