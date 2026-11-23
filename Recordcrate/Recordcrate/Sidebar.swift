@@ -40,6 +40,12 @@ struct Sidebar: View {
                 Label {
                     HStack {
                         Text(connection.name).bold()
+                        if workspace.databases[connection.id] != nil {
+                            Circle()
+                                .fill(.green)
+                                .frame(width: 6, height: 6)
+                                .help("Connected")
+                        }
                         if connection.safeMode == .readOnly {
                             Image(systemName: "lock.fill")
                                 .foregroundStyle(.secondary)
