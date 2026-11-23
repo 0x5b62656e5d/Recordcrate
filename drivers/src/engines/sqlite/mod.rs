@@ -487,7 +487,10 @@ fn execute(connection: &Connection, params: &Execute) -> Result<Outcome, Error> 
 pub fn cells(row: &[Value], columns: &[Column]) -> Vec<Option<String>> {
     row.iter()
         .zip(columns)
-        .map(|(value, column)| render(ValueRef::from(value), column.kind == "boolean"))
+        .map(|(value, column)| match (value, column.kind.as_str()) {
+            (Value::Integer(number), "float") => render(ValueRef::Real(*number as f64), false),
+            _ => render(ValueRef::from(value), column.kind == "boolean"),
+        })
         .collect()
 }
 
