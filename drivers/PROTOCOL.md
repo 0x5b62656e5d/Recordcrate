@@ -22,7 +22,7 @@ Errors use JSON-RPC error objects:
 ### `ping`
 
 ```json
-{ "name": "recordcrate-drivers", "version": "0.1.0", "protocol": 7 }
+{ "name": "recordcrate-drivers", "version": "0.1.0", "protocol": 8 }
 ```
 
 ### `describe`
@@ -47,7 +47,16 @@ What the driver can connect to.
 }
 ```
 
-- `connection` is `"network"` (host, port, user, password, database) or `"file"` (path).
+- `connection` is `"network"` (host, port, user, password, database), `"file"` (path) or `"fields"` (the engine's own `fields`, plus database).
+- `fields` is present only with `"connection": "fields"`. It lists what the connection sheet asks for instead of host, port, user and password:
+
+```json
+{ "id": "api_token", "label": "API Token", "kind": "secret", "placeholder": "…", "required": true, "default": null }
+```
+
+  - `id` is the key in `connect.fields`, in snake case.
+  - `kind` is `"text"` or `"secret"`. Secret values are kept in the Keychain and only ever sent in `connect`.
+  - `required` fields must be filled before the app connects. `default` pre-fills a new connection, or is null.
 - `tls` says whether the SSL tab applies.
 - `schemas` says whether a database contains schemas. Without them, objects sit directly under the database.
 - `types` lists the engine's common column types, offered when creating a table. `structure` adds the database's own types for existing tables.
@@ -82,17 +91,22 @@ Opens the connection. Must succeed before any method below; until then they fail
   "path": null,
   "tls": { "mode": "require", "ca_file": null, "cert_file": null, "key_file": null, "server_name": null },
   "options": {},
+  "fields": null,
   "read_only": false
 }
 ```
 
 Fields an engine doesn't use are ignored. `tls` may be omitted, which means `disable`.
 
+`fields` maps the `id`s of an engine's declared fields to their values, secrets included, and may be omitted. Only engines with `"connection": "fields"` read it. Cloudflare D1 takes `account_id` and `api_token`, a token with D1 Read permission, or D1 Edit to change anything.
+
 `options` holds engine-specific settings taken from a connection URL's query string, and may be omitted. MongoDB reads `"srv": "true"` for a `mongodb+srv://` address, whose hosts come from DNS SRV records and which takes no port, and passes every other option (`authSource`, `replicaSet`, …) on as a URI option. Its `host` may also list several seeds, `a:27017,b:27017`. Credentials authenticate against `admin` unless `authSource` names another database.
 
 `read_only: true` makes the driver refuse every write, enforced as close to the server as the engine allows, so it holds for query tabs too. `apply` fails with `"This connection is read-only"`.
 
 Microsoft SQL Server has no read-only session. There `read_only` refuses `apply` and `alter`, rejects `COMMIT` and `ROLLBACK`, and runs each `execute` inside a transaction that is always rolled back, failing if a statement ended that transaction early. Dynamic SQL, procedures and non-transactional commands can still write, so on Microsoft SQL Server it is a safeguard, not a guarantee.
+
+Cloudflare D1 allows no `PRAGMA query_only`. There `read_only` refuses `apply` and `alter`, and `execute` runs a statement only when SQLite's own plan for it, from `EXPLAIN`, opens no write transaction. It takes one statement at a time, so `SELECT 1; DELETE …` is refused whole.
 
 MongoDB has no read-only session either. There `read_only` refuses `apply` and `alter`, and `execute` runs only reads: `find`, `findOne`, `countDocuments`, `distinct`, `aggregate` without `$out` or `$merge`, `getCollectionNames`, `show`, and `runCommand` with a command known to only read, such as `ping`, `hello`, `dbStats`, `collStats`, `listIndexes` or `explain`.
 
@@ -119,6 +133,8 @@ Result:
 ```
 
 `database` is the database the connection landed on, which becomes the current one in the app.
+
+Cloudflare D1 talks to the Cloudflare API over HTTPS. Its databases are the account's D1 databases, named as in the dashboard. Without a database in `connect` it lands on the first by name, and it fails when the account has none. Cloudflare's own error messages are passed on, without SQLite's result code suffix. A request that Cloudflare rate limits is retried once, after the wait Cloudflare asks for, up to 10 seconds.
 
 ### `databases`
 
@@ -238,6 +254,8 @@ Saves edited rows in one transaction. Either every change lands or none do.
 - An update or delete must hit exactly one row. If one hits none or several, everything rolls back and the error names the change, e.g. `"Change 3 matched 2 rows"`.
 - Values are always sent to the server as parameters, never pasted into SQL.
 
+Cloudflare D1 has no `BEGIN`, so it sends the changes as one batch, which D1 runs as a transaction. After each update and delete comes a check that fails the batch unless it hit exactly one row. Other errors can't say which change failed.
+
 Result: `{ "statements": ["UPDATE …", "INSERT …", "DELETE …"], "affected": 3 }`. With `"preview": true`, nothing runs, `affected` is null, and `statements` shows the SQL with the values written in as literals so the user can read what will happen.
 
 MongoDB turns each change into one operation on the document whose `_id` is in `match`: `updateOne` with `$set` for an update, where null sets the field to null, `insertOne` for an insert, and `deleteOne` for a delete. A value is read as the BSON type the field already has in that document, or else the type it has in a sample of the collection, so an edited int stays an int and an edited object or array is read as JSON, Extended JSON or a mongosh literal. A field of unknown type is read as a mongosh literal when it is one, and as a string otherwise. `defaults` may only hold `_id` on an insert, which lets the server make a new ObjectId. `statements` are mongosh calls such as `db.users.updateOne({ _id: ObjectId("…") }, { $set: { name: "Ada" } })`. On a replica set or sharded cluster every change runs in one transaction; a standalone server has no transactions, so the changes run in order and an error also says what already applied, e.g. `"Change 3: … (changes 1, 2 already applied)"`.
@@ -283,6 +301,8 @@ Result:
 - `affected` is the number of rows changed, or null when the statement doesn't report one.
 - `truncated` is true when there were more than `limit` rows.
 
+Cloudflare D1 runs `statement` as given, so it may hold several statements; the result is the last one's. Its results carry no declared types, so a column's `type` is the storage class of its first non-null value (`INTEGER`, `REAL`, `TEXT` or `BLOB`). D1 sends numbers as JSON, so integers beyond 2^53 lose precision and a whole `REAL` reads as an integer except in a `REAL` column.
+
 A key-value reply becomes rows: a list is one row per item in a `value` column, a map is `field` and `value` columns, and anything else is a single row. Nested replies are rendered as JSON text.
 
 MongoDB's `find`, `aggregate` and `distinct` return documents flattened as in `browse`. A write returns one row summing it up (`insertedId`, `insertedIds`, `matchedCount`, `modifiedCount` and `upsertedId`, or `deletedCount`) and sets `affected`. `runCommand` returns its reply as one row, and `createIndex` the new index's name.
@@ -294,6 +314,8 @@ Params `{ "query_id": "9F2D…" }`, result `{}`. Stops that `execute` if it is s
 MongoDB tags each statement with the comment `recordcrate:<query_id>`. Cancelling abandons the request and kills the server operation carrying that comment with `killOp`.
 
 Microsoft SQL Server cancels with a TDS attention, after which its client library can't reuse the connection, so the driver closes it and the session's next statement reconnects. The session loses its temporary tables, `SET` options and open transaction. A result cut off at `limit` is read to the end inside a transaction, and otherwise for up to a second before it is cancelled the same way.
+
+Cloudflare D1 can't cancel: its HTTP requests run to the end on the server, so it leaves out `cancel`.
 
 ### `end_session`
 
@@ -383,6 +405,7 @@ Changes a table's structure in one go, in the order given. With `"preview": true
 - MySQL and MariaDB can't roll back DDL, so they put every change except trigger drops into one `ALTER TABLE` statement, which InnoDB applies as a whole. Trigger drops run after it, and if one fails the error also says what already applied, e.g. `"Change 3: … (changes 1, 2 already applied)"`.
 - CockroachDB commits schema changes outside the surrounding transaction, so it runs the statements one by one. If one fails, the error says what already applied, as for MySQL. It changes a primary key with `ALTER PRIMARY KEY`, which keeps the old key as a unique index, and can't drop one, since every CockroachDB table has a primary key.
 - ClickHouse can't roll back DDL either. It puts column changes into one `ALTER TABLE`, except renames, which run as statements of their own because ClickHouse won't rename and change a column at once; an error says what already applied, as for MySQL. Nullability is part of a ClickHouse type, so `nullable` wraps or unwraps `Nullable(…)`. An index's single `columns` entry is its expression and `method` its type. ClickHouse has no foreign keys, checks or triggers, can't change a primary key, and `create_table` makes a `MergeTree` ordered by the primary key.
+- Cloudflare D1 shares SQLite's plan but can't run `BEGIN` or turn foreign keys off, so it sends every statement as one batch, which D1 runs as a transaction. A rebuild starts with `PRAGMA defer_foreign_keys = ON` instead of turning foreign keys off, and D1 checks them when the batch ends. Dropping the old table would still fire the foreign keys that reference it, deleting or nulling rows through `ON DELETE` actions, so D1 refuses to rebuild a table any foreign key references, its own included. Errors can't name the change, and a rebuild's error names the table. `structure` reports no `size`.
 - Microsoft SQL Server runs everything in one transaction. Defaults are named constraints: changing or dropping one drops the existing constraint by its real name, and new ones are named `DF_<table>_<column>`. A new nullable column with a default fills existing rows. An identity column reports its default as `IDENTITY(seed,increment)`; it can be given when a column is created but not added to or removed from an existing one. Comments are `MS_Description` extended properties.
 - MongoDB takes `add_index`, whose `condition` is passed on as index options, `drop_index` and the three whole-table ops: `create_table` makes an empty collection and ignores its columns, and `truncate_table` deletes every document. `statements` are mongosh calls. Index changes can't be rolled back, so they run in order and an error says what already applied, as for MySQL.
 - An error rolls everything back and names the change, e.g. `"Change 2: column \"url\" contains null values"`.
