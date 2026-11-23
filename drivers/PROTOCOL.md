@@ -47,14 +47,14 @@ What the driver can connect to.
 }
 ```
 
-- `connection` is `"network"` (host, port, user, password, database), `"file"` (path) or `"fields"` (the engine's own `fields`, plus database).
+- `connection` is `"network"` (host, port, user, password, database), `"file"` (path) or `"fields"` (the engine's own `fields`).
 - `fields` is present only with `"connection": "fields"`. It lists what the connection sheet asks for instead of host, port, user and password:
 
 ```json
 { "id": "api_token", "label": "API Token", "kind": "secret", "placeholder": "…", "required": true, "default": null }
 ```
 
-  - `id` is the key in `connect.fields`, in snake case.
+  - `id` is the key in `connect.fields`, in snake case. A field with the id `database` is the connection's database instead: its value goes in `connect.database`, not `fields`. An engine without one, like DynamoDB, has no database to pick when connecting.
   - `kind` is `"text"` or `"secret"`. Secret values are kept in the Keychain and only ever sent in `connect`.
   - `required` fields must be filled before the app connects. `default` pre-fills a new connection, or is null.
 - `tls` says whether the SSL tab applies.
