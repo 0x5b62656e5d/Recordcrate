@@ -1,4 +1,5 @@
 use crate::Error;
+use crate::engines::transport;
 use reqwest::Response;
 use serde::Deserialize;
 use serde_json::Value;
@@ -209,22 +210,6 @@ pub fn clean(text: &str) -> String {
     }
 
     message.trim().to_string()
-}
-
-pub fn transport(err: reqwest::Error) -> Error {
-    let err: reqwest::Error = err.without_url();
-    let mut message: String = err.to_string();
-    let mut source: Option<&dyn std::error::Error> = std::error::Error::source(&err);
-    while let Some(cause) = source {
-        let text: String = cause.to_string();
-        if !message.contains(&text) {
-            message.push_str(": ");
-            message.push_str(&text);
-        }
-        source = cause.source();
-    }
-
-    message.into()
 }
 
 pub fn render(value: &RawValue) -> Option<String> {

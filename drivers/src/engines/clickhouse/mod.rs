@@ -8,7 +8,7 @@ use crate::engines::queries::{CANCELLED, Queries};
 use crate::engines::structure::{Altered, Definition, Field, Token, closing, split, tokens};
 use crate::engines::{
     Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, TlsMode, Total, keyword,
-    offset, order_by, required, tls, tls_mode, where_clause,
+    offset, order_by, required, tls, tls_mode, transport, where_clause,
 };
 use crate::params::{Alter, Browse, Connect, Execute, Objects, Structure};
 use reqwest::{Client, ClientBuilder, Response, Url};
@@ -147,7 +147,7 @@ impl Session {
             .unwrap_or_else(|| DEFAULT_USER.to_string());
         let requested: String = params.database.clone().unwrap_or_default();
         let mut session: Session = Session {
-            client: builder.build().map_err(http::transport)?,
+            client: builder.build().map_err(transport)?,
             database: requested.clone(),
             endpoint: endpoint(scheme, &address, port)?,
             password: params.password.clone().unwrap_or_default(),
@@ -553,7 +553,7 @@ impl Session {
             .body(request.sql.to_string())
             .send()
             .await
-            .map_err(http::transport)?;
+            .map_err(transport)?;
         if !response.status().is_success() {
             return Err(http::failure(response).await);
         }

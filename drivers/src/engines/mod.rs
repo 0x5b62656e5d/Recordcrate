@@ -418,3 +418,19 @@ pub fn unhex(text: &str) -> Option<Vec<u8>> {
         .map(|index| u8::from_str_radix(&digits[index..index + 2], 16).ok())
         .collect()
 }
+
+pub fn transport(err: reqwest::Error) -> Error {
+    let err: reqwest::Error = err.without_url();
+    let mut message: String = err.to_string();
+    let mut source: Option<&dyn std::error::Error> = std::error::Error::source(&err);
+    while let Some(cause) = source {
+        let text: String = cause.to_string();
+        if !message.contains(&text) {
+            message.push_str(": ");
+            message.push_str(&text);
+        }
+        source = cause.source();
+    }
+
+    message.into()
+}
