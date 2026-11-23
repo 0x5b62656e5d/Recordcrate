@@ -1,6 +1,7 @@
 pub mod changes;
 pub mod clickhouse;
 pub mod d1;
+pub mod dynamodb;
 pub mod graph;
 pub mod mongodb;
 pub mod mssql;
@@ -27,6 +28,7 @@ pub const READ_ONLY: &str = "This connection is read-only";
 pub enum Session {
     Clickhouse(clickhouse::Session),
     D1(d1::Session),
+    Dynamodb(dynamodb::Session),
     Mongodb(mongodb::Session),
     Mssql(mssql::Session),
     Mysql(mysql::Session),
@@ -127,6 +129,11 @@ impl Session {
 
                 Ok((Session::D1(session), connected))
             }
+            "dynamodb" => {
+                let (session, connected) = dynamodb::Session::connect(params).await?;
+
+                Ok((Session::Dynamodb(session), connected))
+            }
             "mongodb" => {
                 let (session, connected) = mongodb::Session::connect(params)
                     .await
@@ -169,6 +176,7 @@ impl Session {
         match self {
             Session::Clickhouse(session) => session.databases().await,
             Session::D1(session) => session.databases().await,
+            Session::Dynamodb(session) => Ok(session.databases()),
             Session::Mongodb(session) => session.databases().await.map_err(mongodb::clean),
             Session::Mssql(session) => session.databases().await,
             Session::Mysql(session) => session.databases().await,
@@ -182,6 +190,7 @@ impl Session {
         match self {
             Session::Clickhouse(_) => Err("ClickHouse has no schemas".into()),
             Session::D1(_) => Err("Cloudflare D1 has no schemas".into()),
+            Session::Dynamodb(_) => Err("DynamoDB has no schemas".into()),
             Session::Mongodb(_) => Err("MongoDB has no schemas".into()),
             Session::Mssql(session) => session.schemas(&params.database).await,
             Session::Mysql(_) => Err("MySQL has no schemas".into()),
@@ -195,6 +204,7 @@ impl Session {
         match self {
             Session::Clickhouse(session) => session.objects(params).await,
             Session::D1(session) => session.objects(&params.database).await,
+            Session::Dynamodb(session) => session.objects().await,
             Session::Mongodb(session) => session
                 .objects(&params.database)
                 .await
@@ -215,6 +225,7 @@ impl Session {
         match self {
             Session::Clickhouse(session) => session.browse(params).await,
             Session::D1(session) => session.browse(params).await,
+            Session::Dynamodb(session) => session.browse(params).await,
             Session::Mongodb(session) => session.browse(params).await.map_err(mongodb::clean),
             Session::Mssql(session) => session.browse(params).await,
             Session::Mysql(session) => session.browse(params).await,
@@ -228,6 +239,7 @@ impl Session {
         match self {
             Session::Clickhouse(_) => Err("ClickHouse row editing isn't supported".into()),
             Session::D1(session) => session.apply(params).await,
+            Session::Dynamodb(session) => session.apply(params).await,
             Session::Mongodb(session) => session.apply(params).await.map_err(mongodb::clean),
             Session::Mssql(session) => session.apply(params).await,
             Session::Mysql(session) => session.apply(params).await,
@@ -241,6 +253,7 @@ impl Session {
         match self {
             Session::Clickhouse(session) => session.structure(params).await,
             Session::D1(session) => session.structure(params).await,
+            Session::Dynamodb(session) => session.structure(params).await,
             Session::Mongodb(session) => session.structure(params).await.map_err(mongodb::clean),
             Session::Mssql(session) => session.structure(params).await,
             Session::Mysql(session) => session.structure(params).await,
@@ -254,6 +267,7 @@ impl Session {
         match self {
             Session::Clickhouse(session) => session.alter(params).await,
             Session::D1(session) => session.alter(params).await,
+            Session::Dynamodb(session) => session.alter(params).await,
             Session::Mongodb(session) => session.alter(params).await.map_err(mongodb::clean),
             Session::Mssql(session) => session.alter(params).await,
             Session::Mysql(session) => session.alter(params).await,
@@ -267,6 +281,7 @@ impl Session {
         match self {
             Session::Clickhouse(_) => Err("ClickHouse has no relationship graph".into()),
             Session::D1(session) => session.graph(&params.database).await,
+            Session::Dynamodb(_) => Err("DynamoDB has no relationship graph".into()),
             Session::Mongodb(_) => Err("MongoDB has no relationship graph".into()),
             Session::Mssql(session) => session.graph(params).await,
             Session::Mysql(session) => session.graph(params).await,
@@ -284,6 +299,7 @@ impl Session {
         match self {
             Session::Clickhouse(session) => session.execute(params).await,
             Session::D1(session) => session.execute(params).await,
+            Session::Dynamodb(session) => session.execute(params).await,
             Session::Mongodb(session) => session.execute(params).await,
             Session::Mssql(session) => session.execute(params).await,
             Session::Mysql(session) => session.execute(params).await,
@@ -297,6 +313,7 @@ impl Session {
         match self {
             Session::Clickhouse(session) => session.cancel(&params.query_id).await,
             Session::D1(_) => Err("Cloudflare D1 can't cancel queries".into()),
+            Session::Dynamodb(session) => session.cancel(&params.query_id).await,
             Session::Mongodb(session) => session.cancel(&params.query_id).await,
             Session::Mssql(session) => session.cancel(&params.query_id).await,
             Session::Mysql(session) => session.cancel(&params.query_id).await,
@@ -316,7 +333,11 @@ impl Session {
             Session::Postgres(session) => session.end_session(&params.session).await,
             Session::Clickhouse(session) => session.end_session(&params.session).await,
             Session::Mssql(session) => session.end_session(&params.session).await,
-            Session::D1(_) | Session::Mongodb(_) | Session::Redis(_) | Session::Sqlite(_) => {}
+            Session::D1(_)
+            | Session::Dynamodb(_)
+            | Session::Mongodb(_)
+            | Session::Redis(_)
+            | Session::Sqlite(_) => {}
         }
     }
 }

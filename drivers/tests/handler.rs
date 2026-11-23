@@ -213,6 +213,23 @@ async fn describe() {
                     "dialect": "mongo",
                     "features": ["browse", "sort", "execute", "cancel", "apply", "structure", "alter"],
                 },
+                {
+                    "id": "dynamodb",
+                    "name": "Amazon DynamoDB",
+                    "connection": "fields",
+                    "fields": [
+                        { "id": "region", "label": "Region", "kind": "text", "placeholder": "The profile's region when empty", "required": false, "default": "us-east-1" },
+                        { "id": "endpoint", "label": "Endpoint", "kind": "text", "placeholder": "AWS when empty, or a DynamoDB Local URL", "required": false, "default": null },
+                        { "id": "profile", "label": "Profile", "kind": "text", "placeholder": "Default chain when empty; keys below win", "required": false, "default": null },
+                        { "id": "access_key_id", "label": "Access Key ID", "kind": "text", "placeholder": "Overrides the profile when set", "required": false, "default": null },
+                        { "id": "secret_access_key", "label": "Secret Access Key", "kind": "secret", "placeholder": "Needed with the access key ID", "required": false, "default": null },
+                    ],
+                    "default_port": null,
+                    "tls": false,
+                    "schemas": false,
+                    "dialect": "partiql",
+                    "features": ["browse", "execute", "cancel", "apply", "structure", "alter"],
+                },
             ]
         })
     );

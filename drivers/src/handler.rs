@@ -1,5 +1,7 @@
 use crate::Error;
-use crate::engines::{Session, clickhouse, d1, mongodb, mssql, mysql, postgres, redis, sqlite};
+use crate::engines::{
+    Session, clickhouse, d1, dynamodb, mongodb, mssql, mysql, postgres, redis, sqlite,
+};
 use crate::params::{
     self, Alter, Apply, Browse, Cancel, Connect, EndSession, Execute, Graph, Objects, Schemas,
     Structure,
@@ -265,6 +267,59 @@ fn describe() -> Value {
                     "structure",
                     "alter",
                 ],
+            },
+            {
+                "id": "dynamodb",
+                "name": "Amazon DynamoDB",
+                "connection": "fields",
+                "fields": [
+                    {
+                        "id": dynamodb::REGION,
+                        "label": "Region",
+                        "kind": "text",
+                        "placeholder": "The profile's region when empty",
+                        "required": false,
+                        "default": dynamodb::DEFAULT_REGION,
+                    },
+                    {
+                        "id": dynamodb::ENDPOINT,
+                        "label": "Endpoint",
+                        "kind": "text",
+                        "placeholder": "AWS when empty, or a DynamoDB Local URL",
+                        "required": false,
+                        "default": null,
+                    },
+                    {
+                        "id": dynamodb::PROFILE,
+                        "label": "Profile",
+                        "kind": "text",
+                        "placeholder": "Default chain when empty; keys below win",
+                        "required": false,
+                        "default": null,
+                    },
+                    {
+                        "id": dynamodb::ACCESS_KEY_ID,
+                        "label": "Access Key ID",
+                        "kind": "text",
+                        "placeholder": "Overrides the profile when set",
+                        "required": false,
+                        "default": null,
+                    },
+                    {
+                        "id": dynamodb::SECRET_ACCESS_KEY,
+                        "label": "Secret Access Key",
+                        "kind": "secret",
+                        "placeholder": "Needed with the access key ID",
+                        "required": false,
+                        "default": null,
+                    },
+                ],
+                "default_port": null,
+                "tls": false,
+                "schemas": false,
+                "types": dynamodb::TYPES,
+                "dialect": "partiql",
+                "features": ["browse", "execute", "cancel", "apply", "structure", "alter"],
             },
         ]
     })
