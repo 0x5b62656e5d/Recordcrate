@@ -88,7 +88,9 @@ struct StructureView: View {
             if !editor.isNew {
                 Picker("Pane", selection: $editor.pane) {
                     Text("Definition").tag(StructureEditor.Pane.definition)
-                    Text("Triggers").tag(StructureEditor.Pane.triggers)
+                    if !editor.draft.triggers.isEmpty || editor.allows(.triggers) {
+                        Text("Triggers").tag(StructureEditor.Pane.triggers)
+                    }
                     Text("DDL").tag(StructureEditor.Pane.ddl)
                 }
                 .pickerStyle(.segmented)
