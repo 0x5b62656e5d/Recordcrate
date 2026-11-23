@@ -297,13 +297,13 @@ struct Editing: Identifiable {
         }
     }
 
-    func test(_ connection: SavedConnection, password: String, sshPassword: String) async throws -> (server: String, duration: Duration) {
+    func test(_ connection: SavedConnection, password: String, sshPassword: String, secrets: [String: String]) async throws -> (server: String, duration: Duration) {
         let process = try DriverProcess(executable: Self.helper)
         let start = ContinuousClock.now
         let tunnel = connection.ssh.enabled ? try await openTunnel(connection, password: sshPassword) { _ in } : nil
         defer { tunnel?.close() }
 
-        let connected = try await process.connect(connection.connectParams(password: password, tunnelPort: tunnel?.port))
+        let connected = try await process.connect(connection.connectParams(password: password, secrets: secrets, tunnelPort: tunnel?.port))
         return (connected.server, .now - start)
     }
 
@@ -320,7 +320,12 @@ struct Editing: Identifiable {
         editing = Editing(connection: connection, isNew: false)
     }
 
-    func save(_ connection: SavedConnection, password: String, sshPassword: String) throws {
+    func secrets(of connection: SavedConnection) -> [String: String] {
+        let fields = engine(connection.engine)?.secrets ?? []
+        return Dictionary(uniqueKeysWithValues: fields.compactMap { field in Keychain.password(for: connection.id, field: field.id).map { (field.id, $0) } })
+    }
+
+    func save(_ connection: SavedConnection, password: String, sshPassword: String, secrets: [String: String]) throws {
         if connection.passwordPolicy == .keychain, !password.isEmpty {
             try Keychain.setPassword(password, for: connection.id)
         } else {
@@ -330,6 +335,13 @@ struct Editing: Identifiable {
             try Keychain.setPassword(sshPassword, for: connection.id, ssh: true)
         } else {
             Keychain.deletePassword(for: connection.id, ssh: true)
+        }
+        for field in engine(connection.engine)?.secrets ?? [] {
+            if let secret = secrets[field.id], !secret.isEmpty {
+                try Keychain.setPassword(secret, for: connection.id, field: field.id)
+            } else {
+                Keychain.deletePassword(for: connection.id, field: field.id)
+            }
         }
 
         if let index = connections.firstIndex(where: { $0.id == connection.id }) {
@@ -351,6 +363,7 @@ struct Editing: Identifiable {
         copy.name += " copy"
         if let password = Keychain.password(for: id) { try? Keychain.setPassword(password, for: copy.id) }
         if let password = Keychain.password(for: id, ssh: true) { try? Keychain.setPassword(password, for: copy.id, ssh: true) }
+        for (field, secret) in secrets(of: connections[index]) { try? Keychain.setPassword(secret, for: copy.id, field: field) }
         connections.insert(copy, at: index + 1)
         persist()
     }
@@ -358,6 +371,7 @@ struct Editing: Identifiable {
     func delete(_ id: UUID) {
         disconnect(id) { [self] in
             if selection?.connection == id { selection = nil }
+            for field in connection(id).flatMap({ engine($0.engine) })?.secrets ?? [] { Keychain.deletePassword(for: id, field: field.id) }
             connections.removeAll { $0.id == id }
             Keychain.deletePassword(for: id)
             Keychain.deletePassword(for: id, ssh: true)
@@ -423,7 +437,7 @@ struct Editing: Identifiable {
                 tunnelPort = tunnel.port
             }
 
-            let connected = try await process.connect(connection.connectParams(password: password, tunnelPort: tunnelPort))
+            let connected = try await process.connect(connection.connectParams(password: password, secrets: secrets(of: connection), tunnelPort: tunnelPort))
             servers[id] = connected.server
             if current == nil { current = DatabaseRef(connection: id, database: connected.database) }
             databases[id] = try await process.databases()

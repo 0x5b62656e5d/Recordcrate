@@ -22,6 +22,7 @@ struct ConnectionSheet: View {
     @State private var draft: SavedConnection
     @State private var password: String
     @State private var sshPassword: String
+    @State private var secrets: [String: String] = [:]
     @State private var url: String
     @State private var tab = Tab.general
     @State private var status: Status?
@@ -42,13 +43,25 @@ struct ConnectionSheet: View {
 
     private var connection: SavedConnection {
         var connection = draft
-        if engine?.connection == .file {
+        switch engine?.connection {
+        case .file:
             (connection.host, connection.port, connection.user, connection.database) = ("", nil, "", "")
             connection.ssh.enabled = false
-        } else {
+        case .fields:
+            (connection.host, connection.port, connection.user, connection.path) = ("", nil, "", "")
+            connection.ssh.enabled = false
+        default:
             connection.path = ""
         }
+        let texts = Set(engine?.fields.filter { $0.kind == .text }.map(\.id) ?? [])
+        connection.fields = connection.fields.filter { texts.contains($0.key) && !$0.value.isEmpty }
         return connection
+    }
+
+    private var isComplete: Bool {
+        (engine?.fields ?? []).filter(\.required).allSatisfy { field in
+            (field.kind == .secret ? secrets[field.id] : draft.fields[field.id])?.isEmpty == false
+        }
     }
 
     var body: some View {
@@ -71,17 +84,19 @@ struct ConnectionSheet: View {
 
             HStack {
                 Button("Test Connection") { Task { await test() } }
+                    .disabled(!isComplete)
                 statusView
                 Spacer()
                 Button("Cancel") { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button(isNew ? "Connect" : "Save", action: save)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(draft.name.isEmpty)
+                    .disabled(draft.name.isEmpty || !isComplete)
             }
             .padding(16)
         }
         .frame(width: 960, height: 600)
+        .onAppear { secrets = workspace.secrets(of: draft) }
         .onChange(of: draft) {
             if !isEditingURL { url = draft.url }
         }
@@ -100,7 +115,7 @@ struct ConnectionSheet: View {
         }
         .onChange(of: draft.engine) {
             status = nil
-            if engine?.connection == .file || engine?.tls == false && tab == .ssl { tab = .general }
+            if engine?.connection != .network || engine?.tls == false && tab == .ssl { tab = .general }
         }
     }
 
@@ -141,16 +156,18 @@ struct ConnectionSheet: View {
                 Text(engine?.name ?? draft.engine)
                     .fontWeight(.semibold)
                 Spacer()
-                Picker("Section", selection: $tab) {
-                    Text("General").tag(Tab.general)
-                    Text("SSL").tag(Tab.ssl)
-                    Text("SSH").tag(Tab.ssh)
+                if engine?.connection == .network {
+                    Picker("Section", selection: $tab) {
+                        Text("General").tag(Tab.general)
+                        if engine?.tls == true { Text("SSL").tag(Tab.ssl) }
+                        Text("SSH").tag(Tab.ssh)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-                .disabled(engine?.connection == .file)
             }
+            .frame(height: 22)
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
 
@@ -172,6 +189,17 @@ struct ConnectionSheet: View {
 
         if engine?.connection == .file {
             pathRow("Path", $draft.path)
+        } else if let engine, engine.connection == .fields {
+            ForEach(engine.fields) { field in
+                switch field.kind {
+                case .text:
+                    TextField(field.label, text: $draft.fields[field.id].orEmpty, prompt: field.placeholder.map { Text($0) })
+                case .secret:
+                    SecureField(field.label, text: $secrets[field.id].orEmpty, prompt: field.placeholder.map { Text($0) })
+                }
+            }
+
+            database
         } else {
             LabeledContent("Host") {
                 HStack {
@@ -200,18 +228,16 @@ struct ConnectionSheet: View {
                 }
             }
 
-            LabeledContent("Database") {
-                captioned("Opens on this database. The sidebar switches to any other one.") {
-                    TextField("Database", text: $draft.database)
-                }
-            }
+            database
         }
 
-        LabeledContent("URL") {
-            captioned("Paste a connection URL to fill in everything above.") {
-                TextField("URL", text: $url)
-                    .font(.body.monospaced())
-                    .focused($isEditingURL)
+        if engine?.connection != .fields {
+            LabeledContent("URL") {
+                captioned("Paste a connection URL to fill in everything above.") {
+                    TextField("URL", text: $url)
+                        .font(.body.monospaced())
+                        .focused($isEditingURL)
+                }
             }
         }
 
@@ -219,6 +245,14 @@ struct ConnectionSheet: View {
             ForEach(SavedConnection.SafeMode.allCases, id: \.self) { Text($0.title) }
         }
         .fixedSize()
+    }
+
+    private var database: some View {
+        LabeledContent("Database") {
+            captioned("Opens on this database. The sidebar switches to any other one.") {
+                TextField("Database", text: $draft.database)
+            }
+        }
     }
 
     @ViewBuilder private var ssl: some View {
@@ -351,12 +385,15 @@ struct ConnectionSheet: View {
         if let port = draft.port, port == engine?.defaultPort { draft.port = next.defaultPort }
         draft.engine = id
         draft.tls.mode = SavedConnection(engine: id).tls.mode
+        for field in next.fields where field.kind == .text && draft.fields[field.id] == nil {
+            draft.fields[field.id] = field.default
+        }
     }
 
     private func test() async {
         status = .testing
         do {
-            let (server, duration) = try await workspace.test(connection, password: password, sshPassword: draft.ssh.auth == .password ? sshPassword : "")
+            let (server, duration) = try await workspace.test(connection, password: password, sshPassword: draft.ssh.auth == .password ? sshPassword : "", secrets: secrets)
             status = .connected("Connected · \(server) · \(duration.formatted(.units(allowed: [.milliseconds])))")
         } catch {
             status = .failed(error.localizedDescription)
@@ -365,7 +402,7 @@ struct ConnectionSheet: View {
 
     private func save() {
         do {
-            try workspace.save(connection, password: engine?.connection == .file ? "" : password, sshPassword: sshPassword)
+            try workspace.save(connection, password: engine?.connection == .network ? password : "", sshPassword: sshPassword, secrets: secrets)
             dismiss()
             if isNew { workspace.open(draft.id, password: password.isEmpty ? nil : password) }
         } catch {
