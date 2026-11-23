@@ -2,7 +2,20 @@ import Foundation
 
 public nonisolated struct Engine: Codable, Hashable, Identifiable, Sendable {
     public enum Connection: String, Codable, Sendable {
-        case network, file
+        case network, file, fields
+    }
+
+    public struct Field: Codable, Hashable, Identifiable, Sendable {
+        public enum Kind: String, Codable, Sendable {
+            case text, secret
+        }
+
+        public let id: String
+        public let label: String
+        public let kind: Kind
+        public let placeholder: String?
+        public let required: Bool
+        public let `default`: String?
     }
 
     public enum Feature: String, Codable, Sendable {
@@ -12,6 +25,7 @@ public nonisolated struct Engine: Codable, Hashable, Identifiable, Sendable {
     public let id: String
     public let name: String
     public let connection: Connection
+    public let fields: [Field]
     public let defaultPort: Int?
     public let tls: Bool
     public let schemas: Bool
@@ -24,12 +38,17 @@ public nonisolated struct Engine: Codable, Hashable, Identifiable, Sendable {
         id = try container.decode(String.self, forKey: .id)
         name = try container.decode(String.self, forKey: .name)
         connection = try container.decode(Connection.self, forKey: .connection)
+        fields = try container.decodeIfPresent([Field].self, forKey: .fields) ?? []
         defaultPort = try container.decodeIfPresent(Int.self, forKey: .defaultPort)
         tls = try container.decode(Bool.self, forKey: .tls)
         schemas = try container.decode(Bool.self, forKey: .schemas)
         dialect = try container.decode(Dialect.self, forKey: .dialect)
         types = try container.decodeIfPresent([String].self, forKey: .types) ?? []
         features = Set(try container.decode([String].self, forKey: .features).compactMap(Feature.init))
+    }
+
+    public var secrets: [Field] {
+        fields.filter { $0.kind == .secret }
     }
 
     public func has(_ feature: Feature) -> Bool {
@@ -69,6 +88,7 @@ public nonisolated struct ConnectParams: Encodable, Sendable {
     public var path: String?
     public var tls: TLS?
     public var options: [String: String]?
+    public var fields: [String: String]?
     public var readOnly = false
 }
 

@@ -95,6 +95,22 @@ struct DriverProcessTests {
         #expect(!engine.has(.structure))
     }
 
+    @Test func decodesDeclaredConnectionFields() async throws {
+        let driver = try DriverProcess(executable: fakeDriver("""
+            read line
+            id=$(echo "$line" | sed -E 's/.*"id":([0-9]+).*/\\1/')
+            echo '{"jsonrpc":"2.0","id":'$id',"result":{"engines":[{"id":"d1","name":"Cloudflare D1","connection":"fields","fields":[{"id":"account_id","label":"Account ID","kind":"text","placeholder":"ID","required":true,"default":null},{"id":"api_token","label":"API Token","kind":"secret","placeholder":null,"required":true,"default":null}],"default_port":null,"tls":false,"schemas":false,"dialect":"sqlite","features":["browse"]}]}}'
+            """))
+
+        let engine = try #require(try await driver.describe().first)
+
+        #expect(engine.connection == .fields)
+        #expect(engine.fields.map(\.id) == ["account_id", "api_token"])
+        #expect(engine.fields.first?.placeholder == "ID")
+        #expect(engine.secrets.map(\.id) == ["api_token"])
+        #expect(engine.fields.allSatisfy { $0.required })
+    }
+
     @Test func decodesBrowsePageWithNulls() async throws {
         let driver = try DriverProcess(executable: fakeDriver("""
             read line
