@@ -31,11 +31,9 @@ struct DatabaseRef: Hashable {
     let database: String
 }
 
-struct Editing: Identifiable {
-    var connection: SavedConnection
-    let isNew: Bool
-
-    var id: UUID { connection.id }
+struct Editing: Equatable {
+    let id = UUID()
+    let connection: UUID?
 }
 
 @Observable final class Workspace {
@@ -312,12 +310,11 @@ struct Editing: Identifiable {
     }
 
     func newConnection() {
-        editing = Editing(connection: SavedConnection(engine: engines.first { $0.connection == .network }?.id ?? "postgres"), isNew: true)
+        editing = Editing(connection: nil)
     }
 
     func edit(_ id: UUID) {
-        guard let connection = connection(id) else { return }
-        editing = Editing(connection: connection, isNew: false)
+        if connection(id) != nil { editing = Editing(connection: id) }
     }
 
     func secrets(of connection: SavedConnection) -> [String: String] {

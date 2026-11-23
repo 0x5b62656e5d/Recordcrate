@@ -3,8 +3,11 @@ import RecordcrateKit
 import SwiftUI
 
 struct ConnectionSheet: View {
-    private enum Tab {
-        case general, ssl, ssh
+    private struct Draft: Equatable {
+        var connection: SavedConnection
+        var password = ""
+        var sshPassword = ""
+        var secrets: [String: String] = [:]
     }
 
     private enum Status {
@@ -13,36 +16,214 @@ struct ConnectionSheet: View {
         case failed(String)
     }
 
-    private static let aliases: [String: [String]] = ["mssql": ["mssql", "ms sql", "sql server", "azure"], "mongodb": ["mongo", "atlas"]]
-
-    let isNew: Bool
-
     @Environment(Workspace.self) private var workspace
     @Environment(\.dismiss) private var dismiss
-    @State private var draft: SavedConnection
-    @State private var password: String
-    @State private var sshPassword: String
-    @State private var secrets: [String: String] = [:]
-    @State private var url: String
-    @State private var tab = Tab.general
-    @State private var status: Status?
+    @State private var drafts: [UUID: Draft] = [:]
+    @State private var originals: [UUID: Draft] = [:]
+    @State private var added: [UUID] = []
+    @State private var selection: UUID?
     @State private var search = ""
-    @FocusState private var isEditingURL: Bool
+    @State private var status: Status?
+    @State private var isAdding = false
+    @State private var isDiscarding = false
 
-    init(editing: Editing) {
-        isNew = editing.isNew
-        _draft = State(initialValue: editing.connection)
-        _password = State(initialValue: Keychain.password(for: editing.connection.id) ?? "")
-        _sshPassword = State(initialValue: Keychain.password(for: editing.connection.id, ssh: true) ?? "")
-        _url = State(initialValue: editing.connection.url)
+    private var rows: [UUID] {
+        workspace.connections.map(\.id) + added.filter(isNew)
     }
 
-    private var engine: Engine? {
-        workspace.engine(draft.engine)
+    private var dirty: [Draft] {
+        rows.filter(isDirty).compactMap { drafts[$0] }
     }
 
-    private var connection: SavedConnection {
-        var connection = draft
+    private var selected: Draft? {
+        selection.flatMap { drafts[$0] }
+    }
+
+    var body: some View {
+        let isNewSelected = selection.map(isNew) == true
+        let canSave = dirty.allSatisfy(isReady)
+
+        VStack(spacing: 0) {
+            Text("Connections")
+                .font(.title3.weight(.semibold))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(16)
+
+            Divider()
+
+            HStack(spacing: 0) {
+                list
+                    .frame(width: 220)
+                Divider()
+                if let selection, let draft = Binding($drafts[selection]) {
+                    ConnectionForm(draft: draft.connection, password: draft.password, sshPassword: draft.sshPassword, secrets: draft.secrets, isNew: isNewSelected)
+                        .id(selection)
+                } else {
+                    ContentUnavailableView("No Connection", systemImage: "cylinder", description: Text("Add one with +."))
+                }
+            }
+
+            Divider()
+
+            HStack {
+                Button("Test Connection") { Task { await test() } }
+                    .disabled(selected.map(isComplete) != true)
+                statusView
+                Spacer()
+                Button("Cancel") { if dirty.isEmpty { dismiss() } else { isDiscarding = true } }
+                    .keyboardShortcut(.cancelAction)
+                    .confirmationDialog("Discard unsaved changes?", isPresented: $isDiscarding) {
+                        Button("Discard Changes", role: .destructive) { dismiss() }
+                    }
+                Button("Save") { if save() { dismiss() } }
+                    .keyboardShortcut(isNewSelected ? nil : .defaultAction)
+                    .disabled(!canSave)
+                Button("Connect", action: connect)
+                    .keyboardShortcut(isNewSelected ? .defaultAction : nil)
+                    .disabled(!canSave || selected.map(isReady) != true)
+            }
+            .padding(16)
+        }
+        .frame(width: 960, height: 600)
+        .onChange(of: workspace.editing, initial: true) {
+            guard let editing = workspace.editing else { return }
+            if let id = editing.connection { select(id) } else { add(workspace.engines.first { $0.connection == .network }?.id ?? "postgres") }
+        }
+        .onChange(of: rows) { old, new in
+            guard let selection, !new.contains(selection) else { return }
+            let index = min(old.firstIndex(of: selection) ?? 0, new.count - 1)
+            if new.indices.contains(index) { select(new[index]) } else { self.selection = nil }
+        }
+        .onChange(of: selection) { status = nil }
+        .onChange(of: selected?.connection.engine) { status = nil }
+    }
+
+    private var list: some View {
+        VStack(spacing: 0) {
+            TextField("Search", text: $search, prompt: Text("Search"))
+                .labelsHidden()
+                .textFieldStyle(.roundedBorder)
+                .padding(10)
+
+            ScrollViewReader { proxy in
+                List(rows.filter(matches), id: \.self, selection: Binding { selection } set: { if let id = $0 { select(id) } }) { id in
+                    row(id)
+                }
+                .listStyle(.sidebar)
+                .scrollContentBackground(.hidden)
+                .onChange(of: selection, initial: true) { if let selection { Task { proxy.scrollTo(selection) } } }
+            }
+
+            Divider()
+
+            HStack(spacing: 10) {
+                Button("Add Connection", systemImage: "plus") { isAdding = true }
+                    .popover(isPresented: $isAdding, arrowEdge: .bottom) {
+                        EngineList(pick: add)
+                            .frame(width: 260, height: 380)
+                    }
+                Button("Remove Connection", systemImage: "minus", action: remove)
+                    .disabled(selection == nil)
+                Spacer()
+            }
+            .labelStyle(.iconOnly)
+            .buttonStyle(.borderless)
+            .padding(.horizontal, 12)
+            .frame(height: 30)
+        }
+        .background(.black.opacity(0.1))
+        .confirmsDeletion(in: workspace)
+    }
+
+    @ViewBuilder private func row(_ id: UUID) -> some View {
+        if let connection = current(id) {
+            let engine = workspace.engine(connection.engine)?.name ?? connection.engine
+
+            HStack(spacing: 8) {
+                EngineIcon(engine: connection.engine)
+                    .frame(width: 18, height: 18)
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 5) {
+                        Text(connection.name.isEmpty ? "New \(engine) Connection" : connection.name)
+                            .lineLimit(1)
+                        if workspace.databases[id] != nil {
+                            Circle()
+                                .fill(.green)
+                                .frame(width: 6, height: 6)
+                                .help("Connected")
+                        }
+                    }
+                    Text(engine)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                if let draft = drafts[id], isDirty(id) {
+                    if isReady(draft) {
+                        Circle()
+                            .fill(.secondary)
+                            .frame(width: 6, height: 6)
+                            .help("Unsaved changes")
+                    } else {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.yellow)
+                            .help("Needs a name and every required field before it can be saved")
+                    }
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    @ViewBuilder private var statusView: some View {
+        switch status {
+        case .testing:
+            ProgressView().controlSize(.small)
+        case .connected(let text):
+            HStack(spacing: 6) {
+                Circle().fill(.green).frame(width: 8, height: 8)
+                Text(text)
+            }
+        case .failed(let message):
+            Text(message)
+                .foregroundStyle(.red)
+                .lineLimit(2)
+                .help(message)
+        case nil:
+            EmptyView()
+        }
+    }
+
+    private func current(_ id: UUID) -> SavedConnection? {
+        drafts[id]?.connection ?? workspace.connection(id)
+    }
+
+    private func matches(_ id: UUID) -> Bool {
+        guard !search.isEmpty, let connection = current(id) else { return true }
+        return connection.name.localizedCaseInsensitiveContains(search) || (workspace.engine(connection.engine)?.name ?? connection.engine).localizedCaseInsensitiveContains(search)
+    }
+
+    private func isNew(_ id: UUID) -> Bool {
+        workspace.connection(id) == nil
+    }
+
+    private func isDirty(_ id: UUID) -> Bool {
+        drafts[id] != nil && drafts[id] != originals[id]
+    }
+
+    private func isComplete(_ draft: Draft) -> Bool {
+        (workspace.engine(draft.connection.engine)?.fields ?? []).filter(\.required).allSatisfy { field in
+            (field.kind == .secret ? draft.secrets[field.id] : field.id == "database" ? draft.connection.database : draft.connection.fields[field.id])?.isEmpty == false
+        }
+    }
+
+    private func isReady(_ draft: Draft) -> Bool {
+        !draft.connection.name.isEmpty && isComplete(draft)
+    }
+
+    private func saved(_ draft: Draft) -> SavedConnection {
+        var connection = draft.connection
+        let engine = workspace.engine(connection.engine)
         switch engine?.connection {
         case .file:
             (connection.host, connection.port, connection.user, connection.database) = ("", nil, "", "")
@@ -58,75 +239,85 @@ struct ConnectionSheet: View {
         return connection
     }
 
-    private var isComplete: Bool {
-        (engine?.fields ?? []).filter(\.required).allSatisfy { field in
-            (field.kind == .secret ? secrets[field.id] : field.id == "database" ? draft.database : draft.fields[field.id])?.isEmpty == false
+    private func select(_ id: UUID) {
+        if drafts[id] == nil, let connection = workspace.connection(id) {
+            let draft = Draft(connection: connection, password: Keychain.password(for: id) ?? "", sshPassword: Keychain.password(for: id, ssh: true) ?? "", secrets: workspace.secrets(of: connection))
+            drafts[id] = draft
+            originals[id] = draft
+        }
+        selection = id
+    }
+
+    private func add(_ engine: String) {
+        var connection = SavedConnection(engine: engine)
+        if let next = workspace.engine(engine) { connection.adopt(next, from: nil) }
+        drafts[connection.id] = Draft(connection: connection)
+        added.append(connection.id)
+        selection = connection.id
+        isAdding = false
+    }
+
+    private func remove() {
+        guard let selection else { return }
+        if isNew(selection) {
+            added.removeAll { $0 == selection }
+        } else {
+            workspace.deleting = workspace.connection(selection)
         }
     }
+
+    private func test() async {
+        guard let id = selection, let draft = drafts[id] else { return }
+        status = .testing
+        let result: Status
+        do {
+            let (server, duration) = try await workspace.test(saved(draft), password: draft.password, sshPassword: draft.connection.ssh.auth == .password ? draft.sshPassword : "", secrets: draft.secrets)
+            result = .connected("Connected · \(server) · \(duration.formatted(.units(allowed: [.milliseconds])))")
+        } catch {
+            result = .failed(error.localizedDescription)
+        }
+        if selection == id { status = result }
+    }
+
+    private func save() -> Bool {
+        do {
+            for draft in dirty {
+                let isNetwork = workspace.engine(draft.connection.engine)?.connection == .network
+                try workspace.save(saved(draft), password: isNetwork ? draft.password : "", sshPassword: draft.sshPassword, secrets: draft.secrets)
+            }
+            return true
+        } catch {
+            status = .failed(error.localizedDescription)
+            return false
+        }
+    }
+
+    private func connect() {
+        guard let id = selection, let draft = drafts[id], save() else { return }
+        dismiss()
+        if !workspace.isOpen(id) { workspace.open(id, password: draft.password.isEmpty ? nil : draft.password) }
+    }
+}
+
+private struct EngineList: View {
+    private static let aliases: [String: [String]] = ["mssql": ["mssql", "ms sql", "sql server", "azure"], "mongodb": ["mongo", "atlas"]]
+
+    let pick: (String) -> Void
+
+    @Environment(Workspace.self) private var workspace
+    @State private var search = ""
 
     var body: some View {
-        VStack(spacing: 0) {
-            Text(isNew ? "New Connection" : "Edit Connection")
-                .font(.title3.weight(.semibold))
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(16)
+        let engines = workspace.engines.filter(matches)
 
-            Divider()
-
-            HStack(spacing: 0) {
-                engineList
-                    .frame(width: 240)
-                Divider()
-                details
-            }
-
-            Divider()
-
-            HStack {
-                Button("Test Connection") { Task { await test() } }
-                    .disabled(!isComplete)
-                statusView
-                Spacer()
-                Button("Cancel") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Button(isNew ? "Connect" : "Save", action: save)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(draft.name.isEmpty || !isComplete)
-            }
-            .padding(16)
-        }
-        .frame(width: 960, height: 600)
-        .onAppear { secrets = workspace.secrets(of: draft) }
-        .onChange(of: draft) {
-            if !isEditingURL { url = draft.url }
-        }
-        .onChange(of: isEditingURL) {
-            if !isEditingURL { url = draft.url }
-        }
-        .onChange(of: url) {
-            let pasted: String = ConnectionURL.lastURL(in: url)
-            if pasted != url {
-                url = pasted
-                return
-            }
-            guard isEditingURL, let parsed = ConnectionURL(url, engine: draft.engine), isNew || parsed.engine == draft.engine else { return }
-            draft.apply(parsed)
-            if let parsedPassword = parsed.password { password = parsedPassword }
-        }
-        .onChange(of: draft.engine) {
-            status = nil
-            if engine?.connection != .network || engine?.tls == false && tab == .ssl { tab = .general }
-        }
-    }
-
-    private var engineList: some View {
         VStack(spacing: 8) {
             TextField("Search", text: $search, prompt: Text("Search"))
                 .labelsHidden()
                 .textFieldStyle(.roundedBorder)
                 .padding([.horizontal, .top], 10)
+                .onSubmit { if let engine = engines.first { pick(engine.id) } }
 
-            List(workspace.engines.filter(matches), selection: Binding { draft.engine } set: { if let id = $0 { select(id) } }) { engine in
+            List(engines, selection: Binding<String?> { nil } set: { if let id = $0 { pick(id) } }) { engine in
                 Label {
                     Text(engine.name)
                 } icon: {
@@ -134,27 +325,62 @@ struct ConnectionSheet: View {
                         .frame(width: 18, height: 18)
                 }
                 .frame(height: 24)
-                .foregroundStyle(isNew ? .primary : .secondary)
             }
             .listStyle(.sidebar)
             .scrollContentBackground(.hidden)
         }
-        .disabled(!isNew)
-        .background(.black.opacity(0.1))
     }
 
     private func matches(_ engine: Engine) -> Bool {
         let aliases = Self.aliases[engine.id] ?? []
         return search.isEmpty || engine.name.localizedCaseInsensitiveContains(search) || aliases.contains { $0.localizedCaseInsensitiveContains(search) }
     }
+}
 
-    private var details: some View {
+private struct ConnectionForm: View {
+    private enum Tab {
+        case general, ssl, ssh
+    }
+
+    @Binding var draft: SavedConnection
+    @Binding var password: String
+    @Binding var sshPassword: String
+    @Binding var secrets: [String: String]
+    let isNew: Bool
+
+    @Environment(Workspace.self) private var workspace
+    @State private var url: String
+    @State private var tab = Tab.general
+    @FocusState private var isEditingURL: Bool
+
+    init(draft: Binding<SavedConnection>, password: Binding<String>, sshPassword: Binding<String>, secrets: Binding<[String: String]>, isNew: Bool) {
+        _draft = draft
+        _password = password
+        _sshPassword = sshPassword
+        _secrets = secrets
+        self.isNew = isNew
+        _url = State(initialValue: draft.wrappedValue.url)
+    }
+
+    private var engine: Engine? {
+        workspace.engine(draft.engine)
+    }
+
+    var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 EngineIcon(engine: draft.engine)
                     .frame(width: 20, height: 20)
-                Text(engine?.name ?? draft.engine)
-                    .fontWeight(.semibold)
+                if isNew {
+                    Picker("Engine", selection: Binding { draft.engine } set: { change($0) }) {
+                        ForEach(workspace.engines) { Text($0.name).tag($0.id) }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                } else {
+                    Text(engine?.name ?? draft.engine)
+                        .fontWeight(.semibold)
+                }
                 Spacer()
                 if engine?.connection == .network {
                     Picker("Section", selection: $tab) {
@@ -181,6 +407,25 @@ struct ConnectionSheet: View {
             .formStyle(.columns)
             .padding(20)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        }
+        .onChange(of: draft) {
+            if !isEditingURL { url = draft.url }
+        }
+        .onChange(of: isEditingURL) {
+            if !isEditingURL { url = draft.url }
+        }
+        .onChange(of: url) {
+            let pasted: String = ConnectionURL.lastURL(in: url)
+            if pasted != url {
+                url = pasted
+                return
+            }
+            guard isEditingURL, let parsed = ConnectionURL(url, engine: draft.engine), isNew || parsed.engine == draft.engine else { return }
+            draft.apply(parsed)
+            if let parsedPassword = parsed.password { password = parsedPassword }
+        }
+        .onChange(of: draft.engine) {
+            if engine?.connection != .network || engine?.tls == false && tab == .ssl { tab = .general }
         }
     }
 
@@ -338,25 +583,6 @@ struct ConnectionSheet: View {
             .padding(.top, 8)
     }
 
-    @ViewBuilder private var statusView: some View {
-        switch status {
-        case .testing:
-            ProgressView().controlSize(.small)
-        case .connected(let text):
-            HStack(spacing: 6) {
-                Circle().fill(.green).frame(width: 8, height: 8)
-                Text(text)
-            }
-        case .failed(let message):
-            Text(message)
-                .foregroundStyle(.red)
-                .lineLimit(2)
-                .help(message)
-        case nil:
-            EmptyView()
-        }
-    }
-
     private func captioned(_ caption: String, @ViewBuilder field: () -> some View) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             field().labelsHidden()
@@ -380,33 +606,19 @@ struct ConnectionSheet: View {
         }
     }
 
-    private func select(_ id: String) {
+    private func change(_ id: String) {
         guard let next = workspace.engine(id) else { return }
-        if let port = draft.port, port == engine?.defaultPort { draft.port = next.defaultPort }
-        draft.engine = id
-        draft.tls.mode = SavedConnection(engine: id).tls.mode
-        for field in next.fields where field.kind == .text && draft.fields[field.id] == nil {
-            draft.fields[field.id] = field.default
-        }
+        draft.adopt(next, from: engine)
     }
+}
 
-    private func test() async {
-        status = .testing
-        do {
-            let (server, duration) = try await workspace.test(connection, password: password, sshPassword: draft.ssh.auth == .password ? sshPassword : "", secrets: secrets)
-            status = .connected("Connected · \(server) · \(duration.formatted(.units(allowed: [.milliseconds])))")
-        } catch {
-            status = .failed(error.localizedDescription)
-        }
-    }
-
-    private func save() {
-        do {
-            try workspace.save(connection, password: engine?.connection == .network ? password : "", sshPassword: sshPassword, secrets: secrets)
-            dismiss()
-            if isNew { workspace.open(draft.id, password: password.isEmpty ? nil : password) }
-        } catch {
-            status = .failed(error.localizedDescription)
+private extension SavedConnection {
+    mutating func adopt(_ next: Engine, from previous: Engine?) {
+        if let port, port == previous?.defaultPort { self.port = next.defaultPort }
+        engine = next.id
+        tls.mode = SavedConnection(engine: next.id).tls.mode
+        for field in next.fields where field.kind == .text && fields[field.id] == nil {
+            fields[field.id] = field.default
         }
     }
 }

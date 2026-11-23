@@ -26,7 +26,7 @@ struct ContentView: View {
         }
         .frame(minWidth: 720, minHeight: 420)
         .onChange(of: undoManager, initial: true) { workspace.undoManager = undoManager }
-        .sheet(item: $workspace.editing) { ConnectionSheet(editing: $0) }
+        .sheet(isPresented: Binding { workspace.editing != nil } set: { if !$0 { workspace.editing = nil } }) { ConnectionSheet() }
         .sheet(item: $workspace.askingPassword) { PasswordPrompt(connection: $0) }
         .sheet(item: $workspace.exporting) { ExportProgress(export: $0).interactiveDismissDisabled() }
         .sheet(isPresented: Binding { workspace.dropping != nil } set: { if !$0 { workspace.dropping = nil } }) {
@@ -34,9 +34,15 @@ struct ContentView: View {
                 DropTableSheet(name: name) { workspace.dropTable(node) }
             }
         }
-        .confirmationDialog(
+        .confirmsDeletion(in: workspace, when: workspace.editing == nil)
+    }
+}
+
+extension View {
+    func confirmsDeletion(in workspace: Workspace, when isActive: Bool = true) -> some View {
+        confirmationDialog(
             "Delete “\(workspace.deleting?.name ?? "")”?",
-            isPresented: Binding { workspace.deleting != nil } set: { if !$0 { workspace.deleting = nil } },
+            isPresented: Binding { isActive && workspace.deleting != nil } set: { if !$0 { workspace.deleting = nil } },
             presenting: workspace.deleting
         ) { connection in
             Button("Delete", role: .destructive) { workspace.delete(connection.id) }
