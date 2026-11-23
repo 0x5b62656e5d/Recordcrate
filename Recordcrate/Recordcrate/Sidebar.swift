@@ -172,7 +172,9 @@ struct Sidebar: View {
         Button("Edit Connection…") { workspace.edit(id) }
             .keyboardShortcut(shortcuts[.editConnection]?.keyboardShortcut)
         Button("Duplicate") { workspace.duplicate(id) }
-        Button("Copy Connection URL") { workspace.copyURL(id) }
+        if workspace.engine(of: id)?.connection != .fields {
+            Button("Copy Connection URL") { workspace.copyURL(id) }
+        }
         Divider()
         Button("Refresh") { workspace.refresh(node) }
         Button("Disconnect") { workspace.disconnect(id) }
