@@ -12,7 +12,7 @@ async fn call(method: &str) -> Value {
 async fn ping() {
     let result: Value = call("ping").await;
     assert_eq!(result["name"], "recordcrate-drivers");
-    assert_eq!(result["protocol"], 8);
+    assert_eq!(result["protocol"], 9);
 }
 
 #[tokio::test]
@@ -41,6 +41,7 @@ async fn describe() {
                     "dialect": "postgres",
                     "features": [
                         "browse",
+                        "sort",
                         "execute",
                         "cancel",
                         "sessions",
@@ -61,6 +62,7 @@ async fn describe() {
                     "dialect": "postgres",
                     "features": [
                         "browse",
+                        "sort",
                         "execute",
                         "cancel",
                         "sessions",
@@ -81,6 +83,7 @@ async fn describe() {
                     "dialect": "mysql",
                     "features": [
                         "browse",
+                        "sort",
                         "execute",
                         "cancel",
                         "sessions",
@@ -101,6 +104,7 @@ async fn describe() {
                     "dialect": "mysql",
                     "features": [
                         "browse",
+                        "sort",
                         "execute",
                         "cancel",
                         "sessions",
@@ -119,7 +123,7 @@ async fn describe() {
                     "tls": false,
                     "schemas": false,
                     "dialect": "sqlite",
-                    "features": ["browse", "execute", "cancel", "apply", "structure", "alter", "graph"],
+                    "features": ["browse", "sort", "execute", "cancel", "apply", "structure", "alter", "graph"],
                 },
                 {
                     "id": "d1",
@@ -147,7 +151,7 @@ async fn describe() {
                     "tls": false,
                     "schemas": false,
                     "dialect": "sqlite",
-                    "features": ["browse", "execute", "apply", "structure", "alter", "graph"],
+                    "features": ["browse", "sort", "execute", "apply", "structure", "alter", "graph"],
                 },
                 {
                     "id": "redis",
@@ -169,6 +173,7 @@ async fn describe() {
                     "dialect": "clickhouse",
                     "features": [
                     "browse",
+                    "sort",
                     "execute",
                     "cancel",
                     "sessions",
@@ -187,6 +192,7 @@ async fn describe() {
                     "dialect": "tsql",
                     "features": [
                         "browse",
+                        "sort",
                         "execute",
                         "cancel",
                         "sessions",
@@ -205,7 +211,7 @@ async fn describe() {
                     "tls": true,
                     "schemas": false,
                     "dialect": "mongo",
-                    "features": ["browse", "execute", "cancel", "apply", "structure", "alter"],
+                    "features": ["browse", "sort", "execute", "cancel", "apply", "structure", "alter"],
                 },
             ]
         })

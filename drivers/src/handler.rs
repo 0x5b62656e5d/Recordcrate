@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-const PROTOCOL_VERSION: u32 = 8;
+const PROTOCOL_VERSION: u32 = 9;
 
 pub type State = Arc<Mutex<Option<Arc<Session>>>>;
 
@@ -60,6 +60,7 @@ fn describe() -> Value {
                 "dialect": "postgres",
                 "features": [
                     "browse",
+                    "sort",
                     "execute",
                     "cancel",
                     "sessions",
@@ -81,6 +82,7 @@ fn describe() -> Value {
                 "dialect": "postgres",
                 "features": [
                     "browse",
+                    "sort",
                     "execute",
                     "cancel",
                     "sessions",
@@ -102,6 +104,7 @@ fn describe() -> Value {
                 "dialect": "mysql",
                 "features": [
                     "browse",
+                    "sort",
                     "execute",
                     "cancel",
                     "sessions",
@@ -123,6 +126,7 @@ fn describe() -> Value {
                 "dialect": "mysql",
                 "features": [
                     "browse",
+                    "sort",
                     "execute",
                     "cancel",
                     "sessions",
@@ -142,7 +146,16 @@ fn describe() -> Value {
                 "schemas": false,
                 "types": sqlite::structure::TYPES,
                 "dialect": "sqlite",
-                "features": ["browse", "execute", "cancel", "apply", "structure", "alter", "graph"],
+                "features": [
+                    "browse",
+                    "sort",
+                    "execute",
+                    "cancel",
+                    "apply",
+                    "structure",
+                    "alter",
+                    "graph",
+                ],
             },
             {
                 "id": "d1",
@@ -171,7 +184,15 @@ fn describe() -> Value {
                 "schemas": false,
                 "types": sqlite::structure::TYPES,
                 "dialect": "sqlite",
-                "features": ["browse", "execute", "apply", "structure", "alter", "graph"],
+                "features": [
+                    "browse",
+                    "sort",
+                    "execute",
+                    "apply",
+                    "structure",
+                    "alter",
+                    "graph",
+                ],
             },
             {
                 "id": "redis",
@@ -195,6 +216,7 @@ fn describe() -> Value {
                 "dialect": "clickhouse",
                 "features": [
                     "browse",
+                    "sort",
                     "execute",
                     "cancel",
                     "sessions",
@@ -214,6 +236,7 @@ fn describe() -> Value {
                 "dialect": "tsql",
                 "features": [
                     "browse",
+                    "sort",
                     "execute",
                     "cancel",
                     "sessions",
@@ -233,7 +256,15 @@ fn describe() -> Value {
                 "schemas": false,
                 "types": mongodb::TYPES,
                 "dialect": "mongo",
-                "features": ["browse", "execute", "cancel", "apply", "structure", "alter"],
+                "features": [
+                    "browse",
+                    "sort",
+                    "execute",
+                    "cancel",
+                    "apply",
+                    "structure",
+                    "alter",
+                ],
             },
         ]
     })
