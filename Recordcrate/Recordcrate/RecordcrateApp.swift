@@ -43,7 +43,7 @@ import Truss
                 Button("Save Changes") { if let structure { structure.commit() } else { browse?.commit() } }
                     .keyboardShortcut(key(.saveChanges))
                     .disabled(!isPending)
-                Button("Preview SQL") { if let structure { structure.showPreview() } else { browse?.showPreview() } }
+                Button("Preview Changes") { if let structure { structure.showPreview() } else { browse?.showPreview() } }
                     .keyboardShortcut(key(.previewSQL))
                     .disabled(!isPending)
                 Button("Discard Changes") { if let structure { structure.discard() } else { browse?.discard() } }

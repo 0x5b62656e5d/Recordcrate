@@ -108,7 +108,7 @@ public nonisolated enum AppCommand: String, CaseIterable, Sendable {
         case .runAll: ("Run All", "Query", Shortcut("\r", [.shift, .command]))
         case .stop: ("Stop", "Query", Shortcut("."))
         case .saveChanges: ("Save Changes", "Editing", Shortcut("s"))
-        case .previewSQL: ("Preview SQL", "Editing", Shortcut("p", [.shift, .command]))
+        case .previewSQL: ("Preview Changes", "Editing", Shortcut("p", [.shift, .command]))
         case .discardChanges: ("Discard Changes", "Editing", nil)
         case .duplicateRow: ("Duplicate Row", "Table", Shortcut("d"))
         case .deleteRow: ("Delete Row", "Table", Shortcut("\u{8}", []))

@@ -208,7 +208,7 @@ struct TabArea: View {
                 .monospacedDigit()
             Group {
                 Button("Discard", action: discard)
-                Button("Preview SQL", action: preview)
+                Button("Preview", action: preview)
                 Button("Save", action: save)
                     .buttonStyle(.borderedProminent)
             }
@@ -220,7 +220,7 @@ struct TabArea: View {
 
     private func preview(_ sql: String, dialect: Dialect, dismiss: @escaping () -> Void, save: @escaping () -> Void) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Preview SQL")
+            Text("Preview Changes")
                 .font(.headline)
             SQLView(text: sql, dialect: dialect)
                 .clipShape(.rect(cornerRadius: 6))
