@@ -301,7 +301,7 @@ Result:
 - `affected` is the number of rows changed, or null when the statement doesn't report one.
 - `truncated` is true when there were more than `limit` rows.
 
-Cloudflare D1 runs `statement` as given, so it may hold several statements; the result is the last one's. Its results carry no declared types, so a column's `type` is the storage class of its first non-null value (`INTEGER`, `REAL`, `TEXT` or `BLOB`). D1 sends numbers as JSON, so integers beyond 2^53 lose precision and a whole `REAL` reads as an integer except in a `REAL` column.
+Cloudflare D1 runs `statement` as given, so it may hold several statements; the result is the last one's. Its results carry no declared types, so a column's `type` is the storage class of its values (`INTEGER`, `REAL`, `TEXT` or `BLOB`): `REAL` when any value has a fraction, otherwise that of the first non-null value. D1 sends numbers as JSON, so integers beyond 2^53 lose precision, and a whole `REAL` reads as an integer unless its column is `REAL`.
 
 A key-value reply becomes rows: a list is one row per item in a `value` column, a map is `field` and `value` columns, and anything else is a single row. Nested replies are rendered as JSON text.
 
