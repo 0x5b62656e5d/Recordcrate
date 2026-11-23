@@ -15,16 +15,16 @@ struct DatabaseSwitcher: View {
                 }
             }
         } label: {
-            HStack(spacing: 7) {
+            HStack(spacing: 8) {
                 if let connection = target?.connection {
                     EngineIcon(engine: connection.engine)
                         .frame(width: 14, height: 14)
-                    Text(connection.name)
+                    Text(clipped(connection.name, to: 28))
                         .fontWeight(.medium)
                     Image(systemName: "chevron.compact.right")
                         .imageScale(.small)
                         .foregroundStyle(.tertiary)
-                    Text(target?.database ?? "")
+                    Text(clipped(target?.database ?? "", to: 24))
                         .foregroundStyle(.secondary)
                 } else {
                     Text("No Database")
@@ -34,10 +34,10 @@ struct DatabaseSwitcher: View {
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(.tertiary)
             }
-            .padding(.horizontal, 6)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 2)
         }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
+        .help(target.map { "\($0.connection.name) › \($0.database)" } ?? "")
         .menuIndicator(.hidden)
         .disabled(workspace.target == nil)
     }
@@ -45,6 +45,12 @@ struct DatabaseSwitcher: View {
     private func isListed(_ connection: SavedConnection) -> Bool {
         guard workspace.databases[connection.id] != nil else { return false }
         return workspace.activeQuery.map { $0.id.connection == connection.id } ?? true
+    }
+
+    private func clipped(_ text: String, to limit: Int) -> String {
+        guard text.count > limit else { return text }
+        let half: Int = (limit - 1) / 2
+        return "\(text.prefix(limit - 1 - half))…\(text.suffix(half))"
     }
 
     private var target: (connection: SavedConnection, database: String)? {
