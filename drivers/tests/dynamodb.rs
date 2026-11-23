@@ -1098,10 +1098,9 @@ async fn errors(endpoint: &str, state: &State, prefix: &str) {
     )
     .await
     .unwrap_err();
-    assert!(
-        unreachable.starts_with("dispatch failure"),
-        "{}",
-        unreachable
+    assert_eq!(
+        unreachable,
+        "Can't reach https://recordcrate-missing.invalid"
     );
     assert!(!unreachable.contains("DispatchFailure"), "{}", unreachable);
 

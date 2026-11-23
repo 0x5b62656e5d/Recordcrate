@@ -93,7 +93,19 @@ impl Session {
             .unwrap_or_else(|| DEFAULT_REGION.to_string());
 
         let client: Client = Client::new(&config);
-        client.list_tables().limit(1).send().await.map_err(clean)?;
+        client
+            .list_tables()
+            .limit(1)
+            .send()
+            .await
+            .map_err(|err| match err {
+                SdkError::DispatchFailure(_) | SdkError::TimeoutError(_) => {
+                    let host: String = field(ENDPOINT)
+                        .unwrap_or_else(|| format!("dynamodb.{}.amazonaws.com", region));
+                    format!("Can't reach {}", host).into()
+                }
+                err => clean(err),
+            })?;
         log::info!("Connected to {} in {}", SERVER, region);
 
         let session: Session = Session {
