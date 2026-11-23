@@ -53,17 +53,64 @@ struct Plan {
 
 struct Rebuild {
     after: Vec<String>,
+    batched: bool,
     before: Vec<String>,
     body: Vec<String>,
     checked: bool,
 }
 
 struct Pragmas {
+    deferred: bool,
     foreign_keys: bool,
     legacy_alter_table: bool,
 }
 
+pub struct Batch {
+    pub rebuilt: Option<String>,
+    pub statements: Vec<String>,
+}
+
 pub fn alter(connection: &Connection, params: Alter) -> Result<Altered, Error> {
+    let pragmas: Pragmas = Pragmas {
+        deferred: false,
+        foreign_keys: connection.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?,
+        legacy_alter_table: connection
+            .query_row("PRAGMA legacy_alter_table", [], |row| row.get(0))?,
+    };
+    let (object, plan): (&str, Plan) = prepare(connection, &params, &pragmas)?;
+    let statements: Vec<String> = statements(&plan);
+    if params.preview {
+        return Ok(Altered { statements });
+    }
+
+    match &plan.rebuild {
+        Some(rebuild) => run_rebuild(connection, object, rebuild)?,
+        None => run_native(connection, &plan.native)?,
+    }
+    log::info!("Altered {} with {} statements", object, statements.len());
+
+    Ok(Altered { statements })
+}
+
+pub fn batch(connection: &Connection, params: &Alter) -> Result<Batch, Error> {
+    let pragmas: Pragmas = Pragmas {
+        deferred: true,
+        foreign_keys: true,
+        legacy_alter_table: false,
+    };
+    let (object, plan): (&str, Plan) = prepare(connection, params, &pragmas)?;
+
+    Ok(Batch {
+        rebuilt: plan.rebuild.as_ref().map(|_| object.to_string()),
+        statements: statements(&plan),
+    })
+}
+
+fn prepare<'a>(
+    connection: &Connection,
+    params: &'a Alter,
+    pragmas: &Pragmas,
+) -> Result<(&'a str, Plan), Error> {
     let object: &str = required(&params.object, "object")?;
     structure::alone(&params.changes)?;
     let creating: bool = params
@@ -81,25 +128,10 @@ pub fn alter(connection: &Connection, params: Alter) -> Result<Altered, Error> {
     {
         return Err("Views can't be altered".into());
     }
-    let pragmas: Pragmas = Pragmas {
-        foreign_keys: connection.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?,
-        legacy_alter_table: connection
-            .query_row("PRAGMA legacy_alter_table", [], |row| row.get(0))?,
-    };
 
-    let plan: Plan = plan(object, current.as_ref(), &pragmas, &params.changes)?;
-    let statements: Vec<String> = statements(&plan);
-    if params.preview {
-        return Ok(Altered { statements });
-    }
+    let plan: Plan = plan(object, current.as_ref(), pragmas, &params.changes)?;
 
-    match &plan.rebuild {
-        Some(rebuild) => run_rebuild(connection, object, rebuild)?,
-        None => run_native(connection, &plan.native)?,
-    }
-    log::info!("Altered {} with {} statements", object, statements.len());
-
-    Ok(Altered { statements })
+    Ok((object, plan))
 }
 
 fn statements(plan: &Plan) -> Vec<String> {
@@ -109,12 +141,16 @@ fn statements(plan: &Plan) -> Vec<String> {
     };
 
     let mut statements: Vec<String> = rebuild.before.clone();
-    statements.push("BEGIN".to_string());
+    if !rebuild.batched {
+        statements.push("BEGIN".to_string());
+    }
     statements.extend(rebuild.body.iter().cloned());
     if rebuild.checked {
         statements.push("PRAGMA foreign_key_check".to_string());
     }
-    statements.push("COMMIT".to_string());
+    if !rebuild.batched {
+        statements.push("COMMIT".to_string());
+    }
     statements.extend(rebuild.after.iter().cloned());
 
     statements
@@ -250,9 +286,25 @@ fn plan(
         .map(|column| column.name.clone())
         .collect();
 
+    let referenced: bool = !current.definition.referenced_by.is_empty()
+        || current
+            .definition
+            .foreign_keys
+            .iter()
+            .any(|key| key.references.table.eq_ignore_ascii_case(object));
+    if pragmas.deferred && referenced {
+        return Err(format!(
+            "{} can't be rebuilt while foreign keys reference it, because dropping the old table would fire them",
+            object
+        )
+        .into());
+    }
+
     let mut before: Vec<String> = Vec::new();
     let mut after: Vec<String> = Vec::new();
-    if pragmas.foreign_keys {
+    if pragmas.deferred {
+        before.push("PRAGMA defer_foreign_keys = ON".to_string());
+    } else if pragmas.foreign_keys {
         before.push("PRAGMA foreign_keys = OFF".to_string());
         after.push("PRAGMA foreign_keys = ON".to_string());
     }
@@ -265,9 +317,10 @@ fn plan(
         native: Vec::new(),
         rebuild: Some(Rebuild {
             after,
+            batched: pragmas.deferred,
             before,
             body: rebuild(&model, object, &original),
-            checked: pragmas.foreign_keys,
+            checked: pragmas.foreign_keys && !pragmas.deferred,
         }),
     })
 }
