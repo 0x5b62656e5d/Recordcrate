@@ -22,7 +22,7 @@ Errors use JSON-RPC error objects:
 ### `ping`
 
 ```json
-{ "name": "recordcrate-drivers", "version": "0.1.0", "protocol": 8 }
+{ "name": "recordcrate-drivers", "version": "0.1.0", "protocol": 9 }
 ```
 
 ### `describe`
@@ -41,7 +41,7 @@ What the driver can connect to.
       "schemas": true,
       "dialect": "postgres",
       "types": ["bigint", "boolean", "text", "…"],
-      "features": ["browse", "execute", "cancel", "sessions", "apply", "structure", "alter", "comments", "graph"]
+      "features": ["browse", "sort", "execute", "cancel", "sessions", "apply", "structure", "alter", "comments", "graph"]
     }
   ]
 }
@@ -66,6 +66,7 @@ What the driver can connect to.
 | Feature | Meaning |
 |---|---|
 | `browse` | Tables or keys can be browsed page by page |
+| `sort` | Browsed rows can be sorted by a column; without it, `browse` takes no `sort` |
 | `execute` | The query editor can run statements |
 | `cancel` | A running statement can be cancelled |
 | `sessions` | Query tabs get their own server sessions |
@@ -185,7 +186,7 @@ One page of rows from a table, a view, or a key-value database.
 - `object` is null for key-value engines, which browse the whole database.
 - `filter` is a key pattern for key-value engines (`sessions:*`). For other engines it is a SQL boolean expression applied as the `WHERE` clause, such as `download AND created_at > now() - interval '1 day'`. It is the user's own SQL and runs as written; the driver only makes sure it can't end the statement and start another. For the `mongo` dialect it is a query document written the way mongosh accepts it: unquoted keys, single or double quotes, trailing commas, `ObjectId("…")`, `ISODate("…")`, `new Date(…)`, `NumberLong`, `NumberInt`, `NumberDecimal`, `/regex/flags`, `true`, `false` and `null`, such as `{ age: { $gt: 30 }, name: /^a/i }`.
 - `page` is null for the first page, then the `next_page` of the previous result. It is opaque to the app.
-- `sort` columns must be columns of the object; anything else is an error. MongoDB sorts by any field, adding `_id` last so pages stay stable.
+- `sort` columns must be columns of the object; anything else is an error. MongoDB sorts by any field, adding `_id` last so pages stay stable. Engines without the `sort` feature take only an empty `sort`.
 
 Result:
 
@@ -262,7 +263,7 @@ MongoDB turns each change into one operation on the document whose `_id` is in `
 
 Key-value browse returns the columns `key`, `type`, `ttl` (seconds, null when the key never expires) and `value` (a short preview).
 
-Key-value databases are named `db0`, `db1`, and so on. Keys can't be sorted, so `sort` must be empty.
+Key-value databases are named `db0`, `db1`, and so on. Keys can't be sorted, so key-value engines leave out the `sort` feature.
 
 A key-value page can hold more than `limit` keys, or none while `next_page` is still set. Keys come back from the server in batches, and splitting a batch would skip keys whenever the keyspace changes between pages. A key can also appear on two pages.
 
