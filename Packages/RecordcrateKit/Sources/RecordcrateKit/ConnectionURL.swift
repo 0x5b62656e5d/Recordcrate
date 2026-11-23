@@ -15,6 +15,12 @@ public nonisolated struct ConnectionURL: Equatable, Sendable {
     private static let queryAllowed = CharacterSet.urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&=+"))
     private static let mysqlModes: [TLSMode: String] = [.disable: "DISABLED", .prefer: "PREFERRED", .require: "REQUIRED", .verifyCA: "VERIFY_CA", .verifyFull: "VERIFY_IDENTITY"]
 
+    public static func lastURL(in text: String) -> String {
+        guard let separator = text.range(of: "://", options: .backwards) else { return text }
+        let scheme = text[..<separator.lowerBound].reversed().prefix { $0.isLetter || $0.isNumber || "+.-".contains($0) }
+        return String(text[text.index(separator.lowerBound, offsetBy: -scheme.count)...])
+    }
+
     public init?(_ string: String, engine selected: String? = nil) {
         let string = string.trimmingCharacters(in: .whitespacesAndNewlines)
         if string.hasPrefix("/") || string.lowercased().hasPrefix("sqlite://") {

@@ -28,6 +28,19 @@ struct ConnectionURLTests {
         #expect(try #require(ConnectionURL("postgres://localhost/db\(query)")).tlsMode == mode)
     }
 
+    @Test(arguments: [
+        "postgresql://postgresql://u:p@db.example.com:5432/shop",
+        "postgresql://localhost:5432/postgresql://u:p@db.example.com:5432/shop",
+        "  postgresql://u:p@db.example.com:5432/shop",
+    ])
+    func keepsOnlyTheLastPastedURL(text: String) {
+        #expect(ConnectionURL.lastURL(in: text) == "postgresql://u:p@db.example.com:5432/shop")
+    }
+
+    @Test func leavesTextWithoutAURLAlone() {
+        #expect(ConnectionURL.lastURL(in: "/tmp/scratch.db") == "/tmp/scratch.db")
+    }
+
     @Test func parsesCockroachDB() throws {
         let url = try #require(ConnectionURL("cockroachdb://root@db.example.com:26257/defaultdb?sslmode=disable"))
 
