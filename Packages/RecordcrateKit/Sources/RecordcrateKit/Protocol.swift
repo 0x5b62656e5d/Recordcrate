@@ -19,7 +19,7 @@ public nonisolated struct Engine: Codable, Hashable, Identifiable, Sendable {
     }
 
     public enum Feature: String, Codable, Sendable {
-        case browse, execute, cancel, sessions, apply, structure, alter, comments, graph, keys
+        case browse, sort, execute, cancel, sessions, apply, structure, alter, comments, graph, keys
     }
 
     public let id: String
