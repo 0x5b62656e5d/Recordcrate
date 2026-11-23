@@ -214,11 +214,16 @@ impl Session {
             .iter()
             .enumerate()
             .map(|(index, name)| {
-                let class: &str = answer
+                let classes: Vec<&str> = answer
                     .rows
                     .iter()
-                    .find_map(|row| row.get(index).and_then(storage_class))
-                    .unwrap_or_default();
+                    .filter_map(|row| row.get(index).and_then(storage_class))
+                    .collect();
+                let class: &str = if classes.contains(&"REAL") {
+                    "REAL"
+                } else {
+                    classes.first().copied().unwrap_or_default()
+                };
 
                 Column {
                     editing: None,

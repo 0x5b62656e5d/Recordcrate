@@ -374,6 +374,7 @@ async fn statements(state: &State, name: &str) {
     );
     assert_eq!(result["columns"][0]["kind"], "integer");
     assert_eq!(result["columns"][1]["kind"], "text");
+    assert_eq!(result["columns"][2]["type"], "REAL");
     assert_eq!(result["affected"], Value::Null);
     assert_eq!(result["truncated"], false);
 
