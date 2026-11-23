@@ -292,7 +292,7 @@ enum Tab: Identifiable {
                 database: id.database ?? "",
                 schema: schema,
                 object: isKeys ? nil : name,
-                sort: sort.map { [$0] } ?? primaryKey.map { Sort(column: $0, descending: false) },
+                sort: sort.map { [$0] } ?? (engine.has(.sort) ? primaryKey.map { Sort(column: $0, descending: false) } : []),
                 filter: filter.isEmpty ? nil : filter,
                 limit: Self.exportPageSize,
                 page: token
@@ -371,7 +371,7 @@ enum Tab: Identifiable {
     }
 
     func toggleSort(_ column: String) {
-        guard !isKeys, !isLoading else { return }
+        guard engine.has(.sort), !isLoading else { return }
         leave { [self] in
             sort = switch sort {
             case let sort? where sort.column == column: sort.descending ? nil : Sort(column: column, descending: true)
