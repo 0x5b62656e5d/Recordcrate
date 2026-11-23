@@ -38,6 +38,7 @@ public nonisolated struct SavedConnection: Codable, Hashable, Identifiable, Send
     public var path = ""
     public var tls: TLS
     public var options: [String: String] = [:]
+    public var fields: [String: String] = [:]
     public var passwordPolicy = PasswordPolicy.keychain
     public var safeMode = SafeMode.off
     public var ssh = SSH()
@@ -47,7 +48,8 @@ public nonisolated struct SavedConnection: Codable, Hashable, Identifiable, Send
         tls = TLS(mode: ["postgres", "cockroachdb", "mysql", "mariadb", "mssql", "mongodb"].contains(engine) ? .prefer : .disable)
     }
 
-    public func connectParams(password: String?, tunnelPort: Int? = nil) -> ConnectParams {
+    public func connectParams(password: String?, secrets: [String: String] = [:], tunnelPort: Int? = nil) -> ConnectParams {
+        let fields = self.fields.merging(secrets) { $1 }.filter { !$0.value.isEmpty }
         var params = ConnectParams(
             engine: engine,
             host: host.nilIfEmpty,
@@ -58,6 +60,7 @@ public nonisolated struct SavedConnection: Codable, Hashable, Identifiable, Send
             path: path.nilIfEmpty,
             tls: tls,
             options: options.isEmpty ? nil : options,
+            fields: fields.isEmpty ? nil : fields,
             readOnly: safeMode == .readOnly
         )
         if let tunnelPort {
@@ -105,7 +108,7 @@ public nonisolated struct ConnectionStore: Sendable {
     }
 }
 
-// Lets connections saved before safe mode, SSH and options existed decode, as off or empty.
+// Lets connections saved before safe mode, SSH, options and fields existed decode, as off or empty.
 extension KeyedDecodingContainer {
     nonisolated func decode(_ type: [String: String].Type, forKey key: Key) throws -> [String: String] {
         try decodeIfPresent(type, forKey: key) ?? [:]

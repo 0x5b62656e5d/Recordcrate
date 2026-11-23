@@ -51,6 +51,32 @@ struct ConnectionStoreTests {
         #expect(connections.first?.ssh == SavedConnection.SSH())
         #expect(connections.first?.ssh.enabled == false)
         #expect(connections.first?.options == [:])
+        #expect(connections.first?.fields == [:])
+    }
+
+    @Test func roundTripsFieldsWithoutSecrets() throws {
+        var d1 = SavedConnection(engine: "d1")
+        d1.name = "cloudflare"
+        d1.fields = ["account_id": "0123abcd"]
+        d1.database = "shop"
+
+        try store.save([d1])
+
+        #expect(try store.load() == [d1])
+        let saved = try String(contentsOf: store.url, encoding: .utf8)
+        #expect(saved.contains("0123abcd"))
+        #expect(!saved.contains("api_token"))
+    }
+
+    @Test func sendsFieldsWithSecretsOnlyWhenThereAreSome() {
+        var connection = SavedConnection(engine: "d1")
+        #expect(connection.connectParams(password: nil).fields == nil)
+
+        connection.fields = ["account_id": "0123abcd", "region": ""]
+        let params = connection.connectParams(password: nil, secrets: ["api_token": "secret", "unused": ""])
+
+        #expect(params.fields == ["account_id": "0123abcd", "api_token": "secret"])
+        #expect(params.password == nil)
     }
 
     @Test func sendsOptionsOnlyWhenThereAreSome() {
