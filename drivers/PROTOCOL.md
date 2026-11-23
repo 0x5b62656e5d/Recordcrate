@@ -101,6 +101,8 @@ Fields an engine doesn't use are ignored. `tls` may be omitted, which means `dis
 
 `fields` maps the `id`s of an engine's declared fields to their values, secrets included, and may be omitted. Only engines with `"connection": "fields"` read it. Cloudflare D1 takes `account_id` and `api_token`, a token with D1 Read permission, or D1 Edit to change anything.
 
+Amazon DynamoDB takes `region`, `endpoint`, `profile`, `access_key_id` and `secret_access_key`, all optional, and ignores `database`. `endpoint` points the client at DynamoDB Local or another compatible server instead of AWS. Credentials come from the access key ID and secret access key when both are given (one without the other is an error), otherwise from `profile`, otherwise from the default chain: environment, shared config and SSO, then the instance or container role. `region` falls back to the profile's region, then `us-east-1`.
+
 `options` holds engine-specific settings taken from a connection URL's query string, and may be omitted. MongoDB reads `"srv": "true"` for a `mongodb+srv://` address, whose hosts come from DNS SRV records and which takes no port, and passes every other option (`authSource`, `replicaSet`, …) on as a URI option. Its `host` may also list several seeds, `a:27017,b:27017`. Credentials authenticate against `admin` unless `authSource` names another database.
 
 `read_only: true` makes the driver refuse every write, enforced as close to the server as the engine allows, so it holds for query tabs too. `apply` fails with `"This connection is read-only"`.
@@ -108,6 +110,8 @@ Fields an engine doesn't use are ignored. `tls` may be omitted, which means `dis
 Microsoft SQL Server has no read-only session. There `read_only` refuses `apply` and `alter`, rejects `COMMIT` and `ROLLBACK`, and runs each `execute` inside a transaction that is always rolled back, failing if a statement ended that transaction early. Dynamic SQL, procedures and non-transactional commands can still write, so on Microsoft SQL Server it is a safeguard, not a guarantee.
 
 Cloudflare D1 allows no `PRAGMA query_only`. There `read_only` refuses `apply` and `alter`, and `execute` runs a statement only when SQLite's own plan for it, from `EXPLAIN`, opens no write transaction. It takes one statement at a time, so `SELECT 1; DELETE …` is refused whole.
+
+Amazon DynamoDB has no read-only session. There `read_only` refuses `apply` and `alter`, and `execute` runs only `SELECT` statements; a script with anything else is refused whole.
 
 MongoDB has no read-only session either. There `read_only` refuses `apply` and `alter`, and `execute` runs only reads: `find`, `findOne`, `countDocuments`, `distinct`, `aggregate` without `$out` or `$merge`, `getCollectionNames`, `show`, and `runCommand` with a command known to only read, such as `ping`, `hello`, `dbStats`, `collStats`, `listIndexes` or `explain`.
 
@@ -134,6 +138,8 @@ Result:
 ```
 
 `database` is the database the connection landed on, which becomes the current one in the app.
+
+Amazon DynamoDB reports its server as `Amazon DynamoDB` and lands on a database named after the region, its only one. Its tables are the objects. Errors are DynamoDB's own messages; a request that can't reach the endpoint says why, e.g. `dispatch failure: io error: … dns error: …`.
 
 Cloudflare D1 talks to the Cloudflare API over HTTPS. Its databases are the account's D1 databases, named as in the dashboard. Without a database in `connect` it lands on the first by name, and it fails when the account has none. Cloudflare's own error messages are passed on, without SQLite's result code suffix. A request that Cloudflare rate limits is retried once, after the wait Cloudflare asks for, up to 10 seconds.
 
@@ -229,6 +235,14 @@ Table columns in a `browse` result also carry what editing needs. Query results 
 
 The result also has `"primary_key": ["id"]`, the primary key's columns in order, or an empty list when the object has none or is a view.
 
+An Amazon DynamoDB page runs `SELECT * FROM "table"`, with `WHERE` and the filter when one is given, as a PartiQL statement whose `Limit` is `limit`. DynamoDB applies the limit before the filter, so a page can be short or empty while `next_page`, DynamoDB's `NextToken`, is still set. The columns are the partition key, the sort key, then every other attribute in the order it first appears on the page, alphabetical within an item; a missing attribute is null. `type` lists the DynamoDB types seen on the page, such as `S | N`, or the declared type of a key with no items yet. Cells are:
+
+- `S` as is, `N` as DynamoDB's exact number text (kind `decimal`), `BOOL` as `true` or `false`, and `NULL` as null.
+- `B` as base64 (kind `text`).
+- `M` and `L` as JSON (kind `json`), with numbers written exactly, binary as base64 strings and sets as arrays. `SS`, `NS` and `BS` are JSON arrays (kind `json`).
+
+`primary_key` is the key schema. `total` is DescribeTable's `ItemCount`, which DynamoDB updates about every six hours, so `exact` is false; with a filter it is null.
+
 A MongoDB page's rows are its documents. The columns are `_id`, then every top-level field in the order it first appears on the page, and a missing field is null. `type` lists the BSON types seen on the page, such as `int | double`, and `kind` follows from them: mixed numbers share a numeric kind, and any object or array makes the column `json`. Scalars are text (an ObjectId as hex, a date as `2026-11-10 10:00:12.500+00:00`); objects and arrays are relaxed Extended JSON. `_id` is the primary key, with the default `ObjectId()`.
 
 ### `apply`
@@ -260,6 +274,8 @@ Cloudflare D1 has no `BEGIN`, so it sends the changes as one batch, which D1 run
 Result: `{ "statements": ["UPDATE …", "INSERT …", "DELETE …"], "affected": 3 }`. With `"preview": true`, nothing runs, `affected` is null, and `statements` shows the SQL with the values written in as literals so the user can read what will happen.
 
 MongoDB turns each change into one operation on the document whose `_id` is in `match`: `updateOne` with `$set` for an update, where null sets the field to null, `insertOne` for an insert, and `deleteOne` for a delete. A value is read as the BSON type the field already has in that document, or else the type it has in a sample of the collection, so an edited int stays an int and an edited object or array is read as JSON, Extended JSON or a mongosh literal. A field of unknown type is read as a mongosh literal when it is one, and as a string otherwise. `defaults` may only hold `_id` on an insert, which lets the server make a new ObjectId. `statements` are mongosh calls such as `db.users.updateOne({ _id: ObjectId("…") }, { $set: { name: "Ada" } })`. On a replica set or sharded cluster every change runs in one transaction; a standalone server has no transactions, so the changes run in order and an error also says what already applied, e.g. `"Change 3: … (changes 1, 2 already applied)"`.
+
+Amazon DynamoDB turns each change into one PartiQL statement with its values as parameters: `UPDATE "table" SET "a" = ? … REMOVE "b" WHERE <full key>` for an update, where null removes the attribute, `INSERT INTO "table" VALUE {'a': ?, …}` for an insert, which leaves out null values and fails when the key exists, and `DELETE FROM "table" WHERE <full key>` for a delete. Key attributes can't be changed in place, and nothing has a default. A value keeps the type the attribute already has in that item, or else the declared type of a key or the type seen in a sample of about 100 items, and is a string when none is known: `N` must be a number, `BOOL` `true` or `false`, `B` base64, `M` a JSON object and `L` a JSON array, and `SS`, `NS` and `BS` a non-empty JSON array of strings, numbers or base64 strings. Inside `M` and `L`, JSON objects, arrays, strings, numbers, booleans and null become `M`, `L`, `S`, `N`, `BOOL` and `NULL`, with numbers kept exactly as written. An update or delete first reads the item, failing if it doesn't exist, since DynamoDB deletes a missing item without an error. The statements run with `ExecuteTransaction`, so they land together; a transaction holds at most 100, so more changes run as several, and an error then also says what already applied, e.g. `"Change 101: … (changes 1–100 already applied)"`. `statements` show the PartiQL with the values written in, sets as `<<…>>`.
 
 Key-value browse returns the columns `key`, `type`, `ttl` (seconds, null when the key never expires) and `value` (a short preview).
 
@@ -306,6 +322,8 @@ Cloudflare D1 runs `statement` as given, so it may hold several statements; the 
 
 A key-value reply becomes rows: a list is one row per item in a `value` column, a map is `field` and `value` columns, and anything else is a single row. Nested replies are rendered as JSON text.
 
+Amazon DynamoDB runs `statement` as PartiQL with `ExecuteStatement`. It may hold several statements separated by `;`, which run in order; the result is the last one's. A `SELECT` follows `NextToken` until it has `limit` items or none remain, and `truncated` is true when it stopped with more pages left. Items are flattened as in `browse`, without the key columns first. A statement that returns no items and isn't a `SELECT` returns one row with a `result` column, such as `UPDATE succeeded`; `RETURNING` items come back as rows instead. `affected` is null, since DynamoDB doesn't report one.
+
 MongoDB's `find`, `aggregate` and `distinct` return documents flattened as in `browse`. A write returns one row summing it up (`insertedId`, `insertedIds`, `matchedCount`, `modifiedCount` and `upsertedId`, or `deletedCount`) and sets `affected`. `runCommand` returns its reply as one row, and `createIndex` the new index's name.
 
 ### `cancel`
@@ -317,6 +335,8 @@ MongoDB tags each statement with the comment `recordcrate:<query_id>`. Cancellin
 Microsoft SQL Server cancels with a TDS attention, after which its client library can't reuse the connection, so the driver closes it and the session's next statement reconnects. The session loses its temporary tables, `SET` options and open transaction. A result cut off at `limit` is read to the end inside a transaction, and otherwise for up to a second before it is cancelled the same way.
 
 Cloudflare D1 can't cancel: its HTTP requests run to the end on the server, so it leaves out `cancel`.
+
+Amazon DynamoDB cancels by abandoning the request in flight and sending no more: no further pages of a `SELECT` and no further statements of a script. A single write already sent may still land.
 
 ### `end_session`
 
@@ -366,6 +386,8 @@ Params `{ "database": "omnivault", "schema": "public", "object": "file_urls" }`.
 - `referenced_by` lists the foreign keys in other tables of the same database that point at this one: their name, the table they live in, their columns, and the columns here they reference. It is read-only; those keys are changed from their own table.
 - `options` drives the editor. `types` offers the engine's common types plus the database's own (enums, domains), and the field still accepts any type. `index_methods` is empty when the engine has only one kind of index. `comments` says whether columns and tables take comments. `sections` lists the parts of the table `alter` can change, drawn from `columns`, `primary_key`, `indexes`, `foreign_keys`, `checks` and `triggers`; the app offers editing only for those.
 
+Amazon DynamoDB lists the key attributes, then the other declared attributes (the keys of its indexes), then the attributes in a sample of about 100 items, each `type` a DynamoDB type such as `S` or `N | S`, and `nullable` unless the attribute is in the table's key or in every sampled item. They are read-only and `sections` is empty. `primary_key` is the key schema. Each global and local secondary index is listed with its keys as `columns`, `method` `global` or `local`, and `condition` its projection and, for a global index, its status, such as `projection INCLUDE (note), status ACTIVE`. `ddl` is the table's `CreateTable` request as JSON, usable with `aws dynamodb create-table --cli-input-json`. `size` is the table's size and its indexes' sizes as DynamoDB reports them.
+
 MongoDB infers `columns` from a sample of about 100 documents: every top-level field, its `type` the BSON types seen, and `nullable` when a sampled document lacks the field or holds null. They are read-only, so `sections` is `["indexes"]`. An index's `columns` are its fields and `method` their key type, one of `ascending`, `descending`, `hashed`, `text`, `2dsphere` and `2d`; when the keys mix types, `method` is null and each column reads `field type`, a form `add_index` also accepts. `condition` holds the index's other options as a mongosh document, such as `{ sparse: true }`, `{ expireAfterSeconds: 3600 }` or `{ partialFilterExpression: { … } }`. `_id_` is the primary index. `ddl` is mongosh: `db.createCollection` with the collection's options, such as its validator, and a `createIndex` call for each index, or `db.createView` for a view.
 
 ### `alter`
@@ -409,6 +431,7 @@ Changes a table's structure in one go, in the order given. With `"preview": true
 - Cloudflare D1 shares SQLite's plan but can't run `BEGIN` or turn foreign keys off, so it sends every statement as one batch, which D1 runs as a transaction. A rebuild starts with `PRAGMA defer_foreign_keys = ON` instead of turning foreign keys off, and D1 checks them when the batch ends. Dropping the old table would still fire the foreign keys that reference it, deleting or nulling rows through `ON DELETE` actions, so D1 refuses to rebuild a table any foreign key references, its own included. Errors can't name the change, and a rebuild's error names the table. `structure` reports no `size`.
 - Microsoft SQL Server runs everything in one transaction. Defaults are named constraints: changing or dropping one drops the existing constraint by its real name, and new ones are named `DF_<table>_<column>`. A new nullable column with a default fills existing rows. An identity column reports its default as `IDENTITY(seed,increment)`; it can be given when a column is created but not added to or removed from an existing one. Comments are `MS_Description` extended properties.
 - MongoDB takes `add_index`, whose `condition` is passed on as index options, `drop_index` and the three whole-table ops: `create_table` makes an empty collection and ignores its columns, and `truncate_table` deletes every document. `statements` are mongosh calls. Index changes can't be rolled back, so they run in order and an error says what already applied, as for MySQL.
+- Amazon DynamoDB takes only `create_table` and `drop_table`. `create_table` makes a table keyed on `primary_key`, a partition key and an optional sort key, whose columns' types must be `S`, `N` or `B`; other columns are ignored, billing is `PAY_PER_REQUEST`, and it waits up to 30 seconds for the table to become active. `truncate_table` is refused. `statements` are the API request as JSON after its name, `CreateTable {…}` or `DeleteTable {…}`.
 - An error rolls everything back and names the change, e.g. `"Change 2: column \"url\" contains null values"`.
 - A rebuild that fails as a whole, such as on the final foreign key check, names the table instead, e.g. `"Rebuilding file_urls: foreign key check failed: …"`.
 
