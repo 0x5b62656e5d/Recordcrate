@@ -64,7 +64,7 @@ struct StructureCards: View {
                 if expanded == row.id, isEditable(row, in: .indexes) {
                     indexEditor(row)
                 } else {
-                    let condition = index.condition.map { editor.engine.dialect == .mongo ? " \($0)" : " where \($0)" } ?? ""
+                    let condition = index.condition.map { [.mongo, .partiql].contains(editor.engine.dialect) ? " \($0)" : " where \($0)" } ?? ""
                     entry(row, in: \.indexes, isEdited: edited(row) { var index = $0; index.columns = editor.renamed(index.columns); return index }, detail: index.columns.joined(separator: ", ") + condition, note: index.primary && editor.canEdit(.primaryKey) ? "change via Primary key" : nil, canEdit: !index.primary && editor.canEdit(.indexes)) {
                         name(index.name, row)
                         if index.unique { Tag("unique") }
