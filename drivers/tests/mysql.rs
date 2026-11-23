@@ -378,7 +378,7 @@ async fn not_connected() {
     assert_eq!(err, "Not connected");
 
     let ping: Value = call(&state, "ping", json!({})).await.unwrap();
-    assert_eq!(ping["protocol"], 7);
+    assert_eq!(ping["protocol"], 8);
 }
 
 #[tokio::test]
