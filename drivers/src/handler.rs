@@ -1,5 +1,5 @@
 use crate::Error;
-use crate::engines::{Session, clickhouse, mongodb, mssql, mysql, postgres, redis, sqlite};
+use crate::engines::{Session, clickhouse, d1, mongodb, mssql, mysql, postgres, redis, sqlite};
 use crate::params::{
     self, Alter, Apply, Browse, Cancel, Connect, EndSession, Execute, Graph, Objects, Schemas,
     Structure,
@@ -143,6 +143,35 @@ fn describe() -> Value {
                 "types": sqlite::structure::TYPES,
                 "dialect": "sqlite",
                 "features": ["browse", "execute", "cancel", "apply", "structure", "alter", "graph"],
+            },
+            {
+                "id": "d1",
+                "name": "Cloudflare D1",
+                "connection": "fields",
+                "fields": [
+                    {
+                        "id": d1::ACCOUNT_ID,
+                        "label": "Account ID",
+                        "kind": "text",
+                        "placeholder": "32-character ID from the dashboard",
+                        "required": true,
+                        "default": null,
+                    },
+                    {
+                        "id": d1::API_TOKEN,
+                        "label": "API Token",
+                        "kind": "secret",
+                        "placeholder": "Token with D1 Read or Edit permission",
+                        "required": true,
+                        "default": null,
+                    },
+                ],
+                "default_port": null,
+                "tls": false,
+                "schemas": false,
+                "types": sqlite::structure::TYPES,
+                "dialect": "sqlite",
+                "features": ["browse", "execute", "apply", "structure", "alter", "graph"],
             },
             {
                 "id": "redis",
