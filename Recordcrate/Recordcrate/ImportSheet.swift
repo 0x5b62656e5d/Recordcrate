@@ -16,9 +16,7 @@ struct ImportSheet: View {
                     .foregroundStyle(.secondary)
             }
             if let problem = model.problem {
-                Text(problem)
-                    .foregroundStyle(.red)
-                    .textSelection(.enabled)
+                banner(problem, symbol: "xmark.octagon.fill", color: .red)
             }
             Group {
                 if model.kind == .sql { statements } else { table }
@@ -30,6 +28,11 @@ struct ImportSheet: View {
         .padding()
         .frame(width: 620)
         .interactiveDismissDisabled(model.isRunning)
+        .alert("The import of \(model.url.lastPathComponent) failed.", isPresented: Binding { model.failure != nil } set: { if !$0 { model.failure = nil } }, presenting: model.failure) { _ in
+            Button("OK") {}
+        } message: {
+            Text($0)
+        }
         .onAppear {
             // Otherwise the SQL preview takes the focus and swallows Return.
             Task { NSApp.keyWindow?.makeFirstResponder(nil) }
@@ -69,9 +72,8 @@ struct ImportSheet: View {
         if let source = model.source, model.table != nil {
             mapping(source)
         }
-        if !model.missing.isEmpty, model.table != nil, !model.columns.isEmpty {
-            Label("No value for \(model.missing.formatted(.list(type: .and))), which can't be empty.", systemImage: "exclamationmark.triangle")
-                .foregroundStyle(.orange)
+        if !model.warnings.isEmpty {
+            banner(model.warnings.joined(separator: "\n"), symbol: "exclamationmark.triangle.fill", color: .orange)
         }
     }
 
@@ -156,7 +158,7 @@ struct ImportSheet: View {
                 Label(message, systemImage: "checkmark.circle.fill")
                     .foregroundStyle(.green)
             case .failed(let message):
-                Text(message)
+                Label(message, systemImage: "xmark.octagon.fill")
                     .foregroundStyle(.red)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
@@ -173,6 +175,20 @@ struct ImportSheet: View {
                     .disabled(!model.canStart)
             }
         }
+    }
+
+    private func banner(_ text: String, symbol: String, color: Color) -> some View {
+        Label {
+            Text(text)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        } icon: {
+            Image(systemName: symbol)
+                .foregroundStyle(color)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(color.opacity(0.12), in: .rect(cornerRadius: 8))
     }
 
     private func choices(for column: String) -> [String] {

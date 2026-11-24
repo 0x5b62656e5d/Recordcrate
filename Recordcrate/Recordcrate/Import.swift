@@ -26,17 +26,20 @@ import UniformTypeIdentifiers
     var table: Node? { didSet { if table != oldValue { loadColumns() } } }
     var hasHeader = true { didSet { parse() } }
     var delimiter: Character { didSet { parse() } }
-    var emptyIsNull = true
+    var emptyIsNull = true { didSet { check() } }
     var isAtomic: Bool
     var source: ImportedTable?
     var problem: String?
     var columns: [Structure.Column] = []
-    var mapping: [String?] = []
+    var mapping: [String?] = [] { didSet { check() } }
     var statements: [String] = []
+    var warnings: [String] = []
+    var failure: String?
     var completed = 0
     var phase = Phase.ready
 
     @ObservationIgnored private var hasOwnTransactions = false
+    @ObservationIgnored private var generated: Set<String> = []
     @ObservationIgnored private let text: String
     @ObservationIgnored private let process: DriverProcess
     @ObservationIgnored private let finished: (Node?) -> Void
@@ -104,14 +107,10 @@ import UniformTypeIdentifiers
         [.mongo, .partiql].contains(engine.dialect)
     }
 
-    var missing: [String] {
-        guard table != nil, !takesNewColumns else { return [] }
-        return columns.filter { !$0.nullable && $0.default == nil }.map(\.name).filter { name in !chosen.contains { $0.name == name } }
-    }
-
     func start() {
         guard canStart else { return }
         completed = 0
+        failure = nil
         phase = .running
         task = Task {
             do {
@@ -119,7 +118,9 @@ import UniformTypeIdentifiers
                 phase = .finished("Imported \(plural(total, unit)).")
             } catch {
                 phase = .failed(message(for: error))
+                if !(error is CancellationError) { failure = message(for: error) }
             }
+            if !NSApp.isActive { NSApp.requestUserAttention(failure == nil ? .informationalRequest : .criticalRequest) }
             finished(kind == .sql ? nil : table)
         }
     }
@@ -165,6 +166,8 @@ import UniformTypeIdentifiers
                 let structure = try await process.structure(database: database, schema: schema, object: name)
                 guard table == .object(ref.connection, database, schema, name) else { return }
                 columns = structure.columns
+                // Integer keys are usually numbered by the server, whatever the schema says.
+                generated = Set(structure.primaryKey.filter { key in structure.columns.contains { $0.name == key && $0.type.lowercased().contains("int") } })
             } catch {
                 problem = error.localizedDescription
             }
@@ -178,6 +181,21 @@ import UniformTypeIdentifiers
             let found = names.first { $0 == column } ?? names.first { $0.lowercased() == column.lowercased() }
             if kind == .csv, !hasHeader { return names.indices.contains(index) ? names[index] : nil }
             return found ?? (takesNewColumns ? column : nil)
+        }
+    }
+
+    // What the server is certain to refuse, told apart from what only it can judge.
+    private func check() {
+        warnings = []
+        guard let source, table != nil, !columns.isEmpty, !takesNewColumns else { return }
+        for column in columns where !column.nullable && !generated.contains(column.name) {
+            guard let index = chosen.first(where: { $0.name == column.name })?.index else {
+                if column.default == nil { warnings.append("No value for \(column.name), which can't be empty.") }
+                continue
+            }
+            guard emptyIsNull || kind == .json, let first = source.rows.firstIndex(where: { $0[index] == nil }) else { continue }
+            let count = source.rows.count { $0[index] == nil }
+            warnings.append("\(plural(count, "row")) \(count == 1 ? "has" : "have") no value for \(column.name), which can't be empty. The first is row \((first + 1).formatted()).")
         }
     }
 
