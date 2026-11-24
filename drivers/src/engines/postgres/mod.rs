@@ -62,7 +62,7 @@ const COLUMNS_SQL: &str = "SELECT a.attname, format_type(a.atttypid, a.atttypmod
     NOT a.attnotnull, pg_get_expr(d.adbin, d.adrelid), \
     (SELECT array_agg(e.enumlabel::text ORDER BY e.enumsortorder) FROM pg_enum e \
         WHERE e.enumtypid = coalesce(b.oid, t.oid)), \
-    r.nspname, r.relname, r.attname, format_type(a.atttypid, NULL) \
+    r.nspname, r.relname, r.attname, format_type(a.atttypid, -1) \
     FROM pg_attribute a \
     JOIN pg_type t ON t.oid = a.atttypid \
     LEFT JOIN pg_type b ON b.oid = nullif(t.typbasetype, 0) \
