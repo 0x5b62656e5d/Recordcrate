@@ -6,7 +6,7 @@ protocol GridSource: AnyObject {
     var columns: [Page.Column] { get }
     var rows: [[String?]] { get }
     var offset: Int { get }
-    var sort: Sort? { get }
+    var sorts: [Sort] { get }
     var dialect: Dialect { get }
     var scroll: CGPoint? { get set }
     var selection: IndexSet { get set }
@@ -40,6 +40,8 @@ struct Grid: NSViewRepresentable {
         table.doubleAction = #selector(Coordinator.doubleClick(_:))
         table.menu = NSMenu()
         table.menu?.delegate = context.coordinator
+        table.headerView?.menu = NSMenu()
+        table.headerView?.menu?.delegate = context.coordinator
 
         let scroll = NSScrollView()
         scroll.documentView = table
@@ -104,9 +106,9 @@ struct Grid: NSViewRepresentable {
                 focusColumn = 1
             }
 
-            let indicator = source.sort.flatMap { NSImage(named: $0.descending ? "NSDescendingSortIndicator" : "NSAscendingSortIndicator") }
             for column in table.tableColumns {
-                table.setIndicatorImage(name(of: column) == source.sort?.column ? indicator : nil, in: column)
+                let sort = source.sorts.first { $0.column == name(of: column) }
+                table.setIndicatorImage(sort.flatMap { NSImage(named: $0.descending ? "NSDescendingSortIndicator" : "NSAscendingSortIndicator") }, in: column)
             }
             guard rowsChanged else {
                 guard restaged else { return }
@@ -219,6 +221,7 @@ struct Grid: NSViewRepresentable {
         func menuNeedsUpdate(_ menu: NSMenu) {
             menu.removeAllItems()
             guard let table else { return }
+            if menu === table.headerView?.menu { return fillHeaderMenu(menu) }
             let row = table.clickedRow >= 0 ? table.clickedRow : table.selectedRow
             let column = table.clickedColumn > 0 ? table.clickedColumn : focusColumn
             guard row >= 0 else { return }
@@ -228,8 +231,8 @@ struct Grid: NSViewRepresentable {
             if let tab, !tab.isKeys, let index, row < self.rows.count {
                 let column = columns[index]
                 let value = self.rows[row][index]
-                menu.addItem(Action.item("Filter by This Value") { tab.addFilter(Formats.condition(column, value, equal: true, dialect: tab.dialect)) })
-                menu.addItem(Action.item("Exclude This Value") { tab.addFilter(Formats.condition(column, value, equal: false, dialect: tab.dialect)) })
+                menu.addItem(Action.item("Filter by This Value") { tab.addCondition(.comparison(.equal(column, value))) })
+                menu.addItem(Action.item("Exclude This Value") { tab.addCondition(.comparison(.notEqual(column, value))) })
                 if let follow, column.references != nil, let value {
                     menu.addItem(Action.item("Open Referenced Row") { follow(column, value) })
                 }
@@ -275,6 +278,27 @@ struct Grid: NSViewRepresentable {
             menu.addItem(copyAs)
         }
 
+        private func fillHeaderMenu(_ menu: NSMenu) {
+            guard let tab, !tab.isKeys, let header = table?.headerView, let event = NSApp.currentEvent else { return }
+            let position = header.column(at: header.convert(event.locationInWindow, from: nil))
+            guard position > 0, let table, let index = Int(table.tableColumns[position].identifier.rawValue) else { return }
+            let column = columns[index]
+
+            if tab.engine.has(.sort) {
+                menu.addItem(Action.item("Sort Ascending") { tab.reload(sorts: [Sort(column: column.name, descending: false)]) })
+                menu.addItem(Action.item("Sort Descending") { tab.reload(sorts: [Sort(column: column.name, descending: true)]) })
+                if tab.sorts.contains(where: { $0.column != column.name }) {
+                    menu.addItem(Action.item("Then Sort Ascending") { tab.sort(column.name, descending: false) })
+                    menu.addItem(Action.item("Then Sort Descending") { tab.sort(column.name, descending: true) })
+                }
+                if tab.sorts.contains(where: { $0.column == column.name }) {
+                    menu.addItem(Action.item("Remove from Sort") { tab.removeSort(column.name) })
+                }
+                menu.addItem(.separator())
+            }
+            menu.addItem(Action.item("Filter by This Column…") { tab.newComparison = .new(column, dialect: tab.dialect) })
+        }
+
         func tableView(_ tableView: NSTableView, didClick tableColumn: NSTableColumn) {
             guard let name = name(of: tableColumn) else { return }
             source?.toggleSort(name)
@@ -296,7 +320,7 @@ struct Grid: NSViewRepresentable {
             case .csv: ([names] + shown).map { Formats.csv($0) }.joined(separator: "\r\n")
             case .json: JSONView.json(columns: order.map { columns[$0] }, rows: shown)
             case .markdown: Formats.markdown(columns: names.compactMap { $0 }, rows: shown)
-            case .in(let index): values.compactMap { $0[index] }.map { Formats.literal($0, kind: columns[index].kind, dialect: source?.dialect ?? .postgres) }.joined(separator: ", ")
+            case .in(let index): values.compactMap { $0[index] }.map { (source?.dialect ?? .postgres).literal($0, kind: columns[index].kind) }.joined(separator: ", ")
             }
             copyToPasteboard(text)
         }

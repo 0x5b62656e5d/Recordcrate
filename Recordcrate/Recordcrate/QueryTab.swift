@@ -171,7 +171,7 @@ import RecordcrateKit
     let truncated: Bool
     let duration: Duration
     let offset = 0
-    let sort: Sort? = nil
+    let sorts: [Sort] = []
     let dialect: Dialect
     @ObservationIgnored var scroll: CGPoint?
     var selection = IndexSet()

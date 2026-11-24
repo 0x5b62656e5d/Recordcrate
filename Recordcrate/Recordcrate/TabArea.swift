@@ -43,7 +43,8 @@ struct TabArea: View {
             if tab.isKeys {
                 filterField(tab)
             } else {
-                filterBar(tab)
+                FilterBar(tab: tab)
+                    .id(tab.id)
             }
             Divider()
             content(tab)
@@ -78,32 +79,10 @@ struct TabArea: View {
         return HStack {
             Image(systemName: "line.3.horizontal.decrease")
                 .foregroundStyle(.secondary)
-            TextField("Key pattern, e.g. sessions:*", text: $tab.filter)
+            TextField("Key pattern, e.g. sessions:*", text: $tab.keyPattern)
                 .textFieldStyle(.plain)
                 .font(.system(size: 12, design: .monospaced))
                 .onSubmit { tab.reload() }
-        }
-        .padding(.horizontal, 10)
-        .frame(height: 30)
-    }
-
-    private func filterBar(_ tab: BrowseTab) -> some View {
-        @Bindable var tab = tab
-
-        return HStack {
-            Image(systemName: "line.3.horizontal.decrease")
-                .foregroundStyle(tab.filter.isEmpty ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tint))
-            TextField("Filter", text: $tab.filterText, prompt: Text(tab.dialect == .mongo ? "{ field: value }" : "WHERE …"))
-                .textFieldStyle(.plain)
-                .font(.system(size: 12, design: .monospaced))
-                .onSubmit { tab.reload(filter: tab.filterText) }
-                .onExitCommand { tab.clearFilter() }
-            if !tab.filter.isEmpty || !tab.filterText.isEmpty {
-                Button("Clear Filter", systemImage: "xmark.circle.fill") { tab.clearFilter() }
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(.borderless)
-                    .foregroundStyle(.secondary)
-            }
         }
         .padding(.horizontal, 10)
         .frame(height: 30)

@@ -446,9 +446,9 @@ struct Editing: Equatable {
     }
 
     func follow(_ column: Page.Column, value: String, from id: Node) {
-        guard let reference = column.references, let database = id.database, let dialect = engine(of: id.connection)?.dialect else { return }
+        guard let reference = column.references, let database = id.database else { return }
         let node = Node.object(id.connection, database, reference.schema, reference.table)
-        let filter = "\(dialect.quote(reference.column)) = \(Formats.literal(value, kind: column.kind, dialect: dialect))"
+        let filter = Filter([.comparison(.equal(Page.Column(name: reference.column, type: column.type, kind: column.kind), value))])
 
         if case .browse(let tab)? = tabs.first(where: { $0.id == node }) {
             tab.reload(filter: filter)
@@ -538,7 +538,7 @@ struct Editing: Equatable {
         }
     }
 
-    private func openTab(_ node: Node, filter: String = "") {
+    private func openTab(_ node: Node, filter: Filter = Filter()) {
         if !tabs.contains(where: { $0.id == node }) {
             guard let tab = browseTab(node, filter: filter) else { return }
             tabs.append(.browse(tab))
@@ -546,11 +546,10 @@ struct Editing: Equatable {
         active = node
     }
 
-    private func browseTab(_ node: Node, filter: String = "") -> BrowseTab? {
+    private func browseTab(_ node: Node, filter: Filter = Filter()) -> BrowseTab? {
         guard let process = processes[node.connection], let connection = connection(node.connection), let engine = engine(connection.engine) else { return nil }
         let tab = BrowseTab(id: node, kind: kind(of: node), engine: engine, safeMode: connection.safeMode, process: process)
         tab.filter = filter
-        tab.filterText = filter
         tab.undoManager = undoManager
         tab.structure.undoManager = undoManager
         tab.structure.saved = { [weak self, weak tab] in

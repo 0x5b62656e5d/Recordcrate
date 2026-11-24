@@ -83,9 +83,12 @@ enum Tab: Identifiable {
     let structure: StructureEditor
     var page: Page?
     var pages: [(token: String?, offset: Int)] = [(nil, 0)]
-    var sort: Sort?
-    var filter = ""
-    var filterText = ""
+    var sorts: [Sort] = []
+    var filter = Filter()
+    var newComparison: Filter.Comparison?
+    var expressionText = ""
+    var keyPattern = ""
+    var fields: [Page.Column] = []
     var mode = Mode.data
     var isLoading = false
     var error: String?
@@ -136,6 +139,10 @@ enum Tab: Identifiable {
 
     var offset: Int {
         pages.last?.offset ?? 0
+    }
+
+    var filterExpression: String? {
+        isKeys ? (keyPattern.isEmpty ? nil : keyPattern) : filter.expression(dialect)
     }
 
     var isEditable: Bool {
@@ -292,8 +299,8 @@ enum Tab: Identifiable {
                 database: id.database ?? "",
                 schema: schema,
                 object: isKeys ? nil : name,
-                sort: sort.map { [$0] } ?? (engine.has(.sort) ? primaryKey.map { Sort(column: $0, descending: false) } : []),
-                filter: filter.isEmpty ? nil : filter,
+                sort: sorts.isEmpty && engine.has(.sort) ? primaryKey.map { Sort(column: $0, descending: false) } : sorts,
+                filter: filterExpression,
                 limit: Self.exportPageSize,
                 page: token
             ))
@@ -339,15 +346,18 @@ enum Tab: Identifiable {
             database: id.database ?? "",
             schema: schema,
             object: isKeys ? nil : name,
-            sort: sort.map { [$0] } ?? [],
-            filter: filter.isEmpty ? nil : filter,
+            sort: sorts,
+            filter: filterExpression,
             limit: Self.pageSize,
             page: pages.last?.token
         )
         let start = ContinuousClock.now
         do {
-            page = try await process.browse(request)
+            let page = try await process.browse(request)
+            self.page = page
             duration = .now - start
+            // A filtered or later page of a schemaless engine can lack fields the first page had.
+            fields = request.filter == nil && request.page == nil ? page.columns : fields.map { field in page.columns.first { $0.name == field.name } ?? field } + page.columns.filter { column in !fields.contains { $0.name == column.name } }
             reset()
         } catch {
             self.error = error.localizedDescription
@@ -371,36 +381,48 @@ enum Tab: Identifiable {
     }
 
     func toggleSort(_ column: String) {
-        guard engine.has(.sort), !isLoading else { return }
-        leave { [self] in
-            sort = switch sort {
-            case let sort? where sort.column == column: sort.descending ? nil : Sort(column: column, descending: true)
-            default: Sort(column: column, descending: false)
-            }
-            reload()
+        guard engine.has(.sort) else { return }
+        if sorts == [Sort(column: column, descending: false)] {
+            reload(sorts: [Sort(column: column, descending: true)])
+        } else if sorts == [Sort(column: column, descending: true)] {
+            reload(sorts: [])
+        } else {
+            reload(sorts: [Sort(column: column, descending: false)])
         }
     }
 
-    func reload(filter: String? = nil) {
+    func sort(_ column: String, descending: Bool) {
+        let sort = Sort(column: column, descending: descending)
+        var next = sorts
+        if let index = next.firstIndex(where: { $0.column == column }) { next[index] = sort } else { next.append(sort) }
+        reload(sorts: next)
+    }
+
+    func removeSort(_ column: String) {
+        reload(sorts: sorts.filter { $0.column != column })
+    }
+
+    func reload(filter: Filter? = nil, sorts: [Sort]? = nil) {
         guard !isLoading else { return }
         leave { [self] in
-            if let filter {
-                self.filter = filter
-                filterText = filter
-            }
+            if let filter { self.filter = filter }
+            if let sorts { self.sorts = sorts }
             pages = [(nil, 0)]
             Task { await load() }
         }
     }
 
-    func addFilter(_ condition: String) {
-        if dialect == .mongo { return reload(filter: filter.isEmpty ? condition : "{ $and: [\(filter), \(condition)] }") }
-        let current = filter.contains(/(?i)\bor\b/) ? "(\(filter))" : filter
-        reload(filter: filter.isEmpty ? condition : "\(current) AND \(condition)")
+    func addCondition(_ condition: Filter.Condition) {
+        var next = filter
+        next.conditions.append(condition)
+        reload(filter: next)
     }
 
-    func clearFilter() {
-        if filter.isEmpty { filterText = "" } else { reload(filter: "") }
+    func replaceCondition(_ index: Int, with condition: Filter.Condition?) {
+        guard filter.conditions.indices.contains(index) else { return }
+        var next = filter
+        if let condition { next.conditions[index] = condition } else { next.conditions.remove(at: index) }
+        reload(filter: next)
     }
 
     func refetch() {
