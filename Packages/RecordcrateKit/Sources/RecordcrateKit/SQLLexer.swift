@@ -416,6 +416,10 @@ public nonisolated struct SQLLexer: Sendable {
         return s.count
     }
 
+    func isKeyword(_ word: String) -> Bool {
+        isKeyword(ArraySlice(word.utf16))
+    }
+
     private func isKeyword(_ word: ArraySlice<UInt16>) -> Bool {
         word.count <= Self.longestKeyword && Self.key(word).map(Self.keywordKeys.contains) == true
     }
