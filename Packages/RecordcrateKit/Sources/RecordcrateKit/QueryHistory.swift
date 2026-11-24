@@ -1,6 +1,5 @@
 import Foundation
 import Observation
-import os
 
 public nonisolated struct HistoryEntry: Codable, Hashable, Identifiable, Sendable {
     public enum Outcome: Codable, Hashable, Sendable {
@@ -34,22 +33,19 @@ public nonisolated struct HistoryEntry: Codable, Hashable, Identifiable, Sendabl
 
     public private(set) var entries: [HistoryEntry]
 
-    @ObservationIgnored private let url: URL
+    @ObservationIgnored private let file: JSONFile<[HistoryEntry]>
     @ObservationIgnored private let limit: Int
-    @ObservationIgnored private let queue = DispatchQueue(label: "Recordcrate.history", qos: .utility)
 
     public init(url: URL = defaultURL, limit: Int = QueryHistory.limit) {
-        self.url = url
         self.limit = limit
-        entries = (try? JSONDecoder().decode([HistoryEntry].self, from: Data(contentsOf: url))) ?? []
+        file = JSONFile(url)
+        entries = file.load() ?? []
     }
 
     public func record(_ entry: HistoryEntry) {
         entries.insert(entry, at: 0)
         if entries.count > limit { entries.removeLast(entries.count - limit) }
-
-        let entries = entries, url = url
-        queue.async { Self.write(entries, to: url) }
+        file.save(entries)
     }
 
     public func search(_ text: String, connection: UUID) -> [HistoryEntry] {
@@ -57,15 +53,6 @@ public nonisolated struct HistoryEntry: Codable, Hashable, Identifiable, Sendabl
     }
 
     func waitForWrites() {
-        queue.sync {}
-    }
-
-    private nonisolated static func write(_ entries: [HistoryEntry], to url: URL) {
-        do {
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try JSONEncoder().encode(entries).write(to: url, options: .atomic)
-        } catch {
-            Logger(subsystem: Bundle.main.bundleIdentifier ?? "RecordcrateKit", category: "history").error("Saving history failed: \(error.localizedDescription, privacy: .public)")
-        }
+        file.waitForWrites()
     }
 }
