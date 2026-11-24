@@ -29,6 +29,7 @@ import Truss
                 item(.previewSQL)
                 item(.discardChanges)
                 Divider()
+                item(.import)
                 item(.export)
             }
 

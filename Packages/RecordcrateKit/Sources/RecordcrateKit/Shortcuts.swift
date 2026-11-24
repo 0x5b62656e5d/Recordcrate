@@ -87,7 +87,7 @@ public nonisolated enum AppCommand: String, CaseIterable, Sendable {
     case newQueryTab, closeTab, previousTab, nextTab
     case runStatement, runAll, stop, explain, analyze, formatQuery, showFavorites, showHistory
     case saveChanges, previewSQL, discardChanges
-    case duplicateRow, deleteRow, toggleInspector, export
+    case duplicateRow, deleteRow, toggleInspector, `import`, export
     case createTable, showRelationships
     case zoomIn, zoomOut, zoomToFit
 
@@ -123,6 +123,7 @@ public nonisolated enum AppCommand: String, CaseIterable, Sendable {
         case .duplicateRow: ("Duplicate Row", "Table", Shortcut("d"))
         case .deleteRow: ("Delete Row", "Table", Shortcut("\u{8}", []))
         case .toggleInspector: ("Toggle Inspector", "Table", Shortcut("i", [.option, .command]))
+        case .import: ("Import…", "Table", Shortcut("i", [.shift, .command]))
         case .export: ("Export…", "Table", Shortcut("e", [.shift, .command]))
         case .createTable: ("Create Table…", "Table", nil)
         case .showRelationships: ("Show Relationships", "Graph", nil)

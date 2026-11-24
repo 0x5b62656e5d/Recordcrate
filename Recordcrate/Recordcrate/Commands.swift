@@ -19,6 +19,7 @@ extension Workspace {
         case .duplicateRow: !editableRows.isEmpty
         case .deleteRow: !editableRows.isEmpty && activeBrowse?.isGridFocused == true
         case .toggleInspector: activeStructure == nil
+        case .import: canImport
         case .export: canExport
         case .createTable: target.map { isOpen($0.connection) && has($0.connection, .alter) && connection($0.connection)?.safeMode != .readOnly } == true
         case .showRelationships: target.map { isOpen($0.connection) && has($0.connection, .graph) } == true
@@ -52,6 +53,7 @@ extension Workspace {
         case .duplicateRow: activeBrowse?.duplicate(editableRows)
         case .deleteRow: activeBrowse?.delete(editableRows)
         case .toggleInspector: showsInspector.toggle()
+        case .import: startImport()
         case .export: export()
         case .createTable: if let target { createTable(in: .database(target.connection, target.database)) }
         case .showRelationships: if let target { showGraph(.database(target.connection, target.database)) }
@@ -59,6 +61,11 @@ extension Workspace {
         case .zoomOut: activeGraph?.view?.zoom(by: 0.8)
         case .zoomToFit: activeGraph?.view?.fit()
         }
+    }
+
+    private var canImport: Bool {
+        guard let target, isOpen(target.connection), connection(target.connection)?.safeMode != .readOnly else { return false }
+        return has(target.connection, .import) || has(target.connection, .execute) && !has(target.connection, .keys)
     }
 
     private var hasPendingChanges: Bool {

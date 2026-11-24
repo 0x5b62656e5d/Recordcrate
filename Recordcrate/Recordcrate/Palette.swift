@@ -288,6 +288,7 @@ private extension AppCommand {
         case .duplicateRow: "plus.square.on.square"
         case .deleteRow: "trash"
         case .toggleInspector: "sidebar.right"
+        case .import: "square.and.arrow.down"
         case .export: "square.and.arrow.up"
         case .createTable: "tablecells.badge.ellipsis"
         case .showRelationships: "point.3.connected.trianglepath.dotted"

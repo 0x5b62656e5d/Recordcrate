@@ -76,6 +76,7 @@ struct Editing: Equatable {
     var dropping: Node?
     var queries = 0
     var showsInspector = false
+    var importing: Import?
     var exporting: Export?
     var palette: Palette.Mode?
     let history = QueryHistory()
@@ -465,6 +466,32 @@ struct Editing: Equatable {
                 NSAlert(error: error).runModal()
             }
         }
+    }
+
+    func startImport(into table: Node? = nil) {
+        let active = activeBrowse.flatMap { $0.kind == .table ? $0.id : nil }
+        guard let ref = table.flatMap({ node in node.database.map { DatabaseRef(connection: node.connection, database: $0) } }) ?? target else { return }
+        let table = table ?? active.flatMap { $0.connection == ref.connection && $0.database == ref.database ? $0 : nil }
+        guard let process = processes[ref.connection], let connection = connection(ref.connection), let engine = engine(connection.engine), let url = Import.chooseFile() else { return }
+
+        Task {
+            let root = Node.database(ref.connection, ref.database)
+            if schemas[root] == nil, objects[root] == nil { await load(root) }
+            let parents = schemas[root].map { $0.map { Node.schema(ref.connection, ref.database, $0) } } ?? [root]
+            let tables = parents.flatMap { parent in (objects[parent] ?? []).filter { $0.kind == .table }.map { parent.object($0.name) } }
+            do {
+                importing = try Import(url: url, ref: ref, table: table, tables: tables, engine: engine, connectionName: connection.name, process: process) { [weak self] table in
+                    self?.imported(table, into: root)
+                }
+            } catch {
+                NSAlert(error: error).runModal()
+            }
+        }
+    }
+
+    private func imported(_ table: Node?, into root: Node) {
+        if table == nil { refresh(root) }
+        for case .browse(let tab) in tabs where tab.changeCount == 0 && (tab.id == table || table == nil && tab.id.connection == root.connection) { tab.refetch() }
     }
 
     func copyURL(_ id: UUID) {

@@ -131,6 +131,10 @@ struct Sidebar: View {
                 .listItemTint(.monochrome)
                 .contextMenu {
                     showGraph(node)
+                    if object.kind == .table, workspace.has(node.connection, .import) {
+                        Button("Import…") { workspace.startImport(into: node) }
+                            .disabled(isReadOnly(node.connection))
+                    }
                     if object.kind == .table, workspace.has(node.connection, .alter) {
                         Divider()
                         Button("Truncate Table…") { workspace.truncateTable(node) }

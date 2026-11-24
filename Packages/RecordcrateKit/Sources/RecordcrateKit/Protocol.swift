@@ -19,7 +19,8 @@ public nonisolated struct Engine: Codable, Hashable, Identifiable, Sendable {
     }
 
     public enum Feature: String, Codable, Sendable {
-        case browse, sort, execute, cancel, sessions, apply, structure, alter, comments, graph, keys, explain, analyze
+        case browse, sort, execute, cancel, sessions, apply, structure, alter, comments, graph, keys, explain, analyze, `import`
+        case importTransaction = "import_transaction"
     }
 
     public let id: String
@@ -216,6 +217,34 @@ public nonisolated struct ApplyRequest: Encodable, Sendable {
 public nonisolated struct Applied: Decodable, Sendable {
     public let statements: [String]
     public let affected: Int?
+}
+
+public nonisolated struct ImportRequest: Encodable, Sendable {
+    public enum Finish: String, Encodable, Sendable {
+        case commit, rollback
+    }
+
+    public var database: String
+    public var schema: String?
+    public var object: String
+    public var columns: [String]
+    public var rows: [[String?]]
+    public var transaction: String?
+    public var finish: Finish?
+
+    public init(database: String, schema: String?, object: String, columns: [String], rows: [[String?]], transaction: String? = nil, finish: Finish? = nil) {
+        self.database = database
+        self.schema = schema
+        self.object = object
+        self.columns = columns
+        self.rows = rows
+        self.transaction = transaction
+        self.finish = finish
+    }
+}
+
+public nonisolated struct Imported: Decodable, Sendable {
+    public let inserted: Int
 }
 
 public nonisolated struct ExecuteRequest: Encodable, Sendable {
@@ -521,6 +550,10 @@ public extension DriverProcess {
 
     nonisolated func explain(_ params: ExplainRequest) async throws -> Plan {
         try await request("explain", params: params)
+    }
+
+    nonisolated func `import`(_ params: ImportRequest) async throws -> Imported {
+        try await request("import", params: params)
     }
 
     nonisolated func objects(database: String, schema: String?) async throws -> [DatabaseObject] {
