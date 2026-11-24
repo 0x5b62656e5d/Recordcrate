@@ -155,6 +155,16 @@ public nonisolated struct Page: Decodable, Sendable {
         public let `default`: String?
         public let values: [String]?
         public let references: Reference?
+
+        public init(name: String, type: String, kind: Kind, nullable: Bool? = nil, default: String? = nil, values: [String]? = nil, references: Reference? = nil) {
+            self.name = name
+            self.type = type
+            self.kind = kind
+            self.nullable = nullable
+            self.default = `default`
+            self.values = values
+            self.references = references
+        }
     }
 
     public struct Total: Decodable, Hashable, Sendable {
