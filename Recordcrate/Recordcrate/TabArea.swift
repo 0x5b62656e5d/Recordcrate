@@ -167,6 +167,14 @@ struct TabArea: View {
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
         }
+        Picker("Rows per Page", selection: Binding { tab.pageSize } set: { tab.setPageSize($0) }) {
+            ForEach(BrowseTab.pageSizes, id: \.self) { Text("\($0) rows").tag($0) }
+        }
+        .labelsHidden()
+        .fixedSize()
+        .controlSize(.small)
+        .disabled(tab.isLoading)
+        .help("Rows per page")
         Button("Previous Page", systemImage: "chevron.left") { tab.back() }
             .disabled(tab.pages.count < 2 || tab.isLoading)
         Button("Next Page", systemImage: "chevron.right") { tab.next() }

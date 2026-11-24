@@ -72,7 +72,7 @@ enum Tab: Identifiable {
         }
     }
 
-    static let pageSize = 100
+    static let pageSizes = [10, 25, 50, 100, 250, 500]
     static let exportPageSize = 1_000
     private static let generated = ["nextval(", "gen_random_uuid(", "uuid_generate_"]
 
@@ -89,6 +89,7 @@ enum Tab: Identifiable {
     var expressionText = ""
     var keyPattern = ""
     var fields: [Page.Column] = []
+    private(set) var pageSize = pageSizes.first { $0 == UserDefaults.standard.integer(forKey: "pageSize") } ?? 100
     var mode = Mode.data
     var isLoading = false
     var error: String?
@@ -348,7 +349,7 @@ enum Tab: Identifiable {
             object: isKeys ? nil : name,
             sort: sorts,
             filter: filterExpression,
-            limit: Self.pageSize,
+            limit: pageSize,
             page: pages.last?.token
         )
         let start = ContinuousClock.now
@@ -400,6 +401,15 @@ enum Tab: Identifiable {
 
     func removeSort(_ column: String) {
         reload(sorts: sorts.filter { $0.column != column })
+    }
+
+    func setPageSize(_ size: Int) {
+        guard !isLoading else { return }
+        leave { [self] in
+            pageSize = size
+            UserDefaults.standard.set(size, forKey: "pageSize")
+            reload()
+        }
     }
 
     func reload(filter: Filter? = nil, sorts: [Sort]? = nil) {
