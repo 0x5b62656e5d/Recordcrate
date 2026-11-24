@@ -23,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         updater.start()
+        workspace.showSettings = { [weak self] in self?.settingsWindow.show() }
         Task { await workspace.start() }
     }
 

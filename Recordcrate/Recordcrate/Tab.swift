@@ -26,6 +26,15 @@ enum Tab: Identifiable {
         }
     }
 
+    var symbol: String {
+        switch self {
+        case .browse(let tab): tab.isKeys ? "key" : tab.kind == .view ? "eye" : "tablecells"
+        case .create: "tablecells.badge.ellipsis"
+        case .query: "apple.terminal"
+        case .graph: "point.3.connected.trianglepath.dotted"
+        }
+    }
+
     var pending: Int {
         switch self {
         case .browse(let tab): tab.changeCount + tab.structure.changeCount

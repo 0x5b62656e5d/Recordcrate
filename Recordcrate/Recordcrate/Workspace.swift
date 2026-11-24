@@ -26,6 +26,15 @@ enum Node: Hashable {
     }
 }
 
+extension Node {
+    func object(_ name: String) -> Node {
+        switch self {
+        case .schema(let id, let database, let schema): .object(id, database, schema, name)
+        default: .object(connection, database ?? "", nil, name)
+        }
+    }
+}
+
 struct DatabaseRef: Hashable {
     let connection: UUID
     let database: String
@@ -60,8 +69,10 @@ struct Editing: Equatable {
     var queries = 0
     var showsInspector = false
     var exporting: Export?
+    var palette: Palette.Mode?
     let history = QueryHistory()
     @ObservationIgnored weak var undoManager: UndoManager?
+    @ObservationIgnored var showSettings = {}
 
     var selection: Node? {
         didSet {

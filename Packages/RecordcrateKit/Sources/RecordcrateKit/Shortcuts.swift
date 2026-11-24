@@ -82,14 +82,16 @@ public nonisolated struct Shortcut: Hashable, Sendable {
 }
 
 public nonisolated enum AppCommand: String, CaseIterable, Sendable {
-    case newConnection, editConnection, reload
+    case openQuickly, commandPalette
+    case newConnection, editConnection, disconnect, reload
     case newQueryTab, closeTab, previousTab, nextTab
     case runStatement, runAll, stop
     case saveChanges, previewSQL, discardChanges
     case duplicateRow, deleteRow, toggleInspector, export
+    case createTable, showRelationships
     case zoomIn, zoomOut, zoomToFit
 
-    public static let groups = ["Connections", "Tabs", "Query", "Editing", "Table", "Graph"]
+    public static let groups = ["General", "Connections", "Tabs", "Query", "Editing", "Table", "Graph"]
 
     public var title: String { info.title }
     public var group: String { info.group }
@@ -97,8 +99,11 @@ public nonisolated enum AppCommand: String, CaseIterable, Sendable {
 
     private var info: (title: String, group: String, shortcut: Shortcut?) {
         switch self {
-        case .newConnection: ("New Connection", "Connections", Shortcut("n", [.shift, .command]))
-        case .editConnection: ("Edit Connection", "Connections", Shortcut("i"))
+        case .openQuickly: ("Open Quickly…", "General", Shortcut("p"))
+        case .commandPalette: ("Command Palette…", "General", Shortcut("p", [.shift, .command]))
+        case .newConnection: ("New Connection…", "Connections", Shortcut("n", [.shift, .command]))
+        case .editConnection: ("Edit Connection…", "Connections", Shortcut("i"))
+        case .disconnect: ("Disconnect", "Connections", nil)
         case .reload: ("Reload", "Connections", Shortcut("r"))
         case .newQueryTab: ("New Query Tab", "Tabs", Shortcut("t"))
         case .closeTab: ("Close Tab", "Tabs", Shortcut("w"))
@@ -108,12 +113,14 @@ public nonisolated enum AppCommand: String, CaseIterable, Sendable {
         case .runAll: ("Run All", "Query", Shortcut("\r", [.shift, .command]))
         case .stop: ("Stop", "Query", Shortcut("."))
         case .saveChanges: ("Save Changes", "Editing", Shortcut("s"))
-        case .previewSQL: ("Preview Changes", "Editing", Shortcut("p", [.shift, .command]))
+        case .previewSQL: ("Preview Changes", "Editing", Shortcut("p", [.option, .command]))
         case .discardChanges: ("Discard Changes", "Editing", nil)
         case .duplicateRow: ("Duplicate Row", "Table", Shortcut("d"))
         case .deleteRow: ("Delete Row", "Table", Shortcut("\u{8}", []))
         case .toggleInspector: ("Toggle Inspector", "Table", Shortcut("i", [.option, .command]))
-        case .export: ("Export", "Table", Shortcut("e", [.shift, .command]))
+        case .export: ("Export…", "Table", Shortcut("e", [.shift, .command]))
+        case .createTable: ("Create Table…", "Table", nil)
+        case .showRelationships: ("Show Relationships", "Graph", nil)
         case .zoomIn: ("Zoom In", "Graph", Shortcut("="))
         case .zoomOut: ("Zoom Out", "Graph", Shortcut("-"))
         case .zoomToFit: ("Zoom to Fit", "Graph", Shortcut("0"))

@@ -58,7 +58,8 @@ struct ShortcutsTests {
         #expect(shortcuts[.deleteRow] == Shortcut("\u{8}", []))
         #expect(shortcuts[.discardChanges] == nil)
         #expect(AppCommand.allCases.allSatisfy(shortcuts.isDefault))
-        #expect(Set(AppCommand.allCases.compactMap(\.shortcut)).count == AppCommand.allCases.count - 1)
+        let taken = AppCommand.allCases.compactMap(\.shortcut)
+        #expect(Set(taken).count == taken.count)
     }
 
     @Test func movesAConflictingShortcut() {

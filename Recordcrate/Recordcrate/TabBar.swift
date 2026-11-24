@@ -40,7 +40,7 @@ private struct TabItem: View {
         let isActive = workspace.active == tab.id
 
         HStack(spacing: 6) {
-            Image(systemName: icon)
+            Image(systemName: tab.symbol)
                 .foregroundStyle(.secondary)
             Text(tab.name)
                 .fontWeight(isActive ? .semibold : nil)
@@ -84,15 +84,6 @@ private struct TabItem: View {
         .contentShape(.rect)
         .onTapGesture { workspace.selection = tab.id }
         .onHover { isHovering = $0 }
-    }
-
-    private var icon: String {
-        switch tab {
-        case .browse(let tab): tab.isKeys ? "key" : tab.kind == .view ? "eye" : "tablecells"
-        case .create: "tablecells.badge.ellipsis"
-        case .query: "apple.terminal"
-        case .graph: "point.3.connected.trianglepath.dotted"
-        }
     }
 
     private var label: String? {

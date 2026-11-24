@@ -25,6 +25,9 @@ struct ContentView: View {
                 }
         }
         .frame(minWidth: 720, minHeight: 420)
+        .overlay {
+            if let mode = workspace.palette { Palette(mode: mode) }
+        }
         .onChange(of: undoManager, initial: true) { workspace.undoManager = undoManager }
         .sheet(isPresented: Binding { workspace.editing != nil } set: { if !$0 { workspace.editing = nil } }) { ConnectionSheet() }
         .sheet(item: $workspace.askingPassword) { PasswordPrompt(connection: $0) }

@@ -126,7 +126,7 @@ struct Sidebar: View {
 
     private func objectNodes(_ parent: Node, all: Bool) -> some View {
         ForEach((workspace.objects[parent] ?? []).filter { all || matches($0.name) }, id: \.self) { object in
-            let node = objectNode(parent, object.name)
+            let node = parent.object(object.name)
             Label(object.name, systemImage: object.kind == .table ? "tablecells" : "eye")
                 .listItemTint(.monochrome)
                 .contextMenu {
@@ -217,13 +217,6 @@ struct Sidebar: View {
 
     private func isCurrent(_ node: Node) -> Bool {
         workspace.current.map { Node.database($0.connection, $0.database) } == node
-    }
-
-    private func objectNode(_ parent: Node, _ name: String) -> Node {
-        switch parent {
-        case .schema(let id, let database, let schema): .object(id, database, schema, name)
-        default: .object(parent.connection, parent.database ?? "", nil, name)
-        }
     }
 
     private func matches(_ name: String) -> Bool {
