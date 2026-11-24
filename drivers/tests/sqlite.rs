@@ -63,7 +63,13 @@ fn scratch() -> Scratch {
 }
 
 async fn call(state: &State, method: &str, params: Value) -> Result<Value, String> {
-    match handler::handle(Arc::clone(state), method.to_string(), Some(params)).await {
+    match Box::pin(handler::handle(
+        Arc::clone(state),
+        method.to_string(),
+        Some(params),
+    ))
+    .await
+    {
         Some(Ok(value)) => Ok(value),
         Some(Err(err)) => Err(err.to_string()),
         None => panic!("unknown method {}", method),
@@ -1726,4 +1732,336 @@ async fn graph_of_tables_and_views() {
     .await
     .unwrap();
     assert_eq!(again, graph);
+}
+
+async fn explain(state: &State, statement: &str, analyze: bool) -> Result<Value, String> {
+    call(
+        state,
+        "explain",
+        json!({
+            "database": "main",
+            "session": null,
+            "query_id": format!("{:016x}", RandomState::new().build_hasher().finish()),
+            "statement": statement,
+            "analyze": analyze,
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn explain_statements() {
+    let scratch: Scratch = scratch();
+    let state: State = connected(&scratch).await;
+
+    let plan: Value = explain(
+        &state,
+        "SELECT a.id FROM items a JOIN types b ON b.id = a.id WHERE a.id < 9 ORDER BY b.note",
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        plan,
+        json!({
+            "nodes": [
+                {
+                    "actual_rows": null,
+                    "children": [],
+                    "cost": null,
+                    "details": [],
+                    "rows": null,
+                    "target": "b",
+                    "time": null,
+                    "title": "SCAN",
+                },
+                {
+                    "actual_rows": null,
+                    "children": [],
+                    "cost": null,
+                    "details": [{ "label": "Using", "value": "INTEGER PRIMARY KEY (rowid=?)" }],
+                    "rows": null,
+                    "target": "a",
+                    "time": null,
+                    "title": "SEARCH",
+                },
+                {
+                    "actual_rows": null,
+                    "children": [],
+                    "cost": null,
+                    "details": [],
+                    "rows": null,
+                    "target": null,
+                    "time": null,
+                    "title": "USE TEMP B-TREE FOR ORDER BY",
+                },
+            ],
+            "text": "SCAN b\nSEARCH a USING INTEGER PRIMARY KEY (rowid=?)\nUSE TEMP B-TREE FOR ORDER BY",
+        })
+    );
+
+    let plan: Value = explain(
+        &state,
+        "SELECT id FROM items UNION ALL SELECT id FROM types -- last",
+        false,
+    )
+    .await
+    .unwrap();
+    let root: &Value = &plan["nodes"][0];
+    assert_eq!(root["title"], "COMPOUND QUERY");
+    assert_eq!(root["children"][0]["title"], "LEFT-MOST SUBQUERY");
+    assert_eq!(root["children"][1]["children"][0]["target"], "types");
+    assert_eq!(
+        plan["text"],
+        "COMPOUND QUERY\n  LEFT-MOST SUBQUERY\n    SCAN items\n  UNION ALL\n    SCAN types"
+    );
+
+    explain(&state, "DELETE FROM items WHERE id = 1", false)
+        .await
+        .unwrap();
+    explain(&state, "SELECT 1; DELETE FROM items", false)
+        .await
+        .unwrap_err();
+    let left: Value = execute(&state, "count", "SELECT count(*) FROM items", 1)
+        .await
+        .unwrap();
+    assert_eq!(left["rows"], json!([["25"]]));
+
+    let err: String = explain(&state, "EXPLAIN QUERY PLAN SELECT 1", false)
+        .await
+        .unwrap_err();
+    assert_eq!(err, "Remove EXPLAIN from the start of the statement first");
+    let err: String = explain(&state, "SELECT 1", true).await.unwrap_err();
+    assert_eq!(err, "SQLite can't analyze statements");
+    let err: String = explain(&state, "SELECT * FROM nope", false)
+        .await
+        .unwrap_err();
+    assert_eq!(err, "no such table: nope");
+}
+
+async fn import(
+    state: &State,
+    object: &str,
+    columns: Value,
+    rows: Value,
+    extra: Value,
+) -> Result<Value, String> {
+    let mut params: Value = json!({
+        "database": "main",
+        "schema": null,
+        "object": object,
+        "columns": columns,
+        "rows": rows,
+    });
+    for (key, value) in extra.as_object().expect("object") {
+        params[key] = value.clone();
+    }
+
+    call(state, "import", params).await
+}
+
+fn numbered(range: std::ops::RangeInclusive<usize>) -> Value {
+    range
+        .map(|id| json!([id.to_string(), format!("row {}", id)]))
+        .collect()
+}
+
+fn loads() -> Scratch {
+    let scratch: Scratch = scratch();
+    Connection::open(&scratch.path)
+        .expect("open scratch file")
+        .execute_batch(
+            "CREATE TABLE loads (id INTEGER PRIMARY KEY, name TEXT NOT NULL, flag BOOLEAN, \
+                data BLOB, price REAL CHECK (price < 100), label TEXT DEFAULT 'none'); \
+             CREATE TRIGGER stop BEFORE INSERT ON loads WHEN NEW.name = 'stop' \
+                BEGIN SELECT RAISE(ROLLBACK, 'stopped'); END",
+        )
+        .expect("setup");
+
+    scratch
+}
+
+#[tokio::test]
+async fn import_rows() {
+    let scratch: Scratch = loads();
+    let state: State = connected(&scratch).await;
+
+    let imported: Value = import(
+        &state,
+        "loads",
+        json!(["name", "id", "flag", "data", "price"]),
+        json!([
+            ["it's", "1", "true", "\\xdeadbeef", "1.5"],
+            ["two", "2", null, null, null]
+        ]),
+        json!({}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(imported, json!({ "inserted": 2 }));
+    let page: Value = rows(&state, "loads", "id").await;
+    assert_eq!(
+        page["rows"],
+        json!([
+            ["1", "it's", "true", "\\xdeadbeef", "1.5", "none"],
+            ["2", "two", null, null, null, "none"],
+        ])
+    );
+
+    let failures: [(Value, Value, &str); 7] = [
+        (json!([]), json!([[]]), "Pick at least one column to import"),
+        (
+            json!(["id", "nope"]),
+            json!([["3", "x"]]),
+            "Unknown column: nope",
+        ),
+        (
+            json!(["id", "id"]),
+            json!([["3", "3"]]),
+            "id is listed twice",
+        ),
+        (
+            json!(["id", "name"]),
+            json!([["3", "x"], ["4"]]),
+            "Row 2 has 1 values for 2 columns",
+        ),
+        (
+            json!(["id", "name"]),
+            json!([["3", "x"], ["4", "y"], ["2", "z"], ["5", "w"]]),
+            "Row 3: UNIQUE constraint failed: loads.id",
+        ),
+        (
+            json!(["id", "name", "price"]),
+            json!([["3", "x", "1"], ["4", "y", "200"]]),
+            "Row 2: CHECK constraint failed: price < 100",
+        ),
+        (
+            json!(["id", "name"]),
+            json!([["3", "x"], ["4", "stop"], ["5", "y"]]),
+            "stopped",
+        ),
+    ];
+    for (columns, rows, expected) in failures {
+        let err: String = import(&state, "loads", columns, rows, json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(err, expected);
+    }
+    let page: Value = rows(&state, "loads", "id").await;
+    assert_eq!(page["total"]["count"], 2);
+
+    let imported: Value = import(
+        &state,
+        "items",
+        json!(["name", "id"]),
+        {
+            (101..=5100)
+                .map(|id| json!([format!("name {}", id), id.to_string()]))
+                .collect()
+        },
+        json!({}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(imported, json!({ "inserted": 5000 }));
+    let wide: Value = (6000..8000)
+        .map(|id| json!([id.to_string(), "x".repeat(2000)]))
+        .collect();
+    import(&state, "items", json!(["id", "name"]), wide, json!({}))
+        .await
+        .unwrap();
+    let page: Value = rows(&state, "items", "id").await;
+    assert_eq!(page["total"]["count"], 7025);
+
+    let read_only: State = State::default();
+    call(
+        &read_only,
+        "connect",
+        json!({ "engine": "sqlite", "path": scratch.path, "read_only": true }),
+    )
+    .await
+    .expect("connect");
+    for transaction in [Value::Null, json!("t")] {
+        let err: String = import(
+            &read_only,
+            "loads",
+            json!(["id"]),
+            json!([["9"]]),
+            json!({ "transaction": transaction }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "This connection is read-only");
+    }
+}
+
+#[tokio::test]
+async fn import_transactions() {
+    let scratch: Scratch = loads();
+    let state: State = connected(&scratch).await;
+    let count = async || -> Value { rows(&state, "loads", "id").await["total"]["count"].clone() };
+    let load = async |rows: Value, transaction: &str, finish: Value| -> Result<Value, String> {
+        let extra: Value = json!({ "transaction": transaction, "finish": finish });
+
+        import(&state, "loads", json!(["id", "name"]), rows, extra).await
+    };
+
+    for start in 0..4 {
+        let wide: Value = (start * 1000 + 1..=start * 1000 + 1000)
+            .map(|id| json!([id.to_string(), "x".repeat(4000)]))
+            .collect();
+        let loaded: Value = load(wide, "t", Value::Null).await.unwrap();
+        assert_eq!(loaded, json!({ "inserted": 1000 }));
+        assert_eq!(count().await, 0);
+    }
+    let left: Value = execute(&state, "count", "SELECT count(*) FROM items", 1)
+        .await
+        .unwrap();
+    assert_eq!(left["rows"], json!([["25"]]));
+    load(numbered(4001..=4010), "t", json!("commit"))
+        .await
+        .unwrap();
+    assert_eq!(count().await, 4010);
+
+    load(numbered(5001..=5010), "t", Value::Null).await.unwrap();
+    let discarded: Value = load(json!([]), "t", json!("rollback")).await.unwrap();
+    assert_eq!(discarded, json!({ "inserted": 0 }));
+    load(json!([]), "unknown", json!("rollback")).await.unwrap();
+    assert_eq!(count().await, 4010);
+
+    for clash in [
+        json!([["5011", "new"], ["5005", "clash"]]),
+        json!([["5011", "stop"]]),
+    ] {
+        load(numbered(5001..=5010), "t", Value::Null).await.unwrap();
+        load(clash, "t", Value::Null).await.unwrap_err();
+        assert_eq!(count().await, 4010);
+        execute(
+            &state,
+            "free",
+            "UPDATE items SET name = 'free' WHERE id = 1",
+            1,
+        )
+        .await
+        .unwrap();
+    }
+    let nothing: Value = load(json!([]), "t", json!("commit")).await.unwrap();
+    assert_eq!(nothing, json!({ "inserted": 0 }));
+    load(numbered(5001..=5001), "c", json!("commit"))
+        .await
+        .unwrap();
+    assert_eq!(count().await, 4011);
+
+    load(numbered(6001..=6010), "lost", Value::Null)
+        .await
+        .unwrap();
+    call(
+        &state,
+        "connect",
+        json!({ "engine": "sqlite", "path": scratch.path }),
+    )
+    .await
+    .unwrap();
+    load(json!([]), "lost", json!("commit")).await.unwrap();
+    assert_eq!(count().await, 4011);
 }

@@ -169,7 +169,13 @@ async fn admin(server: &Server, sql: &str) -> Result<String, String> {
 }
 
 async fn call(state: &State, method: &str, params: Value) -> Result<Value, String> {
-    match handler::handle(Arc::clone(state), method.to_string(), Some(params)).await {
+    match Box::pin(handler::handle(
+        Arc::clone(state),
+        method.to_string(),
+        Some(params),
+    ))
+    .await
+    {
         Some(Ok(value)) => Ok(value),
         Some(Err(err)) => Err(err.to_string()),
         None => panic!("unknown method {}", method),
@@ -1633,6 +1639,347 @@ async fn read_only() {
         .await
         .unwrap();
         assert_eq!(after.trim(), "100");
+    })
+    .await;
+}
+
+async fn explain(
+    state: &State,
+    database: &str,
+    session: Option<&str>,
+    statement: &str,
+    analyze: bool,
+) -> Result<Value, String> {
+    call(
+        state,
+        "explain",
+        json!({
+            "database": database,
+            "session": session,
+            "query_id": random(),
+            "statement": statement,
+            "analyze": analyze,
+        }),
+    )
+    .await
+}
+
+fn flattened(nodes: &Value) -> Vec<Value> {
+    nodes
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|node| {
+            let mut found: Vec<Value> = vec![node.clone()];
+            found.extend(flattened(&node["children"]));
+
+            found
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn explain_statements() {
+    with_scratch(SETUP_SQL, |server, scratch| async move {
+        fill_items(&server, &scratch).await;
+        let state: State = connected(&server, &scratch).await;
+        let db: &str = &scratch.database;
+
+        let plan: Value = explain(
+            &state,
+            db,
+            Some("a"),
+            "SELECT name, count() FROM items WHERE id > 20 GROUP BY name ORDER BY name -- last",
+            false,
+        )
+        .await
+        .unwrap();
+        let nodes: Vec<Value> = flattened(&plan["nodes"]);
+        let read: &Value = nodes
+            .iter()
+            .find(|node| node["title"] == "ReadFromMergeTree")
+            .unwrap();
+        assert_eq!(read["target"], format!("{}.items", db));
+        assert!(
+            read["details"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|detail| detail["label"] == "PrimaryKey Index")
+        );
+        assert!(nodes.iter().any(|node| node["title"] == "Aggregating"));
+
+        execute(
+            &state,
+            db,
+            Some("a"),
+            "CREATE TEMPORARY TABLE kept (id UInt8)",
+            1,
+        )
+        .await
+        .unwrap();
+        explain(&state, db, Some("a"), "SELECT * FROM kept", false)
+            .await
+            .unwrap();
+
+        let err: String = explain(&state, db, None, "SELECT * FROM nope", false)
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("Code: 60."), "{}", err);
+        for (statement, expected) in [
+            ("INSERT INTO items SELECT * FROM items", "Code: 80."),
+            ("SELECT 1; SELECT 2", "Code: 62."),
+            ("DROP TABLE items", "Code: 62."),
+        ] {
+            let err: String = explain(&state, db, None, statement, false)
+                .await
+                .unwrap_err();
+            assert!(err.starts_with(expected), "{}", err);
+        }
+        let left: Value = execute(&state, db, None, "SELECT count() FROM items", 1)
+            .await
+            .unwrap();
+        assert_eq!(left["rows"], json!([["25"]]));
+        let err: String = explain(&state, db, None, "SELECT 1", true)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "ClickHouse can't analyze statements");
+        let err: String = explain(&state, db, None, "EXPLAIN SELECT 1", false)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "Remove EXPLAIN from the start of the statement first");
+    })
+    .await;
+}
+
+async fn import(
+    state: &State,
+    scratch: &Scratch,
+    object: &str,
+    columns: Value,
+    rows: Value,
+    extra: Value,
+) -> Result<Value, String> {
+    let mut params: Value = json!({
+        "database": scratch.database,
+        "schema": null,
+        "object": object,
+        "columns": columns,
+        "rows": rows,
+    });
+    for (key, value) in extra.as_object().expect("object") {
+        params[key] = value.clone();
+    }
+
+    call(state, "import", params).await
+}
+
+fn import_default(columns: &Value) -> Value {
+    match columns[1].as_str().unwrap() {
+        "stamp" => json!(["1", "2026-11-10 10:00:12"]),
+        "day" => json!(["1", "2026-11-10"]),
+        "flag" => json!(["1", "true"]),
+        "mood" => json!(["1", "happy"]),
+        _ => json!(["1", "1.5"]),
+    }
+}
+
+#[tokio::test]
+async fn import_rows() {
+    let setup: Vec<&str> = [&TYPES_SQL[..1], SETUP_SQL].concat();
+    with_scratch(&setup, |server, scratch| async move {
+        let state: State = connected(&server, &scratch).await;
+        let columns: Value = json!([
+            "id", "big", "huge", "ratio", "price", "flag", "note", "label", "fixed", "uid", "day",
+            "stamp", "precise", "tags", "attrs", "pair", "doc", "mood", "address"
+        ]);
+        let first: Value = json!([
+            "1",
+            "-9007199254740993",
+            "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+            "1.5",
+            "12.5",
+            "true",
+            null,
+            "l\"c\n",
+            "abc",
+            "0f66e2da-a90f-4542-be55-4ceaa8118ad5",
+            "2026-11-10",
+            "2026-11-10T10:00:12Z",
+            "2026-11-10 10:00:12.345",
+            "[\"a\", \"b\\\"c\"]",
+            "{\"k\": 1}",
+            "[7, \"x\"]",
+            "{\"a\": {\"b\": 1}}",
+            "it's",
+            "1.2.3.4"
+        ]);
+        let imported: Value = import(
+            &state,
+            &scratch,
+            "types",
+            columns.clone(),
+            json!([first]),
+            json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(imported, json!({ "inserted": 1 }));
+        let page: Value = call(&state, "browse", browse(&scratch, "types", json!({})))
+            .await
+            .unwrap();
+        assert_eq!(column(&page, 0, "big"), "-9007199254740993");
+        assert_eq!(column(&page, 0, "price"), "12.5");
+        assert_eq!(column(&page, 0, "flag"), "true");
+        assert_eq!(column(&page, 0, "note"), Value::Null);
+        assert_eq!(column(&page, 0, "label"), "l\"c\n");
+        assert_eq!(column(&page, 0, "precise"), "2026-11-10 10:00:12.345");
+        assert_eq!(column(&page, 0, "tags"), "[\"a\",\"b\\\"c\"]");
+        assert_eq!(column(&page, 0, "attrs"), "{\"k\":1}");
+        assert_eq!(column(&page, 0, "doc"), "{\"a\":{\"b\":1}}");
+        assert_eq!(column(&page, 0, "mood"), "it's");
+        assert_eq!(column(&page, 0, "address"), "1.2.3.4");
+        assert_eq!(column(&page, 0, "counted"), "7");
+
+        for (columns, rows, expected) in [
+            (json!([]), json!([[]]), "Pick at least one column to import"),
+            (
+                json!(["id", "nope"]),
+                json!([["3", "x"]]),
+                "Unknown column: nope",
+            ),
+            (
+                json!(["id", "id"]),
+                json!([["3", "3"]]),
+                "id is listed twice",
+            ),
+            (
+                json!(["id", "name"]),
+                json!([["3", "x"], ["4"]]),
+                "Row 2 has 1 values for 2 columns",
+            ),
+            (
+                json!(["id", "name"]),
+                json!([["3", "x"], ["", "y"]]),
+                "Row 2: Invalid UInt32 for id: ",
+            ),
+            (
+                json!(["id", "name"]),
+                json!([["3", "x"], ["4.5", "y"], ["5", "z"]]),
+                "Row 2: Invalid UInt32 for id: 4.5",
+            ),
+            (
+                json!(["id", "name"]),
+                json!([["3", "x"], ["-4", "y"]]),
+                "Row 2: Invalid UInt32 for id: -4",
+            ),
+            (
+                json!(["id", "name"]),
+                json!([["4294967295", "x"], ["4294967296", "y"]]),
+                "Row 2: Invalid UInt32 for id: 4294967296",
+            ),
+            (
+                json!(["id", "name"]),
+                json!([["3", "x"], [null, "y"]]),
+                "Row 2: id can't be NULL",
+            ),
+        ] {
+            let err: String = import(&state, &scratch, "items", columns, rows, json!({}))
+                .await
+                .unwrap_err();
+            assert_eq!(err, expected);
+        }
+        for (columns, bad) in [
+            (json!(["id", "ratio"]), json!(["2", "x"])),
+            (json!(["id", "price"]), json!(["2", "1.2.3"])),
+            (json!(["id", "stamp"]), json!(["2", "soon"])),
+            (json!(["id", "day"]), json!(["2", ""])),
+            (json!(["id", "flag"]), json!(["2", "maybe"])),
+            (json!(["id", "mood"]), json!(["2", "angry"])),
+        ] {
+            let good: Value = import_default(&columns);
+            let err: String = import(
+                &state,
+                &scratch,
+                "types",
+                columns,
+                json!([good, good, bad]),
+                json!({}),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.starts_with("Row 3: "), "{}", err);
+        }
+        import(
+            &state,
+            &scratch,
+            "types",
+            json!(["id", "big"]),
+            json!([["255", "-9223372036854775808"]]),
+            json!({}),
+        )
+        .await
+        .unwrap();
+        let err: String = import(
+            &state,
+            &scratch,
+            "items",
+            json!(["id"]),
+            json!([["3"]]),
+            json!({ "transaction": "t" }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "This database can't keep a transaction open between imports"
+        );
+        let left: Value = execute(&state, &scratch.database, None, "SELECT * FROM items", 10)
+            .await
+            .unwrap();
+        assert_eq!(left["rows"], json!([]));
+
+        let many: Value = (1..=5000)
+            .map(|id| json!([id.to_string(), format!("name {}", id)]))
+            .collect();
+        let started: std::time::Instant = std::time::Instant::now();
+        let imported: Value = import(
+            &state,
+            &scratch,
+            "items",
+            json!(["id", "name"]),
+            many,
+            json!({}),
+        )
+        .await
+        .unwrap();
+        println!("clickhouse imported 5000 rows in {:?}", started.elapsed());
+        assert_eq!(imported, json!({ "inserted": 5000 }));
+
+        let read_only: State = State::default();
+        let mut params: Value = connect_params(&server, &scratch.database, mode(&server));
+        params["read_only"] = json!(true);
+        call(&read_only, "connect", params).await.expect("connect");
+        let err: String = import(
+            &read_only,
+            &scratch,
+            "items",
+            json!(["id"]),
+            json!([["9"]]),
+            json!({}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "This connection is read-only");
+        explain(
+            &read_only,
+            &scratch.database,
+            None,
+            "SELECT * FROM items",
+            false,
+        )
+        .await
+        .unwrap();
     })
     .await;
 }

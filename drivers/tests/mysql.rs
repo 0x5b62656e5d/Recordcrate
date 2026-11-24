@@ -184,7 +184,13 @@ async fn admin(server: &Server, database: Option<&str>) -> Conn {
 }
 
 async fn call(state: &State, method: &str, params: Value) -> Result<Value, String> {
-    match handler::handle(Arc::clone(state), method.to_string(), Some(params)).await {
+    match Box::pin(handler::handle(
+        Arc::clone(state),
+        method.to_string(),
+        Some(params),
+    ))
+    .await
+    {
         Some(Ok(value)) => Ok(value),
         Some(Err(err)) => Err(err.to_string()),
         None => panic!("unknown method {}", method),
@@ -378,7 +384,7 @@ async fn not_connected() {
     assert_eq!(err, "Not connected");
 
     let ping: Value = call(&state, "ping", json!({})).await.unwrap();
-    assert_eq!(ping["protocol"], 9);
+    assert_eq!(ping["protocol"], 10);
 }
 
 #[tokio::test]
@@ -2281,6 +2287,570 @@ async fn graph_of_database(server: Server) {
                 }),
             ]
         );
+    })
+    .await;
+}
+
+const PLANS_SQL: &str = r#"
+CREATE TABLE {p}authors (id int PRIMARY KEY, name varchar(50));
+CREATE TABLE {p}books (id int PRIMARY KEY, author_id int, price int, KEY author (author_id));
+INSERT INTO {p}authors VALUES (0, 'zero'), (1, 'one'), (2, 'two'), (3, 'three');
+INSERT INTO {p}books WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+    SELECT i, i % 4, i % 7 FROM n;
+"#;
+
+async fn explain(
+    state: &State,
+    database: &str,
+    session: Option<&str>,
+    statement: &str,
+    analyze: bool,
+) -> Result<Value, String> {
+    call(
+        state,
+        "explain",
+        json!({
+            "database": database,
+            "session": session,
+            "query_id": random(),
+            "statement": statement,
+            "analyze": analyze,
+        }),
+    )
+    .await
+}
+
+fn flattened(nodes: &Value) -> Vec<Value> {
+    nodes
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|node| {
+            let mut found: Vec<Value> = vec![node.clone()];
+            found.extend(flattened(&node["children"]));
+
+            found
+        })
+        .collect()
+}
+
+both!(explain_statements);
+
+async fn explain_statements(server: Server) {
+    let setup: &str = match server.engine {
+        "mysql" => PLANS_SQL,
+        _ => &PLANS_SQL.replace("{p}books WITH", "{p}books (id, author_id, price) WITH"),
+    };
+    with_scratch(server, setup, |server, scratch| async move {
+        let state: State = connected(&server, &scratch).await;
+        let db: &str = &scratch.database;
+        let (authors, books): (String, String) = (scratch.name("authors"), scratch.name("books"));
+        let count: String = format!("SELECT COUNT(*) FROM {books}");
+        let join: String = format!(
+            "SELECT b.id, a.name FROM {books} b JOIN {authors} a ON a.id = b.author_id \
+             WHERE b.price = 3 ORDER BY a.name"
+        );
+
+        let plan: Value = explain(&state, db, Some("a"), &join, false).await.unwrap();
+        let nodes: Vec<Value> = flattened(&plan["nodes"]);
+        assert!(nodes.iter().all(|node| node["actual_rows"].is_null()));
+        assert!(nodes.iter().any(|node| node["rows"].as_f64() > Some(0.0)));
+        assert!(nodes.iter().any(|node| node["cost"].as_f64() > Some(0.0)));
+        for table in ["a", "b"] {
+            assert!(nodes.iter().any(|node| {
+                node["target"]
+                    .as_str()
+                    .is_some_and(|target| target.split(' ').next() == Some(table))
+            }));
+        }
+
+        let plan: Value = explain(&state, db, None, &join, true).await.unwrap();
+        let nodes: Vec<Value> = flattened(&plan["nodes"]);
+        let found: f64 = match server.engine {
+            "mysql" => 72.0,
+            _ => 500.0,
+        };
+        assert!(nodes.iter().any(|node| node["actual_rows"] == found));
+        assert!(nodes.iter().any(|node| node["time"].as_f64() > Some(0.0)));
+
+        let union: String = format!("SELECT id FROM {books} UNION SELECT id FROM {authors}");
+        let plan: Value = explain(&state, db, None, &union, false).await.unwrap();
+        let nodes: Vec<Value> = flattened(&plan["nodes"]);
+        for table in [&authors, &books] {
+            assert!(nodes.iter().any(|node| {
+                node["target"]
+                    .as_str()
+                    .is_some_and(|target| target.starts_with(table.as_str()))
+            }));
+        }
+
+        for write in [
+            format!("DELETE FROM {books} WHERE id = 1"),
+            format!("UPDATE {books} SET price = 1 WHERE author_id = 1"),
+            format!("INSERT INTO {books} SELECT id + 1000, author_id, price FROM {books}"),
+        ] {
+            let plan: Value = explain(&state, db, Some("a"), &write, false).await.unwrap();
+            assert!(!plan["nodes"].as_array().unwrap().is_empty());
+        }
+        let left: Value = execute(&state, db, None, &count, 1).await.unwrap();
+        assert_eq!(left["rows"], json!([["500"]]));
+        let several: String = format!("SELECT 1; DELETE FROM {books}");
+        for analyze in [false, true] {
+            explain(&state, db, Some("a"), &several, analyze)
+                .await
+                .unwrap_err();
+        }
+        let left: Value = execute(&state, db, None, &count, 1).await.unwrap();
+        assert_eq!(left["rows"], json!([["500"]]));
+        let deleted: Result<Value, String> = explain(
+            &state,
+            db,
+            Some("a"),
+            &format!("DELETE FROM {books} WHERE id = 1"),
+            true,
+        )
+        .await;
+        let remaining: &str = match server.engine {
+            "mysql" => {
+                assert_eq!(deleted.unwrap_err(), "MySQL can't analyze this statement");
+                "500"
+            }
+            _ => {
+                deleted.unwrap();
+                "499"
+            }
+        };
+        let left: Value = execute(&state, db, None, &count, 1).await.unwrap();
+        assert_eq!(left["rows"], json!([[remaining]]));
+
+        for already in ["EXPLAIN SELECT 1", "analyze select 1", "DESCRIBE x"] {
+            let err: String = explain(&state, db, None, already, false).await.unwrap_err();
+            assert!(
+                err.ends_with(" from the start of the statement first"),
+                "{}",
+                err
+            );
+        }
+        let err: String = explain(&state, db, None, &format!("DROP TABLE {books}"), false)
+            .await
+            .unwrap_err();
+        assert!(err.contains("SQL syntax"), "{}", err);
+        let err: String = explain(&state, db, None, "SELECT * FROM nope", false)
+            .await
+            .unwrap_err();
+        assert!(err.ends_with("doesn't exist"), "{}", err);
+
+        let after: Value = execute(&state, db, Some("a"), &count, 1).await.unwrap();
+        assert_eq!(after["rows"], json!([[remaining]]));
+    })
+    .await;
+}
+
+both!(explain_read_only);
+
+async fn explain_read_only(server: Server) {
+    with_scratch(server, PLANS_SQL, |server, scratch| async move {
+        let state: State = State::default();
+        let mut params: Value = connect_params(&server, &scratch.database, "prefer");
+        params["read_only"] = json!(true);
+        call(&state, "connect", params).await.expect("connect");
+        let db: &str = &scratch.database;
+        let (authors, books): (String, String) = (scratch.name("authors"), scratch.name("books"));
+
+        explain(
+            &state,
+            db,
+            Some("a"),
+            &format!("SELECT * FROM {books}"),
+            true,
+        )
+        .await
+        .unwrap();
+        for write in [
+            format!("DELETE FROM {books}"),
+            format!("DELETE b FROM {books} b JOIN {authors} a ON a.id = b.author_id"),
+        ] {
+            let err: String = explain(&state, db, Some("a"), &write, true)
+                .await
+                .unwrap_err();
+            assert!(
+                err.starts_with("Cannot execute statement in a READ ONLY transaction"),
+                "{}",
+                err
+            );
+        }
+        let left: Value = execute(
+            &state,
+            db,
+            None,
+            &format!("SELECT COUNT(*) FROM {books}"),
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(left["rows"], json!([["500"]]));
+    })
+    .await;
+}
+
+both!(explain_cancel);
+
+async fn explain_cancel(server: Server) {
+    with_scratch(server, PLANS_SQL, |server, scratch| async move {
+        let state: State = connected(&server, &scratch).await;
+        let database: String = scratch.database.clone();
+        let statement: String = format!("SELECT SUM(SLEEP(0.1)) FROM {}", scratch.name("books"));
+        let running = tokio::spawn({
+            let state: State = Arc::clone(&state);
+            async move {
+                call(
+                    &state,
+                    "explain",
+                    json!({
+                        "database": database,
+                        "session": "slow",
+                        "query_id": "planner",
+                        "statement": statement,
+                        "analyze": true,
+                    }),
+                )
+                .await
+            }
+        });
+
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let started: std::time::Instant = std::time::Instant::now();
+        call(&state, "cancel", json!({ "query_id": "planner" }))
+            .await
+            .unwrap();
+        let err: String = running.await.unwrap().unwrap_err();
+        assert_eq!(err, "Query cancelled");
+        assert!(started.elapsed().as_secs() < 3);
+    })
+    .await;
+}
+
+const IMPORT_SQL: &str = r#"
+CREATE TABLE {p}loads (
+    id int PRIMARY KEY,
+    name varchar(20) NOT NULL,
+    note text,
+    flag tinyint(1),
+    data varbinary(10),
+    price decimal(10, 2),
+    stamp datetime,
+    doc json,
+    mood enum('sad', 'ok'),
+    label varchar(10) DEFAULT 'none'
+);
+CREATE TABLE {p}items (id int PRIMARY KEY, name varchar(50));
+CREATE TABLE {p}many (id int PRIMARY KEY, a text, b text, c decimal(10, 2), d datetime);
+CREATE TABLE {p}loose (id int PRIMARY KEY, name varchar(20)) ENGINE=MyISAM;
+"#;
+
+async fn import(
+    state: &State,
+    scratch: &Scratch,
+    object: &str,
+    columns: Value,
+    rows: Value,
+    extra: Value,
+) -> Result<Value, String> {
+    let mut params: Value = json!({
+        "database": scratch.database,
+        "schema": null,
+        "object": scratch.name(object),
+        "columns": columns,
+        "rows": rows,
+    });
+    for (key, value) in extra.as_object().expect("object") {
+        params[key] = value.clone();
+    }
+
+    call(state, "import", params).await
+}
+
+fn numbered(range: std::ops::RangeInclusive<usize>) -> Value {
+    range
+        .map(|id| json!([id.to_string(), format!("row {}", id)]))
+        .collect()
+}
+
+async fn counted(state: &State, scratch: &Scratch, object: &str) -> Value {
+    rows(state, scratch, object, "id").await["total"]["count"].clone()
+}
+
+both!(import_rows);
+
+async fn import_rows(server: Server) {
+    with_scratch(server, IMPORT_SQL, |server, scratch| async move {
+        let state: State = connected(&server, &scratch).await;
+        let imported: Value = import(
+            &state,
+            &scratch,
+            "loads",
+            json!([
+                "name", "id", "note", "flag", "data", "price", "stamp", "doc", "mood"
+            ]),
+            json!([
+                [
+                    "it's",
+                    "1",
+                    null,
+                    "true",
+                    "\\xdeadbeef",
+                    "12.5",
+                    "2026-11-10 10:00:12",
+                    "{\"a\": 1}",
+                    "ok"
+                ],
+                ["two", "2", "", null, null, null, null, null, null],
+            ]),
+            json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(imported, json!({ "inserted": 2 }));
+        let page: Value = rows(&state, &scratch, "loads", "id").await;
+        assert_eq!(column(&page, 0, "name"), "it's");
+        assert_eq!(column(&page, 0, "note"), Value::Null);
+        assert_eq!(column(&page, 0, "flag"), "true");
+        assert_eq!(column(&page, 0, "data"), "\\xdeadbeef");
+        assert_eq!(column(&page, 0, "price"), "12.50");
+        assert_eq!(column(&page, 0, "doc"), "{\"a\": 1}");
+        assert_eq!(column(&page, 0, "mood"), "ok");
+        assert_eq!(column(&page, 0, "label"), "none");
+        assert_eq!(column(&page, 1, "note"), "");
+        assert_eq!(column(&page, 1, "price"), Value::Null);
+
+        let failures: [(Value, Value, &str); 6] = [
+            (json!([]), json!([[]]), "Pick at least one column to import"),
+            (
+                json!(["id", "nope"]),
+                json!([["3", "x"]]),
+                "Unknown column: nope",
+            ),
+            (
+                json!(["id", "id"]),
+                json!([["3", "3"]]),
+                "id is listed twice",
+            ),
+            (
+                json!(["id", "name"]),
+                json!([["3", "x"], ["4"]]),
+                "Row 2 has 1 values for 2 columns",
+            ),
+            (
+                json!(["id", "name"]),
+                json!([["3", "x"], ["4", "y"], ["2", "z"], ["5", "w"]]),
+                "Row 3: Duplicate entry '2' for key",
+            ),
+            (
+                json!(["id", "name"]),
+                json!([["3", "x"], ["4", null]]),
+                "Row 2: Column 'name' cannot be null",
+            ),
+        ];
+        for (columns, rows, expected) in failures {
+            let err: String = import(&state, &scratch, "loads", columns, rows, json!({}))
+                .await
+                .unwrap_err();
+            assert!(err.starts_with(expected), "{}", err);
+        }
+        let mut bad: Value = numbered(10..=1000);
+        bad[36] = json!(["37x", "row"]);
+        bad[700] = json!(["x", "row"]);
+        let err: String = import(
+            &state,
+            &scratch,
+            "loads",
+            json!(["id", "name"]),
+            bad,
+            json!({}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Row 37: Data truncated for column 'id'");
+        assert_eq!(counted(&state, &scratch, "loads").await, 2);
+
+        let many: Value = (1..=5000)
+            .map(|id| {
+                json!([
+                    id.to_string(),
+                    format!("name {}", id),
+                    if id % 3 == 0 {
+                        None
+                    } else {
+                        Some("a longer note about this row")
+                    },
+                    format!("{}.25", id),
+                    "2026-11-10 10:00:12",
+                ])
+            })
+            .collect();
+        let started: std::time::Instant = std::time::Instant::now();
+        let imported: Value = import(
+            &state,
+            &scratch,
+            "many",
+            json!(["id", "a", "b", "c", "d"]),
+            many,
+            json!({}),
+        )
+        .await
+        .unwrap();
+        println!(
+            "{} imported 5000 rows in {:?}",
+            server.engine,
+            started.elapsed()
+        );
+        assert_eq!(imported, json!({ "inserted": 5000 }));
+        let wide: Value = (6000..8000)
+            .map(|id| json!([id.to_string(), "x".repeat(2000)]))
+            .collect();
+        import(
+            &state,
+            &scratch,
+            "many",
+            json!(["id", "a"]),
+            wide,
+            json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(counted(&state, &scratch, "many").await, 7000);
+
+        let err: String = import(
+            &state,
+            &scratch,
+            "loose",
+            json!(["id", "name"]),
+            json!([["1", "x"], ["2", "y"], ["1", "z"]]),
+            json!({}),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.starts_with("Rows 1–3: Duplicate entry '1'"), "{}", err);
+        assert!(
+            err.ends_with("(earlier rows may already be inserted)"),
+            "{}",
+            err
+        );
+        let err: String = import(
+            &state,
+            &scratch,
+            "loose",
+            json!(["id", "name"]),
+            json!([["9", "x"]]),
+            json!({ "transaction": "t" }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err,
+            format!("{} doesn't support transactions", scratch.name("loose"))
+        );
+
+        let read_only: State = State::default();
+        let mut params: Value = connect_params(&server, &scratch.database, "prefer");
+        params["read_only"] = json!(true);
+        call(&read_only, "connect", params).await.expect("connect");
+        for transaction in [Value::Null, json!("t")] {
+            let err: String = import(
+                &read_only,
+                &scratch,
+                "loads",
+                json!(["id"]),
+                json!([["9"]]),
+                json!({ "transaction": transaction }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, "This connection is read-only");
+        }
+    })
+    .await;
+}
+
+both!(import_transactions);
+
+async fn import_transactions(server: Server) {
+    with_scratch(server, IMPORT_SQL, |server, scratch| async move {
+        let state: State = connected(&server, &scratch).await;
+        let count = async || -> Value { counted(&state, &scratch, "loads").await };
+        let load = async |rows: Value, transaction: &str, finish: Value| -> Result<Value, String> {
+            let extra: Value = json!({ "transaction": transaction, "finish": finish });
+
+            import(
+                &state,
+                &scratch,
+                "loads",
+                json!(["id", "name"]),
+                rows,
+                extra,
+            )
+            .await
+        };
+
+        let first: Value = load(numbered(1..=500), "t", Value::Null).await.unwrap();
+        assert_eq!(first, json!({ "inserted": 500 }));
+        assert_eq!(count().await, 0);
+        load(numbered(501..=1000), "t", Value::Null).await.unwrap();
+        execute(
+            &state,
+            &scratch.database,
+            None,
+            &format!(
+                "INSERT INTO {} VALUES (99, 'meanwhile')",
+                scratch.name("items")
+            ),
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(counted(&state, &scratch, "items").await, 1);
+        let last: Value = load(numbered(1001..=1010), "t", json!("commit"))
+            .await
+            .unwrap();
+        assert_eq!(last, json!({ "inserted": 10 }));
+        assert_eq!(count().await, 1010);
+
+        load(numbered(2001..=2010), "t", Value::Null).await.unwrap();
+        let discarded: Value = load(json!([]), "t", json!("rollback")).await.unwrap();
+        assert_eq!(discarded, json!({ "inserted": 0 }));
+        load(json!([]), "unknown", json!("rollback")).await.unwrap();
+        assert_eq!(count().await, 1010);
+
+        load(numbered(2001..=2010), "t", Value::Null).await.unwrap();
+        let err: String = load(
+            json!([["2011", "new"], ["2005", "clash"]]),
+            "t",
+            Value::Null,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.starts_with("Row 2: Duplicate entry"), "{}", err);
+        let nothing: Value = load(json!([]), "t", json!("commit")).await.unwrap();
+        assert_eq!(nothing, json!({ "inserted": 0 }));
+        assert_eq!(count().await, 1010);
+
+        load(numbered(2001..=2010), "a", Value::Null).await.unwrap();
+        load(numbered(2011..=2020), "b", Value::Null).await.unwrap();
+        load(json!([]), "b", json!("rollback")).await.unwrap();
+        load(json!([]), "a", json!("commit")).await.unwrap();
+        assert_eq!(count().await, 1020);
+
+        load(numbered(3001..=3010), "lost", Value::Null)
+            .await
+            .unwrap();
+        call(
+            &state,
+            "connect",
+            connect_params(&server, &scratch.database, "prefer"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(count().await, 1020);
     })
     .await;
 }

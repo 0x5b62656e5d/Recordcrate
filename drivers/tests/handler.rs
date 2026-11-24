@@ -12,7 +12,7 @@ async fn call(method: &str) -> Value {
 async fn ping() {
     let result: Value = call("ping").await;
     assert_eq!(result["name"], "recordcrate-drivers");
-    assert_eq!(result["protocol"], 9);
+    assert_eq!(result["protocol"], 10);
 }
 
 #[tokio::test]
@@ -50,6 +50,11 @@ async fn describe() {
                         "alter",
                         "comments",
                         "graph",
+                        "explain",
+                        "analyze",
+                        "import",
+                        "import_transaction",
+                        "script_transaction",
                     ],
                 },
                 {
@@ -71,6 +76,10 @@ async fn describe() {
                         "alter",
                         "comments",
                         "graph",
+                        "explain",
+                        "analyze",
+                        "import",
+                        "import_transaction",
                     ],
                 },
                 {
@@ -92,6 +101,10 @@ async fn describe() {
                         "alter",
                         "comments",
                         "graph",
+                        "explain",
+                        "analyze",
+                        "import",
+                        "import_transaction",
                     ],
                 },
                 {
@@ -113,6 +126,10 @@ async fn describe() {
                         "alter",
                         "comments",
                         "graph",
+                        "explain",
+                        "analyze",
+                        "import",
+                        "import_transaction",
                     ],
                 },
                 {
@@ -123,7 +140,20 @@ async fn describe() {
                     "tls": false,
                     "schemas": false,
                     "dialect": "sqlite",
-                    "features": ["browse", "sort", "execute", "cancel", "apply", "structure", "alter", "graph"],
+                    "features": [
+                        "browse",
+                        "sort",
+                        "execute",
+                        "cancel",
+                        "apply",
+                        "structure",
+                        "alter",
+                        "graph",
+                        "explain",
+                        "import",
+                        "import_transaction",
+                        "script_transaction",
+                    ],
                 },
                 {
                     "id": "d1",
@@ -159,7 +189,17 @@ async fn describe() {
                     "tls": false,
                     "schemas": false,
                     "dialect": "sqlite",
-                    "features": ["browse", "sort", "execute", "apply", "structure", "alter", "graph"],
+                    "features": [
+                        "browse",
+                        "sort",
+                        "execute",
+                        "apply",
+                        "structure",
+                        "alter",
+                        "graph",
+                        "explain",
+                        "import",
+                    ],
                 },
                 {
                     "id": "redis",
@@ -180,15 +220,17 @@ async fn describe() {
                     "schemas": false,
                     "dialect": "clickhouse",
                     "features": [
-                    "browse",
-                    "sort",
-                    "execute",
-                    "cancel",
-                    "sessions",
-                    "structure",
-                    "alter",
-                    "comments",
-                ],
+                        "browse",
+                        "sort",
+                        "execute",
+                        "cancel",
+                        "sessions",
+                        "structure",
+                        "alter",
+                        "comments",
+                        "explain",
+                        "import",
+                    ],
                 },
                 {
                     "id": "mssql",
@@ -209,6 +251,11 @@ async fn describe() {
                         "alter",
                         "comments",
                         "graph",
+                        "explain",
+                        "analyze",
+                        "import",
+                        "import_transaction",
+                        "script_transaction",
                     ],
                 },
                 {
@@ -219,7 +266,18 @@ async fn describe() {
                     "tls": true,
                     "schemas": false,
                     "dialect": "mongo",
-                    "features": ["browse", "sort", "execute", "cancel", "apply", "structure", "alter"],
+                    "features": [
+                        "browse",
+                        "sort",
+                        "execute",
+                        "cancel",
+                        "apply",
+                        "structure",
+                        "alter",
+                        "explain",
+                        "analyze",
+                        "import",
+                    ],
                 },
                 {
                     "id": "dynamodb",
@@ -236,7 +294,15 @@ async fn describe() {
                     "tls": false,
                     "schemas": false,
                     "dialect": "partiql",
-                    "features": ["browse", "execute", "cancel", "apply", "structure", "alter"],
+                    "features": [
+                        "browse",
+                        "execute",
+                        "cancel",
+                        "apply",
+                        "structure",
+                        "alter",
+                        "import",
+                    ],
                 },
             ]
         })
@@ -245,6 +311,6 @@ async fn describe() {
 
 #[tokio::test]
 async fn unknown_method() {
-    let result = handler::handle(State::default(), "explain".to_string(), None).await;
+    let result = handler::handle(State::default(), "nope".to_string(), None).await;
     assert!(result.is_none());
 }

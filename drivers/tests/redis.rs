@@ -584,6 +584,24 @@ async fn apply_unsupported() {
     .await
     .unwrap_err();
     assert_eq!(err, "Redis key editing isn't supported yet");
+
+    let database: String = format!("db{}", server.database);
+    let err: String = call(
+        &state,
+        "explain",
+        json!({ "database": database, "query_id": "x", "statement": "GET x" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, "Redis can't explain commands");
+    let err: String = call(
+        &state,
+        "import",
+        json!({ "database": database, "columns": ["key"], "rows": [["x"]] }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, "Redis can't import rows");
 }
 
 #[tokio::test]

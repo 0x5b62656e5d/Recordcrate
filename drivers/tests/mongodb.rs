@@ -96,7 +96,13 @@ async fn admin(server: &Server) -> Client {
 }
 
 async fn call(state: &State, method: &str, params: Value) -> Result<Value, String> {
-    match handler::handle(Arc::clone(state), method.to_string(), Some(params)).await {
+    match Box::pin(handler::handle(
+        Arc::clone(state),
+        method.to_string(),
+        Some(params),
+    ))
+    .await
+    {
         Some(Ok(value)) => Ok(value),
         Some(Err(err)) => Err(err.to_string()),
         None => panic!("unknown method {}", method),
@@ -1156,6 +1162,336 @@ async fn alter_read_only() {
             .unwrap_err();
         assert_eq!(refused, "This connection is read-only");
         assert_eq!(structure(&state, &name, "people").await["kind"], "table");
+    })
+    .await;
+}
+
+async fn explain(
+    state: &State,
+    database: &str,
+    statement: &str,
+    analyze: bool,
+) -> Result<Value, String> {
+    call(
+        state,
+        "explain",
+        json!({
+            "database": database,
+            "session": null,
+            "query_id": random(),
+            "statement": statement,
+            "analyze": analyze,
+        }),
+    )
+    .await
+}
+
+fn flattened(nodes: &Value) -> Vec<Value> {
+    nodes
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|node| {
+            let mut found: Vec<Value> = vec![node.clone()];
+            found.extend(flattened(&node["children"]));
+
+            found
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn explain_statements() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_scratch(server, |server, name| async move {
+        let state: State = connected(&server, &name).await;
+        execute(&state, &name, "db.items.createIndex({ n: 1 })")
+            .await
+            .unwrap();
+
+        let plan: Value = explain(
+            &state,
+            &name,
+            "db.items.find({ n: { $gt: 5 } }, { n: 1 }).sort({ n: -1 }).limit(3);",
+            false,
+        )
+        .await
+        .unwrap();
+        let nodes: Vec<Value> = flattened(&plan["nodes"]);
+        assert!(nodes.iter().any(|node| node["title"] == "IXSCAN" && node["target"] == "n_1"));
+        assert!(nodes.iter().all(|node| node["actual_rows"].is_null()));
+
+        let plan: Value = explain(&state, &name, "db.people.find({ name: 'Ada' })", true)
+            .await
+            .unwrap();
+        let root: &Value = &plan["nodes"][0];
+        assert_eq!(root["title"], "COLLSCAN");
+        assert_eq!(root["target"], "people");
+        assert_eq!(root["actual_rows"], 1.0);
+        assert!(root["time"].is_number());
+
+        for statement in [
+            "db.people.findOne()",
+            "db.people.countDocuments({ age: 36 })",
+            "db.people.distinct('name')",
+            "db.people.aggregate([{ $group: { _id: '$name', n: { $sum: 1 } } }, { $sort: { n: 1 } }])",
+            "db.people.aggregate([{ $facet: { a: [{ $match: { age: 36 } }] } }, { $unwind: '$a' }])",
+            "db.people.updateMany({}, { $set: { touched: true } })",
+            "db.people.replaceOne({ _id: 1 }, { name: 'x' })",
+            "db.people.deleteMany({})",
+            "db.people.deleteOne({ _id: 1 })",
+            "db.runCommand({ find: 'people' })",
+        ] {
+            for analyze in [false, true] {
+                let plan: Value = explain(&state, &name, statement, analyze)
+                    .await
+                    .unwrap_or_else(|err| panic!("{}: {}", statement, err));
+                assert!(!plan["nodes"].as_array().unwrap().is_empty(), "{}", statement);
+            }
+        }
+        let grouped: Value = explain(
+            &state,
+            &name,
+            "db.people.aggregate([{ $group: { _id: '$name', n: { $sum: 1 } } }])",
+            true,
+        )
+        .await
+        .unwrap();
+        let grouped: &Value = &grouped["nodes"][0];
+        assert_eq!(grouped["title"], "GROUP");
+        assert_eq!(grouped["actual_rows"], 3.0);
+        assert_eq!(grouped["children"][0]["title"], "COLLSCAN");
+        assert_eq!(grouped["children"][0]["actual_rows"], 3.0);
+
+        let people: Value = call(&state, "browse", browse(&name, "people", json!({})))
+            .await
+            .unwrap();
+        assert_eq!(people["rows"].as_array().unwrap().len(), 3);
+        assert!(!names(&people).contains(&"touched".to_string()));
+
+        for (statement, expected) in [
+            ("db.people.insertOne({ _id: 9 })", "MongoDB can't explain insertOne()"),
+            ("db.people.drop()", "MongoDB can't explain drop()"),
+            ("show collections", "MongoDB can't explain getCollectionNames()"),
+            (
+                "db.runCommand({ explain: { find: 'people' } })",
+                "Remove explain from the command first",
+            ),
+        ] {
+            let err: String = explain(&state, &name, statement, false).await.unwrap_err();
+            assert_eq!(err, expected);
+        }
+        let err: String = explain(&state, &name, "db.people.find({ $bad: 1 })", false)
+            .await
+            .unwrap_err();
+        assert!(err.contains("$bad"), "{}", err);
+
+        let read_only: State = State::default();
+        let mut params: Value = connect_params(&server, &name, "disable");
+        params["read_only"] = json!(true);
+        call(&read_only, "connect", params).await.expect("connect");
+        explain(&read_only, &name, "db.people.deleteMany({})", false)
+            .await
+            .unwrap();
+        explain(&read_only, &name, "db.people.find()", true).await.unwrap();
+        let err: String = explain(&read_only, &name, "db.people.deleteMany({})", true)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "This connection is read-only");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn explain_cancel() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_scratch(server, |server, name| async move {
+        let state: State = connected(&server, &name).await;
+        let running = tokio::spawn({
+            let state: State = Arc::clone(&state);
+            let name: String = name.clone();
+            async move {
+                call(
+                    &state,
+                    "explain",
+                    json!({
+                        "database": name,
+                        "session": null,
+                        "query_id": "planner",
+                        "statement": "db.items.find({ $where: 'sleep(2000) || true' })",
+                        "analyze": true,
+                    }),
+                )
+                .await
+            }
+        });
+
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        call(&state, "cancel", json!({ "query_id": "planner" }))
+            .await
+            .unwrap();
+        let err: String = running.await.unwrap().unwrap_err();
+        assert_eq!(err, "Query cancelled");
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let running: Document = admin(&server)
+            .await
+            .database("admin")
+            .run_command(doc! { "currentOp": 1, "command.comment": "recordcrate:planner" })
+            .await
+            .unwrap();
+        assert!(running.get_array("inprog").unwrap().is_empty());
+    })
+    .await;
+}
+
+async fn import(
+    state: &State,
+    database: &str,
+    object: &str,
+    columns: Value,
+    rows: Value,
+) -> Result<Value, String> {
+    call(
+        state,
+        "import",
+        json!({
+            "database": database,
+            "schema": null,
+            "object": object,
+            "columns": columns,
+            "rows": rows,
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn import_rows() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_scratch(server, |server, name| async move {
+        let state: State = connected(&server, &name).await;
+        let imported: Value = import(
+            &state,
+            &name,
+            "people",
+            json!([
+                "_id", "name", "age", "joined", "tags", "flag", "n", "code", "nested", "path"
+            ]),
+            json!([
+                [
+                    "10",
+                    "true",
+                    "40",
+                    "2026-11-10 10:00:12",
+                    "[\"x\"]",
+                    "true",
+                    "1.5",
+                    "007",
+                    "{\"a\": [1]}",
+                    "/usr/"
+                ],
+                [
+                    "11",
+                    "null",
+                    null,
+                    null,
+                    null,
+                    "no",
+                    "12345678901",
+                    "null",
+                    null,
+                    null
+                ],
+            ]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(imported, json!({ "inserted": 2 }));
+        let database: Database = admin(&server).await.database(&name);
+        let found: Document = database
+            .collection::<Document>("people")
+            .find_one(doc! { "_id": 10 })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.get_str("name").unwrap(), "true");
+        assert!(found.get_datetime("joined").is_ok());
+        assert!(found.get_array("tags").is_ok());
+        assert!(found.get_bool("flag").unwrap());
+        assert_eq!(found.get_f64("n").unwrap(), 1.5);
+        assert_eq!(found.get_str("code").unwrap(), "007");
+        assert!(found.get_document("nested").is_ok());
+        assert_eq!(found.get_str("path").unwrap(), "/usr/");
+        let found: Document = database
+            .collection::<Document>("people")
+            .find_one(doc! { "_id": 11 })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.get("age"), Some(&Bson::Null));
+        assert_eq!(found.get_str("flag").unwrap(), "no");
+        assert_eq!(found.get_i64("n").unwrap(), 12_345_678_901);
+        assert_eq!(found.get_str("code").unwrap(), "null");
+
+        let err: String = import(
+            &state,
+            &name,
+            "people",
+            json!(["_id", "name"]),
+            json!([["20", "x"], ["21", "y"], ["10", "z"], ["22", "w"]]),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.starts_with("Row 3: E11000 duplicate key"), "{}", err);
+        let err: String = import(
+            &state,
+            &name,
+            "people",
+            json!(["_id", "age"]),
+            json!([["30", "1"], ["31", "old"]]),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.starts_with("Row 2: age: Invalid "), "{}", err);
+        let err: String = import(&state, &name, "nope", json!(["a"]), json!([["1"]]))
+            .await
+            .unwrap_err();
+        assert_eq!(err, "No such collection: nope");
+        let err: String = import(&state, &name, "people", json!(["a", "b"]), json!([["1"]]))
+            .await
+            .unwrap_err();
+        assert_eq!(err, "Row 1 has 1 values for 2 columns");
+
+        let many: Value = (0..5000)
+            .map(|n| json!([null, n.to_string(), "some text"]))
+            .collect();
+        let started: std::time::Instant = std::time::Instant::now();
+        let imported: Value = import(&state, &name, "items", json!(["_id", "n", "note"]), many)
+            .await
+            .unwrap();
+        println!("mongodb imported 5000 rows in {:?}", started.elapsed());
+        assert_eq!(imported, json!({ "inserted": 5000 }));
+
+        let read_only: State = State::default();
+        let mut params: Value = connect_params(&server, &name, "disable");
+        params["read_only"] = json!(true);
+        call(&read_only, "connect", params).await.expect("connect");
+        let err: String = import(&read_only, &name, "people", json!(["a"]), json!([["1"]]))
+            .await
+            .unwrap_err();
+        assert_eq!(err, "This connection is read-only");
     })
     .await;
 }

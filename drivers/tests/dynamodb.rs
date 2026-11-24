@@ -73,7 +73,13 @@ fn connect_params(endpoint: &str, read_only: bool) -> Value {
 }
 
 async fn call(state: &State, method: &str, params: Value) -> Result<Value, String> {
-    match handler::handle(Arc::clone(state), method.to_string(), Some(params)).await {
+    match Box::pin(handler::handle(
+        Arc::clone(state),
+        method.to_string(),
+        Some(params),
+    ))
+    .await
+    {
         Some(Ok(value)) => Ok(value),
         Some(Err(err)) => Err(err.to_string()),
         None => panic!("unknown method {}", method),
@@ -402,6 +408,7 @@ async fn scenario(endpoint: &str, client: &Client, prefix: &str) {
     cancelling(&state, client, prefix).await;
     applying(&state, client, prefix).await;
     batching(&state, prefix).await;
+    importing(&state, endpoint, client, prefix).await;
     structure(&state, prefix).await;
     creating(&state, prefix).await;
     read_only(endpoint, prefix).await;
@@ -878,6 +885,155 @@ async fn batching(state: &State, prefix: &str) {
     .await
     .unwrap();
     assert_eq!(counted["rows"].as_array().unwrap().len(), 100);
+}
+
+async fn import(
+    state: &State,
+    object: &str,
+    columns: Value,
+    rows: Value,
+    transaction: Option<&str>,
+) -> Result<Value, String> {
+    call(
+        state,
+        "import",
+        json!({
+            "database": REGION,
+            "schema": null,
+            "object": object,
+            "columns": columns,
+            "rows": rows,
+            "transaction": transaction,
+        }),
+    )
+    .await
+}
+
+async fn importing(state: &State, endpoint: &str, client: &Client, prefix: &str) {
+    let mixed: String = format!("{}_mixed", prefix);
+    let imported: Value = import(
+        state,
+        &mixed,
+        json!([
+            "id", "n", "s", "fresh", "code", "truth", "nested", "empty", "nothing"
+        ]),
+        json!([
+            [
+                "imp_1",
+                "7",
+                "5",
+                "1.50",
+                "007",
+                "true",
+                "{\"a\": [1]}",
+                "",
+                null
+            ],
+            [
+                "imp_2",
+                null,
+                null,
+                "word",
+                "null",
+                "maybe",
+                "[1, \"x\"]",
+                null,
+                null
+            ],
+        ]),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(imported, json!({ "inserted": 2 }));
+    let first: Item = get(client, &mixed, "imp_1").await.unwrap();
+    assert_eq!(first["n"], n("7"));
+    assert_eq!(first["s"], n("5"));
+    assert!(matches!(&first["fresh"], AttributeValue::N(_)));
+    assert_eq!(first["code"], s("007"));
+    assert_eq!(first["truth"], AttributeValue::Bool(true));
+    assert!(matches!(&first["nested"], AttributeValue::M(_)));
+    assert_eq!(first["empty"], s(""));
+    assert!(!first.contains_key("nothing"));
+    let second: Item = get(client, &mixed, "imp_2").await.unwrap();
+    assert!(!second.contains_key("n"));
+    assert_eq!(second["fresh"], s("word"));
+    assert_eq!(second["code"], s("null"));
+    assert!(matches!(&second["nested"], AttributeValue::L(_)));
+
+    let rows = |from: usize, count: usize| -> Vec<Value> {
+        (from..from + count)
+            .map(|index| json!([format!("load_{:04}", index), index.to_string()]))
+            .collect()
+    };
+    let started: std::time::Instant = std::time::Instant::now();
+    let imported: Value = import(
+        state,
+        &mixed,
+        json!(["id", "n"]),
+        json!(rows(0, 1000)),
+        None,
+    )
+    .await
+    .unwrap();
+    println!("dynamodb imported 1000 rows in {:?}", started.elapsed());
+    assert_eq!(imported, json!({ "inserted": 1000 }));
+
+    let mut clashing: Vec<Value> = rows(2000, 120);
+    clashing[110] = json!(["load_0000", "1"]);
+    let failed: String = import(state, &mixed, json!(["id", "n"]), json!(clashing), None)
+        .await
+        .unwrap_err();
+    assert!(failed.starts_with("Row 111: "), "{}", failed);
+    assert!(
+        failed.ends_with(" (rows 1–100 already inserted)"),
+        "{}",
+        failed
+    );
+    for (columns, rows, expected) in [
+        (
+            json!(["id", "n"]),
+            json!([["x", "1"], ["y", "one"]]),
+            "Row 2: n: Not a number: one",
+        ),
+        (
+            json!(["n"]),
+            json!([["1"]]),
+            "Row 1: Missing key attribute id",
+        ),
+        (
+            json!(["id", "n"]),
+            json!([["x"]]),
+            "Row 1 has 1 values for 2 columns",
+        ),
+        (json!([]), json!([]), "Pick at least one column to import"),
+    ] {
+        let err: String = import(state, &mixed, columns, rows, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err, expected);
+    }
+    let err: String = import(state, &mixed, json!(["id"]), json!([["z"]]), Some("t"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        "This database can't keep a transaction open between imports"
+    );
+
+    let read_only: State = connected(endpoint, true).await;
+    let err: String = import(&read_only, &mixed, json!(["id"]), json!([["z"]]), None)
+        .await
+        .unwrap_err();
+    assert_eq!(err, "This connection is read-only");
+    let err: String = call(
+        state,
+        "explain",
+        json!({ "database": REGION, "query_id": random(), "statement": "SELECT * FROM x" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, "DynamoDB can't explain statements");
 }
 
 async fn structure(state: &State, prefix: &str) {

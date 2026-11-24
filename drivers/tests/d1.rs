@@ -134,7 +134,13 @@ fn connect_params(account: &Account, database: Option<&str>, read_only: bool) ->
 }
 
 async fn call(state: &State, method: &str, params: Value) -> Result<Value, String> {
-    match handler::handle(Arc::clone(state), method.to_string(), Some(params)).await {
+    match Box::pin(handler::handle(
+        Arc::clone(state),
+        method.to_string(),
+        Some(params),
+    ))
+    .await
+    {
         Some(Ok(value)) => Ok(value),
         Some(Err(err)) => Err(err.to_string()),
         None => panic!("unknown method {}", method),
@@ -234,6 +240,8 @@ async fn scenario(account: &Account, name: &str) {
     paging(&state, name).await;
     statements(&state, name).await;
     applying(&state, name).await;
+    explaining(&state, name).await;
+    importing(account, &state, name).await;
     structure(&state, name).await;
     altering(&state, name).await;
     graph(&state, name).await;
@@ -490,6 +498,203 @@ async fn applying(state: &State, name: &str) {
     )
     .await;
     assert_eq!(column(&books, 0, "title"), "The Dispossessed (2nd)");
+}
+
+async fn explain(
+    state: &State,
+    name: &str,
+    statement: &str,
+    analyze: bool,
+) -> Result<Value, String> {
+    call(
+        state,
+        "explain",
+        json!({
+            "database": name,
+            "session": null,
+            "query_id": random(),
+            "statement": statement,
+            "analyze": analyze,
+        }),
+    )
+    .await
+}
+
+async fn explaining(state: &State, name: &str) {
+    let plan: Value = explain(
+        state,
+        name,
+        "SELECT b.title, a.name FROM books b JOIN authors a ON a.id = b.author_id ORDER BY a.name",
+        false,
+    )
+    .await
+    .unwrap();
+    let nodes: &Vec<Value> = plan["nodes"].as_array().unwrap();
+    assert!(nodes.iter().any(|node| node["title"] == "SCAN"));
+    assert!(
+        nodes
+            .iter()
+            .any(|node| node["title"] == "SEARCH" && node["target"] == "a")
+    );
+
+    explain(state, name, "DELETE FROM items", false)
+        .await
+        .unwrap();
+    let err: String = explain(state, name, "SELECT 1; DELETE FROM items", false)
+        .await
+        .unwrap_err();
+    assert_eq!(err, "Only one statement can be explained at a time");
+    let left: Value = execute(state, name, "SELECT count(*) FROM items")
+        .await
+        .unwrap();
+    assert_eq!(left["rows"], json!([["25"]]));
+    let err: String = explain(state, name, "SELECT 1", true).await.unwrap_err();
+    assert_eq!(err, "Cloudflare D1 can't analyze statements");
+    let err: String = explain(state, name, "EXPLAIN SELECT 1", false)
+        .await
+        .unwrap_err();
+    assert_eq!(err, "Remove EXPLAIN from the start of the statement first");
+    let err: String = explain(state, name, "SELECT * FROM nope", false)
+        .await
+        .unwrap_err();
+    assert_eq!(err, "no such table: nope");
+}
+
+async fn import(
+    state: &State,
+    name: &str,
+    object: &str,
+    columns: Value,
+    rows: Value,
+    transaction: Option<&str>,
+) -> Result<Value, String> {
+    call(
+        state,
+        "import",
+        json!({
+            "database": name,
+            "schema": null,
+            "object": object,
+            "columns": columns,
+            "rows": rows,
+            "transaction": transaction,
+        }),
+    )
+    .await
+}
+
+async fn importing(account: &Account, state: &State, name: &str) {
+    execute(
+        state,
+        name,
+        "CREATE TABLE loads (id INTEGER PRIMARY KEY, title TEXT NOT NULL, price REAL, cover BLOB, \
+            available BOOLEAN DEFAULT 1)",
+    )
+    .await
+    .unwrap();
+    let imported: Value = import(
+        state,
+        name,
+        "loads",
+        json!(["title", "id", "price", "cover"]),
+        json!([["it's", "1", "1.5", "\\x00ff"], ["two", "2", null, null]]),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(imported, json!({ "inserted": 2 }));
+    let page: Value = browse(state, name, "loads", json!({})).await;
+    assert_eq!(
+        page["rows"],
+        json!([
+            ["1", "it's", "1.5", "\\x00ff", "true"],
+            ["2", "two", null, null, "true"],
+        ])
+    );
+
+    for (columns, rows, expected) in [
+        (json!([]), json!([[]]), "Pick at least one column to import"),
+        (
+            json!(["id", "nope"]),
+            json!([["3", "x"]]),
+            "Unknown column: nope",
+        ),
+        (
+            json!(["id", "title"]),
+            json!([["3", "x"], ["4"]]),
+            "Row 2 has 1 values for 2 columns",
+        ),
+        (
+            json!(["id", "title"]),
+            json!([["3", "x"], ["1", "again"]]),
+            "UNIQUE constraint failed: loads.id",
+        ),
+    ] {
+        let err: String = import(state, name, "loads", columns, rows, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err, expected);
+    }
+    let many: Vec<Value> = (101..=5100)
+        .map(|id| {
+            json!([
+                id.to_string(),
+                format!("title {}", id),
+                "2.5",
+                null,
+                "false"
+            ])
+        })
+        .collect();
+    let mut clashing: Vec<Value> = many.clone();
+    clashing[4000] = json!(["1", "again", null, null, null]);
+    let columns: Value = json!(["id", "title", "price", "cover", "available"]);
+    import(state, name, "loads", columns.clone(), json!(clashing), None)
+        .await
+        .unwrap_err();
+    let left: Value = execute(state, name, "SELECT count(*) FROM loads")
+        .await
+        .unwrap();
+    assert_eq!(left["rows"], json!([["2"]]));
+
+    let started: std::time::Instant = std::time::Instant::now();
+    let imported: Value = import(state, name, "loads", columns, json!(many), None)
+        .await
+        .unwrap();
+    println!("d1 imported 5000 rows in {:?}", started.elapsed());
+    assert_eq!(imported, json!({ "inserted": 5000 }));
+    let left: Value = execute(state, name, "SELECT count(*) FROM loads")
+        .await
+        .unwrap();
+    assert_eq!(left["rows"], json!([["5002"]]));
+
+    let err: String = import(
+        state,
+        name,
+        "loads",
+        json!(["id"]),
+        json!([["9"]]),
+        Some("t"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err,
+        "This database can't keep a transaction open between imports"
+    );
+    let read_only: State = connected(account, name, true).await;
+    let err: String = import(
+        &read_only,
+        name,
+        "loads",
+        json!(["id"]),
+        json!([["9"]]),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, "This connection is read-only");
+    execute(state, name, "DROP TABLE loads").await.unwrap();
 }
 
 async fn structure(state: &State, name: &str) {
