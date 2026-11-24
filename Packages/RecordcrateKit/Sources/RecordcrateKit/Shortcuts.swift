@@ -85,7 +85,7 @@ public nonisolated enum AppCommand: String, CaseIterable, Sendable {
     case openQuickly, commandPalette
     case newConnection, editConnection, disconnect, reload
     case newQueryTab, closeTab, previousTab, nextTab
-    case runStatement, runAll, stop, formatQuery
+    case runStatement, runAll, stop, formatQuery, showFavorites, showHistory
     case saveChanges, previewSQL, discardChanges
     case duplicateRow, deleteRow, toggleInspector, export
     case createTable, showRelationships
@@ -113,6 +113,8 @@ public nonisolated enum AppCommand: String, CaseIterable, Sendable {
         case .runAll: ("Run All", "Query", Shortcut("\r", [.shift, .command]))
         case .stop: ("Stop", "Query", Shortcut("."))
         case .formatQuery: ("Format Query", "Query", Shortcut("l", [.option, .command]))
+        case .showFavorites: ("Favorites", "Query", nil)
+        case .showHistory: ("History", "Query", Shortcut("y"))
         case .saveChanges: ("Save Changes", "Editing", Shortcut("s"))
         case .previewSQL: ("Preview Changes", "Editing", Shortcut("p", [.option, .command]))
         case .discardChanges: ("Discard Changes", "Editing", nil)

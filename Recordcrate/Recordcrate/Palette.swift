@@ -211,6 +211,10 @@ struct Palette: View {
                 return Item(id: "\(node)", title: object.name, detail: place(of: parent), icon: .symbol(object.kind == .view ? "eye" : "tablecells")) { workspace.selection = node }
             }
         }
+        let favorites = workspace.favorites.all.compactMap { favorite -> Item? in
+            guard let ref = home(of: favorite) else { return nil }
+            return Item(id: "\(favorite.id)", title: favorite.name, detail: "Favorite · \(place(ref))", icon: .symbol("star")) { workspace.newQuery(favorite.statement, on: ref) }
+        }
         let databases = workspace.connections.flatMap { connection in
             (workspace.databases[connection.id] ?? []).map { database in
                 let node = Node.database(connection.id, database)
@@ -227,7 +231,7 @@ struct Palette: View {
                 workspace.selection = node
             }
         }
-        return open + objects + databases + connections
+        return open + objects + favorites + databases + connections
     }
 
     private func loadTarget() async {
@@ -236,6 +240,12 @@ struct Palette: View {
         guard workspace.isOpen(target.connection), !workspace.has(target.connection, .keys), workspace.schemas[node] == nil, workspace.objects[node] == nil else { return }
         await workspace.load(node)
         if mode == .quickly { collect() }
+    }
+
+    private func home(of favorite: Favorite) -> DatabaseRef? {
+        if let target = workspace.target, favorite.connection.map({ $0 == target.connection }) ?? (workspace.engine(of: target.connection)?.dialect == favorite.dialect) { return target }
+        guard let id = favorite.connection, let database = workspace.databases[id]?.first else { return nil }
+        return DatabaseRef(connection: id, database: database)
     }
 
     private func isTarget(_ node: Node) -> Bool {
@@ -268,6 +278,8 @@ private extension AppCommand {
         case .runAll: "forward"
         case .stop: "stop"
         case .formatQuery: "text.alignleft"
+        case .showFavorites: "star"
+        case .showHistory: "clock.arrow.circlepath"
         case .saveChanges: "checkmark"
         case .previewSQL: "eye"
         case .discardChanges: "arrow.uturn.backward"

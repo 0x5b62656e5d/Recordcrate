@@ -6,7 +6,6 @@ struct QueryView: View {
     let tab: QueryTab
 
     @Environment(Workspace.self) private var workspace
-    @State private var isShowingHistory = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -51,17 +50,27 @@ struct QueryView: View {
                 .labelStyle(.iconOnly)
                 .disabled(!workspace.canPerform(.formatQuery))
                 .help("Format the selection or the whole query")
-            Button("History", systemImage: "clock.arrow.circlepath") { isShowingHistory.toggle() }
+            Button("Favorites", systemImage: "star") { tab.popover = .favorites }
+                .labelStyle(.iconOnly)
+                .help("Favorites")
+                .popover(isPresented: shows(.favorites), arrowEdge: .bottom) {
+                    FavoritesView(tab: tab) { tab.popover = nil }
+                }
+            Button("History", systemImage: "clock.arrow.circlepath") { tab.popover = .history }
                 .labelStyle(.iconOnly)
                 .help("History")
-                .popover(isPresented: $isShowingHistory, arrowEdge: .bottom) {
-                    HistoryView(tab: tab) { isShowingHistory = false }
+                .popover(isPresented: shows(.history), arrowEdge: .bottom) {
+                    HistoryView(tab: tab) { tab.popover = nil }
                 }
         }
         .labelStyle(.titleAndIcon)
         .buttonStyle(.borderless)
         .padding(.horizontal, 10)
         .frame(height: 32)
+    }
+
+    private func shows(_ popover: QueryTab.Popover) -> Binding<Bool> {
+        Binding { tab.popover == popover } set: { if !$0 { tab.popover = nil } }
     }
 
     private var results: some View {

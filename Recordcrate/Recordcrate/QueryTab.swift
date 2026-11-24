@@ -3,6 +3,10 @@ import Observation
 import RecordcrateKit
 
 @Observable final class QueryTab: Identifiable {
+    enum Popover {
+        case favorites, history
+    }
+
     enum Pane: Hashable {
         case result(Int), messages
     }
@@ -20,6 +24,7 @@ import RecordcrateKit
     var messages: [Message] = []
     var pane = Pane.messages
     var mode = BrowseTab.Mode.data
+    var popover: Popover?
     var started: Date?
     var status = ""
 

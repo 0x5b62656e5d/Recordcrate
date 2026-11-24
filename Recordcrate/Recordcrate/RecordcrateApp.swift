@@ -59,6 +59,9 @@ import Truss
                 item(.stop)
                 Divider()
                 item(.formatQuery)
+                Divider()
+                item(.showFavorites)
+                item(.showHistory)
             }
 
             CommandMenu("Database") {

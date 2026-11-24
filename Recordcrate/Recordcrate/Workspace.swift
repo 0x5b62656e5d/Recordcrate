@@ -79,6 +79,7 @@ struct Editing: Equatable {
     var exporting: Export?
     var palette: Palette.Mode?
     let history = QueryHistory()
+    let favorites = Favorites()
     @ObservationIgnored weak var undoManager: UndoManager?
     @ObservationIgnored var showSettings = {}
 

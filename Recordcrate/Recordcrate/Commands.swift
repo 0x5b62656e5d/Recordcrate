@@ -12,6 +12,7 @@ extension Workspace {
         case .runStatement, .runAll: activeQuery?.isRunning == false
         case .stop: activeQuery?.isRunning == true
         case .formatQuery: activeQuery.map { SQLFormatter(lexer: $0.editor.lexer).isAvailable } == true
+        case .showFavorites, .showHistory: activeQuery != nil
         case .saveChanges, .previewSQL, .discardChanges: hasPendingChanges
         case .duplicateRow: !editableRows.isEmpty
         case .deleteRow: !editableRows.isEmpty && activeBrowse?.isGridFocused == true
@@ -39,6 +40,8 @@ extension Workspace {
         case .runAll: activeQuery?.runAll()
         case .stop: activeQuery?.stop()
         case .formatQuery: activeQuery?.editor.format()
+        case .showFavorites: activeQuery?.popover = .favorites
+        case .showHistory: activeQuery?.popover = .history
         case .saveChanges: if let activeStructure { activeStructure.commit() } else { activeBrowse?.commit() }
         case .previewSQL: if let activeStructure { activeStructure.showPreview() } else { activeBrowse?.showPreview() }
         case .discardChanges: if let activeStructure { activeStructure.discard() } else { activeBrowse?.discard() }
