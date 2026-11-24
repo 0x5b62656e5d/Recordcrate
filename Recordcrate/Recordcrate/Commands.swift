@@ -11,6 +11,8 @@ extension Workspace {
         case .previousTab, .nextTab: tabs.count > 1
         case .runStatement, .runAll: activeQuery?.isRunning == false
         case .stop: activeQuery?.isRunning == true
+        case .explain: activeQuery.map { !$0.isRunning && $0.engine.has(.explain) } == true
+        case .analyze: activeQuery.map { !$0.isRunning && $0.engine.has(.analyze) } == true
         case .formatQuery: activeQuery.map { SQLFormatter(lexer: $0.editor.lexer).isAvailable } == true
         case .showFavorites, .showHistory: activeQuery != nil
         case .saveChanges, .previewSQL, .discardChanges: hasPendingChanges
@@ -39,6 +41,8 @@ extension Workspace {
         case .runStatement: activeQuery?.runCurrent()
         case .runAll: activeQuery?.runAll()
         case .stop: activeQuery?.stop()
+        case .explain: activeQuery?.explain()
+        case .analyze: activeQuery?.explain(analyze: true)
         case .formatQuery: activeQuery?.editor.format()
         case .showFavorites: activeQuery?.popover = .favorites
         case .showHistory: activeQuery?.popover = .history

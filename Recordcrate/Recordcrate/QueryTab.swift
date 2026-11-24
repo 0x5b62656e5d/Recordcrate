@@ -8,7 +8,7 @@ import RecordcrateKit
     }
 
     enum Pane: Hashable {
-        case result(Int), messages
+        case result(Int), plan, messages
     }
 
     static let limit = 1_000
@@ -22,6 +22,7 @@ import RecordcrateKit
     var database: String
     var results: [ResultSet] = []
     var messages: [Message] = []
+    var plan: Plan?
     var pane = Pane.messages
     var mode = BrowseTab.Mode.data
     var popover: Popover?
@@ -63,16 +64,38 @@ import RecordcrateKit
     }
 
     func runCurrent() {
-        let text = editor.text.string
-        let selection = editor.text.selectedRange()
-        guard selection.length > 0 else { return run(editor.lexer.statement(at: selection.location, in: text).map { [$0] } ?? []) }
-
-        let selected = (text as NSString).substring(with: selection)
-        run(editor.lexer.statements(in: selected).map { NSRange(location: $0.location + selection.location, length: $0.length) })
+        run(current)
     }
 
     func runAll() {
         run(editor.lexer.statements(in: editor.text.string))
+    }
+
+    func explain(analyze: Bool = false) {
+        guard !isRunning, let range = current.first else { return }
+        let statement = (editor.text.string as NSString).substring(with: range)
+        if analyze, editor.lexer.isWrite(statement) {
+            let message = "Explain Analyze runs this statement on \(connectionName) for real."
+            guard safeMode == .readOnly || confirmWrites(message, sql: statement, dialect: engine.dialect, action: "Run") else { return }
+        }
+        begin()
+
+        Task {
+            let start = ContinuousClock.now
+            let queryId = UUID().uuidString
+            running = queryId
+            do {
+                plan = try await process.explain(ExplainRequest(database: database, session: session, queryId: queryId, statement: statement, analyze: analyze))
+                pane = .plan
+            } catch {
+                messages.append(Message(text: error.localizedDescription, statement: snippet(statement), isError: true))
+                editor.select(range)
+                pane = .messages
+            }
+            status = "\(analyze ? "Explain Analyze" : "Explain") · \(milliseconds(.now - start))"
+            running = nil
+            started = nil
+        }
     }
 
     func stop() {
@@ -92,6 +115,24 @@ import RecordcrateKit
         Task { [process, session] in try? await process.endSession(session) }
     }
 
+    private var current: [NSRange] {
+        let text = editor.text.string
+        let selection = editor.text.selectedRange()
+        guard selection.length > 0 else { return editor.lexer.statement(at: selection.location, in: text).map { [$0] } ?? [] }
+
+        let selected = (text as NSString).substring(with: selection)
+        return editor.lexer.statements(in: selected).map { NSRange(location: $0.location + selection.location, length: $0.length) }
+    }
+
+    private func begin() {
+        editor.hideCompletions()
+        results = []
+        messages = []
+        plan = nil
+        stopped = false
+        started = .now
+    }
+
     private func run(_ ranges: [NSRange]) {
         guard !isRunning, !ranges.isEmpty else { return }
         let text = editor.text.string as NSString
@@ -101,12 +142,8 @@ import RecordcrateKit
             let message = "Run \(plural(writes.count, "statement")) that \(writes.count == 1 ? "changes" : "change") data on \(connectionName)?"
             guard writes.isEmpty || confirmWrites(message, sql: sql, dialect: engine.dialect, action: "Run") else { return }
         }
-        editor.hideCompletions()
-        results = []
-        messages = []
+        begin()
         pane = .result(0)
-        stopped = false
-        started = .now
 
         Task {
             let start = ContinuousClock.now

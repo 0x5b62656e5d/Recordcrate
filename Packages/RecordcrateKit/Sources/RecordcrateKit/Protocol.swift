@@ -19,7 +19,7 @@ public nonisolated struct Engine: Codable, Hashable, Identifiable, Sendable {
     }
 
     public enum Feature: String, Codable, Sendable {
-        case browse, sort, execute, cancel, sessions, apply, structure, alter, comments, graph, keys
+        case browse, sort, execute, cancel, sessions, apply, structure, alter, comments, graph, keys, explain, analyze
     }
 
     public let id: String
@@ -517,6 +517,10 @@ public extension DriverProcess {
     nonisolated func schemas(database: String) async throws -> [String] {
         let schemas: [Named] = try await request("schemas", params: Location(database: database, schema: nil))
         return schemas.map(\.name)
+    }
+
+    nonisolated func explain(_ params: ExplainRequest) async throws -> Plan {
+        try await request("explain", params: params)
     }
 
     nonisolated func objects(database: String, schema: String?) async throws -> [DatabaseObject] {

@@ -435,6 +435,7 @@ struct Editing: Equatable {
             if selection?.connection == id { selection = nil }
             for field in connection(id).flatMap({ engine($0.engine) })?.secrets ?? [] { Keychain.deletePassword(for: id, field: field.id) }
             connections.removeAll { $0.id == id }
+            favorites.release(id)
             Keychain.deletePassword(for: id)
             Keychain.deletePassword(for: id, ssh: true)
             persist()

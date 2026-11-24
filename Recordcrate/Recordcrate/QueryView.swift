@@ -33,6 +33,9 @@ struct QueryView: View {
             Button("Stop", systemImage: "stop.fill") { tab.stop() }
                 .disabled(!tab.isRunning)
                 .help("Stop (⌘.)")
+            if tab.engine.has(.explain) {
+                explain
+            }
             Spacer()
             if let started = tab.started {
                 ProgressView().controlSize(.small)
@@ -69,13 +72,32 @@ struct QueryView: View {
         .frame(height: 32)
     }
 
+    @ViewBuilder private var explain: some View {
+        if tab.engine.has(.analyze) {
+            Menu("Explain", systemImage: "list.bullet.indent") {
+                Button("Explain") { tab.explain() }
+                Button("Explain Analyze") { tab.explain(analyze: true) }
+            } primaryAction: {
+                tab.explain()
+            }
+            .menuStyle(.button)
+            .fixedSize()
+            .disabled(tab.isRunning)
+            .help("Show the plan of the statement at the cursor. Analyze runs it and measures each step.")
+        } else {
+            Button("Explain", systemImage: "list.bullet.indent") { tab.explain() }
+                .disabled(tab.isRunning)
+                .help("Show the plan of the statement at the cursor")
+        }
+    }
+
     private func shows(_ popover: QueryTab.Popover) -> Binding<Bool> {
         Binding { tab.popover == popover } set: { if !$0 { tab.popover = nil } }
     }
 
     private var results: some View {
         VStack(spacing: 0) {
-            if tab.results.isEmpty, tab.messages.isEmpty {
+            if tab.results.isEmpty, tab.messages.isEmpty, tab.plan == nil {
                 Text(tab.isRunning ? "Running…" : "Run a statement with ⌘↩")
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -84,6 +106,8 @@ struct QueryView: View {
                 Divider()
                 if case .result(let index) = tab.pane, tab.results.indices.contains(index) {
                     result(tab.results[index])
+                } else if tab.pane == .plan, let plan = tab.plan {
+                    PlanView(plan: plan)
                 } else {
                     messages
                 }
@@ -96,6 +120,9 @@ struct QueryView: View {
             HStack(spacing: 2) {
                 ForEach(tab.results) { result in
                     paneButton(.result(result.number - 1), result.title)
+                }
+                if tab.plan != nil {
+                    paneButton(.plan, "Plan")
                 }
                 if !tab.messages.isEmpty {
                     paneButton(.messages, "Messages", isError: tab.messages.contains(where: \.isError))

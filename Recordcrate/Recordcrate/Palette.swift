@@ -277,6 +277,8 @@ private extension AppCommand {
         case .runStatement: "play"
         case .runAll: "forward"
         case .stop: "stop"
+        case .explain: "list.bullet.indent"
+        case .analyze: "stopwatch"
         case .formatQuery: "text.alignleft"
         case .showFavorites: "star"
         case .showHistory: "clock.arrow.circlepath"
