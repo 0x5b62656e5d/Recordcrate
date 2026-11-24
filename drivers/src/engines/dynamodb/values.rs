@@ -119,6 +119,18 @@ pub fn parse(text: &str, r#type: Option<&str>) -> Result<AttributeValue, Error> 
     }
 }
 
+pub fn infer(text: &str) -> AttributeValue {
+    match structured(text) {
+        Ok(
+            value @ (AttributeValue::Bool(_)
+            | AttributeValue::L(_)
+            | AttributeValue::M(_)
+            | AttributeValue::N(_)),
+        ) => value,
+        _ => AttributeValue::S(text.to_string()),
+    }
+}
+
 pub fn structured(text: &str) -> Result<AttributeValue, Error> {
     let raw: Box<RawValue> =
         serde_json::from_str(text).map_err(|err| format!("Invalid JSON: {}", err))?;

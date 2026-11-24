@@ -1,17 +1,21 @@
 pub mod alter;
+pub mod explain;
 pub mod graph;
+pub mod import;
 pub mod structure;
 
 use crate::Error;
 use crate::engines::changes::{self, Dialect, Write};
 use crate::engines::graph::Diagram;
+use crate::engines::import::{ENDED, Imported, Transactions};
+use crate::engines::plan::Explanation;
 use crate::engines::queries::Queries;
 use crate::engines::structure::{Altered, Definition};
 use crate::engines::{
     Applied, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, Reference, Total,
     hex, keyword, offset, order_by, quote, required, string_literal, unhex, where_clause,
 };
-use crate::params::{Alter, Apply, Browse, Connect, Execute, Structure};
+use crate::params::{Alter, Apply, Browse, Connect, Execute, Explain, Finish, Import, Structure};
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::{
     Connection, InterruptHandle, OpenFlags, Rows, Statement, Transaction, params_from_iter,
@@ -21,6 +25,9 @@ use std::sync::{Arc, Mutex};
 
 pub const COUNTED_COMMANDS: [&str; 5] = ["DELETE", "INSERT", "REPLACE", "UPDATE", "WITH"];
 const DATABASE: &str = "main";
+
+// Spilling a large transaction's cache would lock readers out until it ends.
+const IMPORT_SQL: &str = "PRAGMA cache_spill = OFF; BEGIN IMMEDIATE";
 
 const OBJECTS_SQL: &str = r"SELECT name, type FROM sqlite_schema
     WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite\_%' ESCAPE '\'
@@ -42,7 +49,9 @@ const REFERENCES_SQL: &str = r#"SELECT f."from", f."table", coalesce(f."to", (
 
 pub struct Session {
     pub connection: Arc<Mutex<Connection>>,
+    pub imports: Transactions<Mutex<Connection>>,
     pub interrupt: Arc<InterruptHandle>,
+    pub path: String,
     pub queries: Arc<Queries<Arc<InterruptHandle>>>,
     pub read_only: bool,
 }
@@ -75,14 +84,18 @@ impl Session {
     pub async fn connect(params: Connect) -> Result<(Session, Connected), Error> {
         let path: String = required(&params.path, "path")?.to_string();
         let read_only: bool = params.read_only;
-        let connection: Connection =
-            tokio::task::spawn_blocking(move || open(&path, read_only)).await??;
+        let connection: Connection = {
+            let path: String = path.clone();
+            tokio::task::spawn_blocking(move || open(&path, read_only)).await??
+        };
         let server: String = format!("SQLite {}", rusqlite::version());
         log::info!("Opened {}", server);
 
         let session: Session = Session {
+            imports: Transactions::default(),
             interrupt: Arc::new(connection.get_interrupt_handle()),
             connection: Arc::new(Mutex::new(connection)),
+            path,
             queries: Arc::new(Queries::default()),
             read_only,
         };
@@ -159,6 +172,68 @@ impl Session {
         self.queries.finish(&query_id, outcome)
     }
 
+    pub async fn explain(&self, params: Explain) -> Result<Explanation, Error> {
+        if params.analyze {
+            return Err("SQLite can't analyze statements".into());
+        }
+        self.queries.register(&params.query_id)?;
+        let queries: Arc<Queries<Arc<InterruptHandle>>> = Arc::clone(&self.queries);
+        let interrupt: Arc<InterruptHandle> = Arc::clone(&self.interrupt);
+        let query_id: String = params.query_id.clone();
+
+        let outcome: Result<Explanation, Error> = self
+            .run(move |connection| {
+                queries.start(&params.query_id, interrupt)?;
+
+                explain::explain(connection, &params.statement)
+            })
+            .await;
+
+        self.queries.finish(&query_id, outcome)
+    }
+
+    pub async fn import(&self, params: Import) -> Result<Imported, Error> {
+        if self.read_only {
+            return Err(READ_ONLY.into());
+        }
+
+        let id: String = match params.transaction.clone() {
+            Some(id) => id,
+            None => {
+                return self
+                    .run(move |connection| {
+                        connection.execute_batch("BEGIN")?;
+
+                        import::run(connection, &params, Some(Finish::Commit))
+                    })
+                    .await;
+            }
+        };
+        let finish: Option<Finish> = params.finish;
+        let connection: Arc<Mutex<Connection>> = match self.transaction(&id, finish).await? {
+            Some(connection) => connection,
+            None => return Ok(Imported { inserted: 0 }),
+        };
+        if !self.imports.holds(&id, &connection).await {
+            return Err(ENDED.into());
+        }
+
+        let outcome: Result<Imported, Error> =
+            blocking(Arc::clone(&connection), move |connection| {
+                if connection.is_autocommit() {
+                    return Err(ENDED.into());
+                }
+
+                import::run(connection, &params, finish)
+            })
+            .await;
+        if outcome.is_err() || finish.is_some() {
+            self.imports.forget(&id, &connection).await;
+        }
+
+        outcome
+    }
+
     pub fn cancel(&self, query_id: &str) {
         self.queries
             .cancel(query_id, |interrupt| interrupt.interrupt());
@@ -169,16 +244,49 @@ impl Session {
         F: FnOnce(&Connection) -> Result<T, Error> + Send + 'static,
         T: Send + 'static,
     {
-        let connection: Arc<Mutex<Connection>> = Arc::clone(&self.connection);
-
-        tokio::task::spawn_blocking(move || {
-            let connection = connection
-                .lock()
-                .map_err(|_| "SQLite connection is unusable")?;
-            work(&connection)
-        })
-        .await?
+        blocking(Arc::clone(&self.connection), work).await
     }
+
+    async fn transaction(
+        &self,
+        id: &str,
+        finish: Option<Finish>,
+    ) -> Result<Option<Arc<Mutex<Connection>>>, Error> {
+        let mut open = self.imports.open.lock().await;
+        match open.get(id) {
+            Some(connection) => return Ok(Some(Arc::clone(connection))),
+            None if finish == Some(Finish::Rollback) => return Ok(None),
+            None => {}
+        }
+
+        let path: String = self.path.clone();
+        let connection: Connection = tokio::task::spawn_blocking(move || {
+            let connection: Connection = self::open(&path, false)?;
+            connection.execute_batch(IMPORT_SQL)?;
+
+            Ok::<Connection, Error>(connection)
+        })
+        .await??;
+        let connection: Arc<Mutex<Connection>> = Arc::new(Mutex::new(connection));
+        open.insert(id.to_string(), Arc::clone(&connection));
+        log::info!("Opened import transaction {}", id);
+
+        Ok(Some(connection))
+    }
+}
+
+async fn blocking<T, F>(connection: Arc<Mutex<Connection>>, work: F) -> Result<T, Error>
+where
+    F: FnOnce(&Connection) -> Result<T, Error> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let connection = connection
+            .lock()
+            .map_err(|_| "SQLite connection is unusable")?;
+        work(&connection)
+    })
+    .await?
 }
 
 fn open(path: &str, read_only: bool) -> Result<Connection, Error> {

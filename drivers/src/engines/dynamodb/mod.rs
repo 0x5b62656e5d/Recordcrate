@@ -1,16 +1,18 @@
 pub mod apply;
+pub mod import;
 pub mod structure;
 pub mod values;
 
 use crate::Error;
 use crate::engines::dynamodb::values::Item;
+use crate::engines::import::Imported;
 use crate::engines::queries::{CANCELLED, Queries};
 use crate::engines::structure::{Altered, Definition, Kind, Token, tokens};
 use crate::engines::{
     Applied, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, Total, keyword,
     quote, required, where_clause,
 };
-use crate::params::{Alter, Apply, Browse, Connect, Execute, Structure};
+use crate::params::{Alter, Apply, Browse, Connect, Execute, Import, Structure};
 use aws_config::timeout::TimeoutConfig;
 use aws_config::{BehaviorVersion, ConfigLoader, SdkConfig};
 use aws_sdk_dynamodb::Client;
@@ -209,6 +211,14 @@ impl Session {
         }
 
         apply::apply(self, &params).await
+    }
+
+    pub async fn import(&self, params: Import) -> Result<Imported, Error> {
+        if self.read_only {
+            return Err(READ_ONLY.into());
+        }
+
+        import::import(self, &params).await
     }
 
     pub async fn structure(&self, params: Structure) -> Result<Definition, Error> {

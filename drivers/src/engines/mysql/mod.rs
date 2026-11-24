@@ -1,18 +1,24 @@
 pub mod alter;
+pub mod explain;
 pub mod graph;
+pub mod import;
 pub mod structure;
 pub mod tls;
 
 use crate::Error;
 use crate::engines::changes::{self, Dialect, Write};
 use crate::engines::graph::Diagram;
+use crate::engines::import::{ENDED, Imported, Transactions};
+use crate::engines::plan::Explanation;
 use crate::engines::queries::{CANCELLED, Queries};
 use crate::engines::structure::{Altered, Definition};
 use crate::engines::{
     Applied, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, Reference,
     TlsMode, Total, hex, keyword, offset, order_by, required, tls_mode, unhex, where_clause,
 };
-use crate::params::{Alter, Apply, Browse, Connect, Execute, Graph, Objects, Structure};
+use crate::params::{
+    Alter, Apply, Browse, Connect, Execute, Explain, Finish, Graph, Import, Objects, Structure,
+};
 use mysql_async::consts::{ColumnFlags, ColumnType, StatusFlags};
 use mysql_async::prelude::Queryable;
 use mysql_async::{
@@ -92,6 +98,7 @@ type Key = (String, Option<String>);
 
 pub struct Session {
     pub database: String,
+    pub imports: Transactions<Link>,
     pub links: Mutex<HashMap<Key, Arc<Link>>>,
     pub mariadb: bool,
     pub opts: Opts,
@@ -177,6 +184,7 @@ impl Session {
         };
         let session: Session = Session {
             database: database.clone(),
+            imports: Transactions::default(),
             links: Mutex::new(HashMap::from([((database.clone(), None), Arc::new(link))])),
             mariadb,
             opts,
@@ -404,6 +412,58 @@ impl Session {
         self.queries.finish(&params.query_id, outcome)
     }
 
+    pub async fn explain(&self, params: Explain) -> Result<Explanation, Error> {
+        self.queries.register(&params.query_id)?;
+        let link: Arc<Link> = match self.link(&params.database, params.session.as_deref()).await {
+            Ok(link) => link,
+            Err(err) => return self.queries.finish(&params.query_id, Err(err)),
+        };
+
+        let mut conn: MutexGuard<'_, Conn> = link.conn.lock().await;
+        let outcome: Result<Explanation, Error> =
+            match explain::explain(self, &mut conn, &params).await {
+                Ok(_) if self.queries.cancelled(&params.query_id) => Err(CANCELLED.into()),
+                outcome => outcome,
+            };
+
+        self.queries.finish(&params.query_id, outcome)
+    }
+
+    pub async fn import(&self, params: Import) -> Result<Imported, Error> {
+        if self.read_only {
+            return Err(READ_ONLY.into());
+        }
+
+        let id: &str = match params.transaction.as_deref() {
+            Some(id) => id,
+            None => {
+                let link: Arc<Link> = self.link(&params.database, None).await?;
+                let mut conn: MutexGuard<'_, Conn> = link.conn.lock().await;
+                conn.query_drop("START TRANSACTION")
+                    .await
+                    .map_err(db_error)?;
+
+                return import::run(self, &mut conn, &params, Some(Finish::Commit)).await;
+            }
+        };
+        let link: Arc<Link> = match self.transaction(id, &params).await? {
+            Some(link) => link,
+            None => return Ok(Imported { inserted: 0 }),
+        };
+        let mut conn: MutexGuard<'_, Conn> = link.conn.lock().await;
+        if !self.imports.holds(id, &link).await {
+            return Err(ENDED.into());
+        }
+
+        let outcome: Result<Imported, Error> =
+            import::run(self, &mut conn, &params, params.finish).await;
+        if outcome.is_err() || params.finish.is_some() {
+            self.imports.forget(id, &link).await;
+        }
+
+        outcome
+    }
+
     pub async fn cancel(&self, query_id: &str) -> Result<(), Error> {
         let id: u32 = match self.queries.cancel(query_id, |id| *id) {
             Some(id) => id,
@@ -573,6 +633,29 @@ impl Session {
             rows,
             truncated,
         })
+    }
+
+    async fn transaction(&self, id: &str, params: &Import) -> Result<Option<Arc<Link>>, Error> {
+        let mut open = self.imports.open.lock().await;
+        match open.get(id) {
+            Some(link) => return Ok(Some(Arc::clone(link))),
+            None if params.finish == Some(Finish::Rollback) => return Ok(None),
+            None => {}
+        }
+
+        let mut conn: Conn = self::open(&self.opts, Some(&params.database))
+            .await
+            .map_err(db_error)?;
+        conn.query_drop("START TRANSACTION")
+            .await
+            .map_err(db_error)?;
+        let link: Arc<Link> = Arc::new(Link {
+            conn: Mutex::new(conn),
+        });
+        open.insert(id.to_string(), Arc::clone(&link));
+        log::info!("Opened import transaction {}", id);
+
+        Ok(Some(link))
     }
 
     async fn stop(&self, result: QueryResult<'_, 'static, TextProtocol>, id: u32, in_block: bool) {

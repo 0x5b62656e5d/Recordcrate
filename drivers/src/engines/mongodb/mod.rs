@@ -1,17 +1,23 @@
 pub mod apply;
 pub mod execute;
+pub mod explain;
+pub mod import;
 pub mod literal;
 pub mod structure;
 pub mod values;
 
 use crate::Error;
+use crate::engines::import::Imported;
+use crate::engines::plan::Explanation;
 use crate::engines::queries::{CANCELLED, Queries};
 use crate::engines::structure::{Altered, Definition};
 use crate::engines::{
     Applied, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, TlsMode, Total,
     offset, required, tls_mode,
 };
-use crate::params::{Alter, Apply, Browse, Connect, Execute, Sort, Structure, Tls};
+use crate::params::{
+    Alter, Apply, Browse, Connect, Execute, Explain, Import, Sort, Structure, Tls,
+};
 use bson::{Bson, Document, doc};
 use futures_util::TryStreamExt;
 use mongodb::error::{ErrorKind, WriteFailure};
@@ -277,6 +283,44 @@ impl Session {
         };
 
         self.queries.finish(&params.query_id, outcome)
+    }
+
+    pub async fn explain(&self, params: Explain) -> Result<Explanation, Error> {
+        self.queries.register(&params.query_id)?;
+        let statement: execute::Statement = match execute::parse(&params.statement) {
+            Ok(statement) => statement,
+            Err(err) => return self.queries.finish(&params.query_id, Err(err)),
+        };
+        if self.read_only && params.analyze && execute::writes(&statement) {
+            return self.queries.finish(&params.query_id, Err(READ_ONLY.into()));
+        }
+        let notify: Arc<Notify> = Arc::new(Notify::new());
+        if let Err(err) = self.queries.start(&params.query_id, Arc::clone(&notify)) {
+            return self.queries.finish(&params.query_id, Err(err));
+        }
+
+        let comment: String = format!("{}{}", COMMENT_PREFIX, params.query_id);
+        let database: Database = self.client.database(&params.database);
+        let outcome: Result<Explanation, Error> = tokio::select! {
+            outcome = explain::explain(&database, &statement, params.analyze, &comment) => {
+                outcome.map_err(clean)
+            }
+            _ = notify.notified() => {
+                self.kill(&comment).await;
+
+                Err(CANCELLED.into())
+            }
+        };
+
+        self.queries.finish(&params.query_id, outcome)
+    }
+
+    pub async fn import(&self, params: Import) -> Result<Imported, Error> {
+        if self.read_only {
+            return Err(READ_ONLY.into());
+        }
+
+        import::import(self, &params).await
     }
 
     pub async fn cancel(&self, query_id: &str) -> Result<(), Error> {

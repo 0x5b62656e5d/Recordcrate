@@ -12,7 +12,7 @@ use tiberius::{Query, Row, Uuid};
 const INCOMPARABLE_TEXT: [&str; 3] = ["text", "ntext", "xml"];
 const SPATIAL: [&str; 2] = ["geometry", "geography"];
 
-const DIALECT: Dialect = Dialect {
+pub const DIALECT: Dialect = Dialect {
     default,
     default_values: "DEFAULT VALUES",
     literal,
@@ -36,16 +36,7 @@ pub async fn apply(
     params: &Apply,
 ) -> Result<Applied, Error> {
     let id: i32 = relation(client, schema, object).await?.id;
-    let infos: Vec<Info> = infos(client, id).await?;
-    let columns: Vec<Column> = infos
-        .iter()
-        .map(|info| Column {
-            editing: None,
-            kind: values::kind(&info.system).to_string(),
-            name: info.name.clone(),
-            r#type: info.cast.clone(),
-        })
-        .collect();
+    let columns: Vec<Column> = writable(&infos(client, id).await?);
     let primary_key: Vec<String> = primary_key(client, id).await?;
     let table: String = format!("{}.{}", quote(schema), quote(object));
     let writes: Vec<Write> =
@@ -79,6 +70,18 @@ pub async fn apply(
     })
 }
 
+pub fn writable(infos: &[Info]) -> Vec<Column> {
+    infos
+        .iter()
+        .map(|info| Column {
+            editing: None,
+            kind: values::kind(&info.system).to_string(),
+            name: info.name.clone(),
+            r#type: info.cast.clone(),
+        })
+        .collect()
+}
+
 async fn write(
     client: &mut Connection,
     writes: &[Write],
@@ -89,16 +92,7 @@ async fn write(
         let number: usize = index + 1;
         let sql: String = format!("{}; SELECT @@ROWCOUNT", write.sql);
         let mut query: Query<'_> = Query::new(sql);
-        for parameter in &write.parameters {
-            let value: Value = value(&parameter.value, &columns[parameter.column])
-                .map_err(|err| format!("Change {}: {}", number, err))?;
-            match value {
-                Value::Bit(value) => query.bind(value),
-                Value::Bytes(value) => query.bind(value),
-                Value::Guid(value) => query.bind(value),
-                Value::Text(value) => query.bind(value),
-            }
-        }
+        bind(&mut query, write, columns).map_err(|err| format!("Change {}: {}", number, err))?;
         let results: Vec<Vec<Row>> = match query.query(client).await {
             Ok(stream) => stream.into_results().await,
             Err(err) => Err(err),
@@ -116,6 +110,19 @@ async fn write(
     }
 
     Ok(affected)
+}
+
+pub fn bind(query: &mut Query<'_>, write: &Write, columns: &[Column]) -> Result<(), Error> {
+    for parameter in &write.parameters {
+        match value(&parameter.value, &columns[parameter.column])? {
+            Value::Bit(value) => query.bind(value),
+            Value::Bytes(value) => query.bind(value),
+            Value::Guid(value) => query.bind(value),
+            Value::Text(value) => query.bind(value),
+        }
+    }
+
+    Ok(())
 }
 
 fn value(text: &str, column: &Column) -> Result<Value, Error> {

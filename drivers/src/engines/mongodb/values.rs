@@ -169,6 +169,17 @@ pub fn guess(text: &str) -> Bson {
     }
 }
 
+pub fn infer(text: &str) -> Bson {
+    let value: Option<Bson> = match serde_json::from_str::<Value>(text) {
+        Ok(Value::Bool(flag)) => Some(Bson::Boolean(flag)),
+        Ok(Value::Number(_)) => literal::value(text).ok(),
+        Ok(value @ (Value::Array(_) | Value::Object(_))) => Bson::try_from(value).ok(),
+        _ => None,
+    };
+
+    value.unwrap_or_else(|| Bson::String(text.to_string()))
+}
+
 pub fn structured(text: &str) -> Result<Bson, Error> {
     match serde_json::from_str::<Value>(text) {
         Ok(value) => Bson::try_from(value).map_err(|err| format!("Invalid JSON: {}", err).into()),

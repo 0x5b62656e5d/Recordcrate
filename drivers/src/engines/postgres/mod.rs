@@ -1,18 +1,24 @@
 pub mod alter;
+pub mod explain;
 pub mod graph;
+pub mod import;
 pub mod structure;
 pub mod tls;
 
 use crate::Error;
 use crate::engines::changes::{self, Dialect, Write};
 use crate::engines::graph::Diagram;
+use crate::engines::import::{ENDED, Imported, Transactions};
+use crate::engines::plan::Explanation;
 use crate::engines::queries::Queries;
 use crate::engines::structure::{Altered, Definition};
 use crate::engines::{
     Applied, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, Reference, Total,
     keyword, offset, order_by, quote, required, string_literal, tls_mode, where_clause,
 };
-use crate::params::{Alter, Apply, Browse, Connect, Execute, Graph, Objects, Structure};
+use crate::params::{
+    Alter, Apply, Browse, Connect, Execute, Explain, Finish, Graph, Import, Objects, Structure,
+};
 use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::error::Error as _;
@@ -125,6 +131,7 @@ pub struct Session {
     pub connector: tls::Connector,
     pub database: String,
     pub flavor: Flavor,
+    pub imports: Transactions<Link>,
     pub links: Mutex<HashMap<Key, Arc<Link>>>,
     pub queries: Queries<CancelToken>,
     pub read_only: bool,
@@ -141,6 +148,14 @@ struct Described {
 }
 
 impl Flavor {
+    // CockroachDB makes readers of a table wait for its writers, unless the writer's priority is low.
+    fn begin_import(self) -> &'static str {
+        match self {
+            Flavor::Cockroach => "BEGIN PRIORITY LOW",
+            Flavor::Postgres => "BEGIN",
+        }
+    }
+
     pub fn sql(self, sql: &str) -> String {
         let hidden: &str = match self {
             Flavor::Cockroach => "coalesce(a.attishidden, false)",
@@ -206,6 +221,7 @@ impl Session {
             connector,
             database: database.clone(),
             flavor,
+            imports: Transactions::default(),
             links: Mutex::new(links),
             queries: Queries::default(),
             read_only: params.read_only,
@@ -466,6 +482,52 @@ impl Session {
         self.queries.finish(&params.query_id, outcome)
     }
 
+    pub async fn explain(&self, params: Explain) -> Result<Explanation, Error> {
+        self.queries.register(&params.query_id)?;
+        let link: Arc<Link> = match self.link(&params.database, params.session.as_deref()).await {
+            Ok(link) => link,
+            Err(err) => return self.queries.finish(&params.query_id, Err(err)),
+        };
+
+        let _turn: MutexGuard<'_, ()> = link.turn.lock().await;
+        let outcome: Result<Explanation, Error> = self.plan(&link.client, &params).await;
+
+        self.queries.finish(&params.query_id, outcome)
+    }
+
+    pub async fn import(&self, params: Import) -> Result<Imported, Error> {
+        if self.read_only {
+            return Err(READ_ONLY.into());
+        }
+
+        let id: &str = match params.transaction.as_deref() {
+            Some(id) => id,
+            None => {
+                let link: Arc<Link> = self.link(&params.database, None).await?;
+                let _turn: MutexGuard<'_, ()> = link.turn.lock().await;
+                link.client.batch_execute("BEGIN").await.map_err(db_error)?;
+
+                return import::run(&link.client, self.flavor, &params, Some(Finish::Commit)).await;
+            }
+        };
+        let link: Arc<Link> = match self.transaction(id, &params).await? {
+            Some(link) => link,
+            None => return Ok(Imported { inserted: 0 }),
+        };
+        let _turn: MutexGuard<'_, ()> = link.turn.lock().await;
+        if !self.imports.holds(id, &link).await {
+            return Err(ENDED.into());
+        }
+
+        let outcome: Result<Imported, Error> =
+            import::run(&link.client, self.flavor, &params, params.finish).await;
+        if outcome.is_err() || params.finish.is_some() {
+            self.imports.forget(id, &link).await;
+        }
+
+        outcome
+    }
+
     pub async fn cancel(&self, query_id: &str) -> Result<(), Error> {
         let token: CancelToken = match self.queries.cancel(query_id, CancelToken::clone) {
             Some(token) => token,
@@ -521,6 +583,54 @@ impl Session {
         let hint: String = hint(client, &failure).await;
 
         Err(format!("{}{}", statement_error(failure), hint).into())
+    }
+
+    async fn transaction(&self, id: &str, params: &Import) -> Result<Option<Arc<Link>>, Error> {
+        let mut open = self.imports.open.lock().await;
+        match open.get(id) {
+            Some(link) => return Ok(Some(Arc::clone(link))),
+            None if params.finish == Some(Finish::Rollback) => return Ok(None),
+            None => {}
+        }
+
+        let mut config: Config = self.config.clone();
+        config.dbname(&params.database);
+        let link: Arc<Link> = Arc::new(Link {
+            client: self::open(&config, &self.connector, self.read_only).await?,
+            turn: Mutex::new(()),
+        });
+        link.client
+            .batch_execute(self.flavor.begin_import())
+            .await
+            .map_err(db_error)?;
+        open.insert(id.to_string(), Arc::clone(&link));
+        log::info!("Opened import transaction {}", id);
+
+        Ok(Some(link))
+    }
+
+    async fn plan(&self, client: &Client, params: &Explain) -> Result<Explanation, Error> {
+        // Preparing takes one statement only, so nothing can follow the EXPLAIN and run.
+        if let Err(err) = client.prepare(&params.statement).await {
+            let hint: String = hint(client, &err).await;
+
+            return Err(format!("{}{}", statement_error(err), hint).into());
+        }
+        self.queries
+            .start(&params.query_id, client.cancel_token())?;
+
+        let sql: String = explain::sql(self.flavor, &params.statement, params.analyze);
+        let messages: Vec<SimpleQueryMessage> =
+            client.simple_query(&sql).await.map_err(db_error)?;
+        let lines: Vec<&str> = messages
+            .iter()
+            .filter_map(|message| match message {
+                SimpleQueryMessage::Row(row) => Some(text(row, 0)),
+                _ => None,
+            })
+            .collect();
+
+        explain::read(self.flavor, lines.join("\n"))
     }
 
     async fn stream(

@@ -3,9 +3,11 @@ pub mod clickhouse;
 pub mod d1;
 pub mod dynamodb;
 pub mod graph;
+pub mod import;
 pub mod mongodb;
 pub mod mssql;
 pub mod mysql;
+pub mod plan;
 pub mod postgres;
 pub mod queries;
 pub mod redis;
@@ -15,10 +17,12 @@ pub mod tls;
 
 use crate::Error;
 use crate::engines::graph::Diagram;
+use crate::engines::import::Imported;
+use crate::engines::plan::Explanation;
 use crate::engines::structure::{Altered, Definition};
 use crate::params::{
-    Alter, Apply, Browse, Cancel, Connect, EndSession, Execute, Graph, Objects, Schemas, Sort,
-    Structure, Tls,
+    Alter, Apply, Browse, Cancel, Connect, EndSession, Execute, Explain, Graph, Import, Objects,
+    Schemas, Sort, Structure, Tls,
 };
 use serde::Serialize;
 
@@ -306,6 +310,47 @@ impl Session {
             Session::Postgres(session) => session.execute(params).await,
             Session::Redis(session) => session.execute(params).await.map_err(redis::clean),
             Session::Sqlite(session) => session.execute(params).await,
+        }
+    }
+
+    pub async fn explain(&self, params: Explain) -> Result<Explanation, Error> {
+        if !matches!(self, Session::Mongodb(_)) {
+            plan::check(&params.statement)?;
+        }
+
+        match self {
+            Session::Clickhouse(session) => session.explain(params).await,
+            Session::D1(session) => session.explain(params).await,
+            Session::Dynamodb(_) => Err("DynamoDB can't explain statements".into()),
+            Session::Mongodb(session) => session.explain(params).await,
+            Session::Mssql(session) => session.explain(params).await,
+            Session::Mysql(session) => session.explain(params).await,
+            Session::Postgres(session) => session.explain(params).await,
+            Session::Redis(_) => Err("Redis can't explain commands".into()),
+            Session::Sqlite(session) => session.explain(params).await,
+        }
+    }
+
+    pub async fn import(&self, params: Import) -> Result<Imported, Error> {
+        import::check(&params)?;
+        let shares: bool = matches!(
+            self,
+            Session::Mssql(_) | Session::Mysql(_) | Session::Postgres(_) | Session::Sqlite(_)
+        );
+        if params.transaction.is_some() && !shares {
+            return Err("This database can't keep a transaction open between imports".into());
+        }
+
+        match self {
+            Session::Clickhouse(session) => session.import(params).await,
+            Session::D1(session) => session.import(params).await,
+            Session::Dynamodb(session) => session.import(params).await,
+            Session::Mongodb(session) => session.import(params).await.map_err(mongodb::clean),
+            Session::Mssql(session) => session.import(params).await,
+            Session::Mysql(session) => session.import(params).await,
+            Session::Postgres(session) => session.import(params).await,
+            Session::Redis(_) => Err("Redis can't import rows".into()),
+            Session::Sqlite(session) => session.import(params).await,
         }
     }
 

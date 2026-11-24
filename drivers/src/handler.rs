@@ -3,14 +3,14 @@ use crate::engines::{
     Session, clickhouse, d1, dynamodb, mongodb, mssql, mysql, postgres, redis, sqlite,
 };
 use crate::params::{
-    self, Alter, Apply, Browse, Cancel, Connect, EndSession, Execute, Graph, Objects, Schemas,
-    Structure,
+    self, Alter, Apply, Browse, Cancel, Connect, EndSession, Execute, Explain, Graph, Import,
+    Objects, Schemas, Structure,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-const PROTOCOL_VERSION: u32 = 9;
+const PROTOCOL_VERSION: u32 = 10;
 
 pub type State = Arc<Mutex<Option<Arc<Session>>>>;
 
@@ -32,6 +32,8 @@ pub async fn handle(
         "alter" => alter(&state, params).await,
         "graph" => graph(&state, params).await,
         "execute" => execute(&state, params).await,
+        "explain" => explain(&state, params).await,
+        "import" => import(&state, params).await,
         "cancel" => cancel(&state, params).await,
         "end_session" => end_session(&state, params).await,
         _ => return None,
@@ -71,6 +73,11 @@ fn describe() -> Value {
                     "alter",
                     "comments",
                     "graph",
+                    "explain",
+                    "analyze",
+                    "import",
+                    "import_transaction",
+                    "script_transaction",
                 ],
             },
             {
@@ -93,6 +100,10 @@ fn describe() -> Value {
                     "alter",
                     "comments",
                     "graph",
+                    "explain",
+                    "analyze",
+                    "import",
+                    "import_transaction",
                 ],
             },
             {
@@ -115,6 +126,10 @@ fn describe() -> Value {
                     "alter",
                     "comments",
                     "graph",
+                    "explain",
+                    "analyze",
+                    "import",
+                    "import_transaction",
                 ],
             },
             {
@@ -137,6 +152,10 @@ fn describe() -> Value {
                     "alter",
                     "comments",
                     "graph",
+                    "explain",
+                    "analyze",
+                    "import",
+                    "import_transaction",
                 ],
             },
             {
@@ -157,6 +176,10 @@ fn describe() -> Value {
                     "structure",
                     "alter",
                     "graph",
+                    "explain",
+                    "import",
+                    "import_transaction",
+                    "script_transaction",
                 ],
             },
             {
@@ -202,6 +225,8 @@ fn describe() -> Value {
                     "structure",
                     "alter",
                     "graph",
+                    "explain",
+                    "import",
                 ],
             },
             {
@@ -233,6 +258,8 @@ fn describe() -> Value {
                     "structure",
                     "alter",
                     "comments",
+                    "explain",
+                    "import",
                 ],
             },
             {
@@ -255,6 +282,11 @@ fn describe() -> Value {
                     "alter",
                     "comments",
                     "graph",
+                    "explain",
+                    "analyze",
+                    "import",
+                    "import_transaction",
+                    "script_transaction",
                 ],
             },
             {
@@ -274,6 +306,9 @@ fn describe() -> Value {
                     "apply",
                     "structure",
                     "alter",
+                    "explain",
+                    "analyze",
+                    "import",
                 ],
             },
             {
@@ -327,7 +362,15 @@ fn describe() -> Value {
                 "schemas": false,
                 "types": dynamodb::TYPES,
                 "dialect": "partiql",
-                "features": ["browse", "execute", "cancel", "apply", "structure", "alter"],
+                "features": [
+                    "browse",
+                    "execute",
+                    "cancel",
+                    "apply",
+                    "structure",
+                    "alter",
+                    "import",
+                ],
             },
         ]
     })
@@ -401,6 +444,20 @@ async fn execute(state: &State, params: Option<Value>) -> Result<Value, Error> {
     let params: Execute = params::parse(params)?;
 
     Ok(serde_json::to_value(session.execute(params).await?)?)
+}
+
+async fn explain(state: &State, params: Option<Value>) -> Result<Value, Error> {
+    let session: Arc<Session> = current(state).await?;
+    let params: Explain = params::parse(params)?;
+
+    Ok(serde_json::to_value(session.explain(params).await?)?)
+}
+
+async fn import(state: &State, params: Option<Value>) -> Result<Value, Error> {
+    let session: Arc<Session> = current(state).await?;
+    let params: Import = params::parse(params)?;
+
+    Ok(serde_json::to_value(session.import(params).await?)?)
 }
 
 async fn cancel(state: &State, params: Option<Value>) -> Result<Value, Error> {

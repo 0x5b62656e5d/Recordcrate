@@ -472,7 +472,7 @@ fn empty() -> Outcome {
     }
 }
 
-fn arity(call: &Call, most: usize) -> Result<(), Error> {
+pub fn arity(call: &Call, most: usize) -> Result<(), Error> {
     if call.arguments.len() > most {
         return Err(format!("{}() takes at most {} arguments", call.name, most).into());
     }
@@ -480,14 +480,14 @@ fn arity(call: &Call, most: usize) -> Result<(), Error> {
     Ok(())
 }
 
-fn optional(call: &Call, index: usize) -> Result<Document, Error> {
+pub fn optional(call: &Call, index: usize) -> Result<Document, Error> {
     match call.arguments.get(index) {
         None | Some(Bson::Null) => Ok(Document::new()),
         Some(_) => document(call, index),
     }
 }
 
-fn document(call: &Call, index: usize) -> Result<Document, Error> {
+pub fn document(call: &Call, index: usize) -> Result<Document, Error> {
     match call.arguments.get(index) {
         Some(Bson::Document(document)) => Ok(document.clone()),
         _ => Err(format!(
@@ -499,7 +499,7 @@ fn document(call: &Call, index: usize) -> Result<Document, Error> {
     }
 }
 
-fn stages(call: &Call) -> Result<Vec<Document>, Error> {
+pub fn stages(call: &Call) -> Result<Vec<Document>, Error> {
     let items: &Vec<Bson> = match call.arguments.first() {
         Some(Bson::Array(items)) => items,
         _ => return Err(format!("{}() expects an array of documents", call.name).into()),
@@ -525,7 +525,7 @@ fn modifications(call: &Call) -> Result<UpdateModifications, Error> {
     }
 }
 
-fn upsert(call: &Call) -> Result<bool, Error> {
+pub fn upsert(call: &Call) -> Result<bool, Error> {
     let options: Document = optional(call, 2)?;
     if options.keys().any(|key| key != "upsert") {
         return Err(format!("{}() only takes the upsert option", call.name).into());
@@ -534,7 +534,7 @@ fn upsert(call: &Call) -> Result<bool, Error> {
     Ok(options.get_bool("upsert").unwrap_or(false))
 }
 
-fn number(call: &Call) -> Result<i64, Error> {
+pub fn number(call: &Call) -> Result<i64, Error> {
     match call.arguments.first() {
         Some(Bson::Int32(number)) => Ok(i64::from(*number)),
         Some(Bson::Int64(number)) => Ok(*number),

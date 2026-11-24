@@ -4,13 +4,17 @@ use crate::Error;
 use crate::engines::changes::Write;
 use crate::engines::d1::api::{Answer, Api, Database, Query};
 use crate::engines::graph::Diagram;
+use crate::engines::import::{Batches, Imported};
+use crate::engines::plan::Explanation;
 use crate::engines::sqlite::alter::{self, Batch};
+use crate::engines::sqlite::explain::{self, Line};
+use crate::engines::sqlite::import::Target;
 use crate::engines::sqlite::{self, COUNTED_COMMANDS, Listing, graph, structure};
 use crate::engines::structure::{Altered, Definition, Token, tokens};
 use crate::engines::{
     Applied, Column, Connected, Named, Object, Outcome, Page, READ_ONLY, keyword, required,
 };
-use crate::params::{Alter, Apply, Browse, Connect, Execute, Structure};
+use crate::params::{Alter, Apply, Browse, Connect, Execute, Explain, Import, Structure};
 use rusqlite::Connection;
 use rusqlite::types::Value;
 use std::collections::HashMap;
@@ -19,6 +23,7 @@ use tokio::sync::Mutex;
 pub const ACCOUNT_ID: &str = "account_id";
 pub const API_TOKEN: &str = "api_token";
 const GUARD_PREFIX: &str = "bad JSON path: '";
+const MAX_PARAMETERS: usize = 100;
 const SERVER: &str = "Cloudflare D1";
 const WRITING_OPCODES: [&str; 3] = ["Checkpoint", "JournalMode", "Vacuum"];
 
@@ -253,6 +258,64 @@ impl Session {
             columns,
             rows,
             truncated: answer.rows.len() > limit,
+        })
+    }
+
+    pub async fn explain(&self, params: Explain) -> Result<Explanation, Error> {
+        if params.analyze {
+            return Err("Cloudflare D1 can't analyze statements".into());
+        }
+        if several(&params.statement) {
+            return Err("Only one statement can be explained at a time".into());
+        }
+
+        let uuid: String = self.uuid(&params.database).await?;
+        let query: Query = Query::new(&explain::sql(&params.statement), Vec::new());
+        let answers: Vec<Answer> = self.api.batch(&uuid, vec![query]).await?;
+        let lines: Vec<Line> = answers
+            .iter()
+            .flat_map(|answer| &answer.rows)
+            .filter_map(|row| match row.as_slice() {
+                [
+                    Value::Integer(id),
+                    Value::Integer(parent),
+                    _,
+                    Value::Text(detail),
+                ] => Some(Line {
+                    detail: detail.clone(),
+                    id: *id,
+                    parent: *parent,
+                }),
+                _ => None,
+            })
+            .collect();
+
+        Ok(explain::read(lines))
+    }
+
+    pub async fn import(&self, params: Import) -> Result<Imported, Error> {
+        if self.read_only {
+            return Err(READ_ONLY.into());
+        }
+
+        let uuid: String = self.uuid(&params.database).await?;
+        let target: Target = Target::new(&self.mirror(&uuid).await?, &params)?;
+        let most: usize = MAX_PARAMETERS / target.positions.len();
+        let mut batches: Batches<'_> = Batches::new(&params.rows, most);
+        let mut queries: Vec<Query> = Vec::new();
+        while let Some(range) = batches.take()? {
+            let write: Write = target.insert(&params, range.clone());
+            queries.push(Query::new(
+                &write.sql,
+                sqlite::arguments(&write, &target.columns),
+            ));
+            batches.settle(range, Ok(()));
+        }
+        self.api.batch(&uuid, queries).await?;
+        log::info!("Imported {} rows", params.rows.len());
+
+        Ok(Imported {
+            inserted: params.rows.len() as u64,
         })
     }
 

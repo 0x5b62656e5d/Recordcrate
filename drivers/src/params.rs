@@ -88,6 +88,34 @@ pub struct Execute {
 }
 
 #[derive(Deserialize)]
+pub struct Explain {
+    #[serde(default)]
+    pub analyze: bool,
+    pub database: String,
+    pub query_id: String,
+    pub session: Option<String>,
+    pub statement: String,
+}
+
+#[derive(Deserialize)]
+pub struct Import {
+    pub columns: Vec<String>,
+    pub database: String,
+    pub finish: Option<Finish>,
+    pub object: Option<String>,
+    pub rows: Vec<Vec<Option<String>>>,
+    pub schema: Option<String>,
+    pub transaction: Option<String>,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Finish {
+    Commit,
+    Rollback,
+}
+
+#[derive(Deserialize)]
 pub struct Cancel {
     pub query_id: String,
 }

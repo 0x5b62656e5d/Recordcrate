@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 const DEFAULTS: &str = "DynamoDB attributes have no defaults";
 const KEY_CHANGE: &str = "Key attributes can't be changed; delete the item and insert a new one";
-const TRANSACTION_LIMIT: usize = 100;
+pub const TRANSACTION_LIMIT: usize = 100;
 
 pub struct Planned {
     pub parameters: Vec<AttributeValue>,
@@ -21,20 +21,27 @@ pub struct Planned {
     pub statement: String,
 }
 
-struct Table<'a> {
-    keys: Vec<String>,
-    name: &'a str,
-    types: HashMap<String, String>,
+pub struct Table<'a> {
+    pub keys: Vec<String>,
+    pub name: &'a str,
+    pub types: HashMap<String, String>,
+}
+
+impl<'a> Table<'a> {
+    pub async fn new(session: &Session, name: &'a str) -> Result<Table<'a>, Error> {
+        let description: TableDescription = session.describe(name).await?;
+
+        Ok(Table {
+            keys: keys(&description),
+            name,
+            types: types(&description, &session.sample(name).await?),
+        })
+    }
 }
 
 pub async fn apply(session: &Session, params: &Apply) -> Result<Applied, Error> {
     let object: &str = required(&params.object, "object")?;
-    let description: TableDescription = session.describe(object).await?;
-    let table: Table = Table {
-        keys: keys(&description),
-        name: object,
-        types: types(&description, &session.sample(object).await?),
-    };
+    let table: Table<'_> = Table::new(session, object).await?;
 
     let mut planned: Vec<Planned> = Vec::new();
     for (index, change) in params.changes.iter().enumerate() {
@@ -51,23 +58,17 @@ pub async fn apply(session: &Session, params: &Apply) -> Result<Applied, Error> 
 
     for (batch, chunk) in planned.chunks(TRANSACTION_LIMIT).enumerate() {
         let first: usize = batch * TRANSACTION_LIMIT;
-        let request: Vec<ParameterizedStatement> = chunk
-            .iter()
-            .map(|plan| {
-                ParameterizedStatement::builder()
-                    .statement(&plan.statement)
-                    .set_parameters(Some(plan.parameters.clone()).filter(|list| !list.is_empty()))
-                    .build()
-            })
-            .collect::<Result<Vec<ParameterizedStatement>, _>>()?;
         if let Err(err) = session
             .client
             .execute_transaction()
-            .set_transact_statements(Some(request))
+            .set_transact_statements(Some(request(chunk)?))
             .send()
             .await
         {
-            let message: String = failed(err, first);
+            let message: String = match rejected(&err) {
+                Some((index, message)) => format!("Change {}: {}", first + index + 1, message),
+                None => clean(err).to_string(),
+            };
             if first == 0 {
                 return Err(message.into());
             }
@@ -81,6 +82,20 @@ pub async fn apply(session: &Session, params: &Apply) -> Result<Applied, Error> 
         affected: Some(planned.len() as u64),
         statements,
     })
+}
+
+pub fn request(planned: &[Planned]) -> Result<Vec<ParameterizedStatement>, Error> {
+    let statements: Vec<ParameterizedStatement> = planned
+        .iter()
+        .map(|plan| {
+            ParameterizedStatement::builder()
+                .statement(&plan.statement)
+                .set_parameters(Some(plan.parameters.clone()).filter(|list| !list.is_empty()))
+                .build()
+        })
+        .collect::<Result<Vec<ParameterizedStatement>, _>>()?;
+
+    Ok(statements)
 }
 
 fn types(description: &TableDescription, sampled: &[Item]) -> HashMap<String, String> {
@@ -103,43 +118,9 @@ async fn plan(session: &Session, table: &Table<'_>, change: &Change) -> Result<P
     let target: String = quote(table.name);
 
     match change.op.as_str() {
-        "insert" => {
-            let mut names: Vec<&String> = change
-                .values
-                .iter()
-                .filter(|(_, value)| value.is_some())
-                .map(|(name, _)| name)
-                .collect();
-            names.sort_by_key(|name| {
-                let position: Option<usize> = table.keys.iter().position(|key| key == *name);
-                (position.is_none(), position, name.to_string())
-            });
-            if let Some(key) = table.keys.iter().find(|key| !names.contains(key)) {
-                return Err(format!("Missing key attribute {}", key).into());
-            }
-
-            let mut parameters: Vec<AttributeValue> = Vec::new();
-            let mut fields: Vec<String> = Vec::new();
-            let mut shown: Vec<String> = Vec::new();
-            for name in names {
-                let text: &str = change.values[name].as_deref().unwrap_or_default();
-                let value: AttributeValue =
-                    parse(text, table.types.get(name).map(String::as_str), name)?;
-                fields.push(format!("{}: ?", string_literal(name)));
-                shown.push(format!(
-                    "{}: {}",
-                    string_literal(name),
-                    values::literal(&value)
-                ));
-                parameters.push(value);
-            }
-
-            Ok(Planned {
-                parameters,
-                preview: format!("INSERT INTO {} VALUE {{{}}}", target, shown.join(", ")),
-                statement: format!("INSERT INTO {} VALUE {{{}}}", target, fields.join(", ")),
-            })
-        }
+        "insert" => insertion(table, &change.values, |text| {
+            AttributeValue::S(text.to_string())
+        }),
         "update" => {
             let (key, original): (Vec<(String, AttributeValue)>, Item) =
                 find(session, table, change).await?;
@@ -214,6 +195,52 @@ async fn plan(session: &Session, table: &Table<'_>, change: &Change) -> Result<P
     }
 }
 
+pub fn insertion(
+    table: &Table<'_>,
+    attributes: &HashMap<String, Option<String>>,
+    untyped: fn(&str) -> AttributeValue,
+) -> Result<Planned, Error> {
+    let target: String = quote(table.name);
+    let mut present: Vec<(&String, &String)> = attributes
+        .iter()
+        .filter_map(|(name, value)| Some((name, value.as_ref()?)))
+        .collect();
+    present.sort_by_key(|(name, _)| {
+        let position: Option<usize> = table.keys.iter().position(|key| key == *name);
+        (position.is_none(), position, name.to_string())
+    });
+    if let Some(key) = table
+        .keys
+        .iter()
+        .find(|key| !present.iter().any(|(name, _)| name == key))
+    {
+        return Err(format!("Missing key attribute {}", key).into());
+    }
+
+    let mut parameters: Vec<AttributeValue> = Vec::new();
+    let mut fields: Vec<String> = Vec::new();
+    let mut shown: Vec<String> = Vec::new();
+    for (name, text) in present {
+        let value: AttributeValue = match table.types.get(name) {
+            Some(r#type) => parse(text, Some(r#type), name)?,
+            None => untyped(text),
+        };
+        fields.push(format!("{}: ?", string_literal(name)));
+        shown.push(format!(
+            "{}: {}",
+            string_literal(name),
+            values::literal(&value)
+        ));
+        parameters.push(value);
+    }
+
+    Ok(Planned {
+        parameters,
+        preview: format!("INSERT INTO {} VALUE {{{}}}", target, shown.join(", ")),
+        statement: format!("INSERT INTO {} VALUE {{{}}}", target, fields.join(", ")),
+    })
+}
+
 fn parse(text: &str, r#type: Option<&str>, name: &str) -> Result<AttributeValue, Error> {
     values::parse(text, r#type).map_err(|err| format!("{}: {}", name, err).into())
 }
@@ -276,27 +303,24 @@ fn condition(
     (terms.join(" AND "), shown.join(" AND "))
 }
 
-fn failed<R>(err: SdkError<ExecuteTransactionError, R>, first: usize) -> String
-where
-    R: std::fmt::Debug + Send + Sync + 'static,
-{
-    if let Some(ExecuteTransactionError::TransactionCanceledException(cancelled)) =
-        err.as_service_error()
-    {
-        let reason: Option<(usize, &CancellationReason)> = cancelled
-            .cancellation_reasons()
-            .iter()
-            .enumerate()
-            .find(|(_, reason)| reason.code().is_some_and(|code| code != "None"));
-        if let Some((index, reason)) = reason {
-            let message: &str = match reason.code() {
-                Some("ConditionalCheckFailed") => "The item no longer exists",
-                _ => reason.message().or(reason.code()).unwrap_or_default(),
-            };
-
-            return format!("Change {}: {}", first + index + 1, message);
+pub fn reasons<R>(err: &SdkError<ExecuteTransactionError, R>) -> &[CancellationReason] {
+    match err.as_service_error() {
+        Some(ExecuteTransactionError::TransactionCanceledException(cancelled)) => {
+            cancelled.cancellation_reasons()
         }
+        _ => &[],
     }
+}
 
-    clean(err).to_string()
+pub fn rejected<R>(err: &SdkError<ExecuteTransactionError, R>) -> Option<(usize, String)> {
+    let (index, reason): (usize, &CancellationReason) = reasons(err)
+        .iter()
+        .enumerate()
+        .find(|(_, reason)| reason.code().is_some_and(|code| code != "None"))?;
+    let message: &str = match reason.code() {
+        Some("ConditionalCheckFailed") => "The item no longer exists",
+        _ => reason.message().or(reason.code()).unwrap_or_default(),
+    };
+
+    Some((index, message.to_string()))
 }

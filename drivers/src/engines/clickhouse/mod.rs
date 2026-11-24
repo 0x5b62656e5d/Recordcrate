@@ -1,16 +1,20 @@
 pub mod alter;
+pub mod explain;
 pub mod http;
+pub mod import;
 pub mod structure;
 
 use crate::Error;
 use crate::engines::clickhouse::http::{FORMAT, Header, Reader};
+use crate::engines::import::Imported;
+use crate::engines::plan::Explanation;
 use crate::engines::queries::{CANCELLED, Queries};
 use crate::engines::structure::{Altered, Definition, Field, Token, closing, split, tokens};
 use crate::engines::{
     Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, TlsMode, Total, keyword,
     offset, order_by, required, tls, tls_mode, transport, where_clause,
 };
-use crate::params::{Alter, Browse, Connect, Execute, Objects, Structure};
+use crate::params::{Alter, Browse, Connect, Execute, Explain, Import, Objects, Structure};
 use reqwest::{Client, ClientBuilder, Response, Url};
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
@@ -349,6 +353,46 @@ impl Session {
             };
 
         self.queries.finish(&params.query_id, outcome)
+    }
+
+    pub async fn explain(&self, params: Explain) -> Result<Explanation, Error> {
+        if params.analyze {
+            return Err("ClickHouse can't analyze statements".into());
+        }
+        checked(&params.query_id)?;
+        self.queries.register(&params.query_id)?;
+        let slot: Option<Arc<Slot>> = match params.session.as_deref() {
+            Some(session) => Some(self.slot(session).await),
+            None => None,
+        };
+        let _turn: Option<MutexGuard<'_, ()>> = match &slot {
+            Some(slot) => Some(slot.turn.lock().await),
+            None => None,
+        };
+
+        let notify: Arc<Notify> = Arc::new(Notify::new());
+        let outcome: Result<Explanation, Error> =
+            match self.queries.start(&params.query_id, Arc::clone(&notify)) {
+                Ok(()) => tokio::select! {
+                    outcome = explain::explain(self, &params, slot.as_deref()) => outcome,
+                    _ = notify.notified() => {
+                        self.kill(&params.query_id).await;
+
+                        Err(CANCELLED.into())
+                    }
+                },
+                Err(err) => Err(err),
+            };
+
+        self.queries.finish(&params.query_id, outcome)
+    }
+
+    pub async fn import(&self, params: Import) -> Result<Imported, Error> {
+        if self.read_only {
+            return Err(READ_ONLY.into());
+        }
+
+        import::import(self, &params).await
     }
 
     pub async fn cancel(&self, query_id: &str) -> Result<(), Error> {

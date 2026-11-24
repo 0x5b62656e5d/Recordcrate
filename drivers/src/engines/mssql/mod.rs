@@ -1,19 +1,25 @@
 pub mod alter;
 pub mod apply;
 pub mod execute;
+pub mod explain;
 pub mod graph;
+pub mod import;
 pub mod structure;
 pub mod values;
 
 use crate::Error;
 use crate::engines::graph::Diagram;
+use crate::engines::import::{ENDED, Imported, Transactions};
+use crate::engines::plan::Explanation;
 use crate::engines::queries::Queries;
 use crate::engines::structure::{Altered, Definition, Token, closing, tokens};
 use crate::engines::{
     Applied, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, Reference,
     TlsMode, Total, offset, order_by, required, tls_mode, where_clause,
 };
-use crate::params::{Alter, Apply, Browse, Connect, Execute, Graph, Objects, Structure, Tls};
+use crate::params::{
+    Alter, Apply, Browse, Connect, Execute, Explain, Finish, Graph, Import, Objects, Structure, Tls,
+};
 use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -127,6 +133,7 @@ pub struct Settings {
 
 pub struct Session {
     pub database: String,
+    pub imports: Transactions<Link>,
     pub links: Mutex<HashMap<Key, Arc<Link>>>,
     pub queries: Queries<Arc<Notify>>,
     pub read_only: bool,
@@ -191,6 +198,7 @@ impl Session {
         };
         let session: Session = Session {
             database: database.clone(),
+            imports: Transactions::default(),
             links: Mutex::new(HashMap::from([((database.clone(), None), Arc::new(link))])),
             queries: Queries::default(),
             read_only: params.read_only,
@@ -338,8 +346,13 @@ impl Session {
         if let Err(err) = self.queries.start(&params.query_id, Arc::clone(&notify)) {
             return self.queries.finish(&params.query_id, Err(err));
         }
+        let request: execute::Request<'_> = execute::Request {
+            limit: params.limit as usize,
+            plans: false,
+            statement: &params.statement,
+        };
         let outcome: Result<Outcome, Error> =
-            execute::run(&link, &mut client, &params, &notify, self.read_only).await;
+            execute::run(&link, &mut client, &request, &notify, self.read_only).await;
         let outcome: Result<Outcome, Error> = link.settle(outcome);
         drop(client);
         if link.broken.load(Ordering::SeqCst) {
@@ -347,6 +360,70 @@ impl Session {
         }
 
         self.queries.finish(&params.query_id, outcome)
+    }
+
+    pub async fn explain(&self, params: Explain) -> Result<Explanation, Error> {
+        self.queries.register(&params.query_id)?;
+        if let Err(err) = execute::guard(&params.statement, self.read_only && params.analyze) {
+            return self.queries.finish(&params.query_id, Err(err));
+        }
+        let link: Arc<Link> = match self.link(&params.database, params.session.as_deref()).await {
+            Ok(link) => link,
+            Err(err) => return self.queries.finish(&params.query_id, Err(err)),
+        };
+
+        let mut client: MutexGuard<'_, Connection> = link.client.lock().await;
+        let notify: Arc<Notify> = Arc::new(Notify::new());
+        if let Err(err) = self.queries.start(&params.query_id, Arc::clone(&notify)) {
+            return self.queries.finish(&params.query_id, Err(err));
+        }
+        let outcome: Result<Explanation, Error> =
+            explain::explain(&link, &mut client, &params, &notify, self.read_only).await;
+        let outcome: Result<Explanation, Error> = link.settle(outcome);
+        drop(client);
+        if link.broken.load(Ordering::SeqCst) {
+            self.forget(&link).await;
+        }
+
+        self.queries.finish(&params.query_id, outcome)
+    }
+
+    pub async fn import(&self, params: Import) -> Result<Imported, Error> {
+        if self.read_only {
+            return Err(READ_ONLY.into());
+        }
+
+        let id: &str = match params.transaction.as_deref() {
+            Some(id) => id,
+            None => {
+                let link: Arc<Link> = self.link(&params.database, None).await?;
+                let mut client: MutexGuard<'_, Connection> = link.client.lock().await;
+                let outcome: Result<Imported, Error> = async {
+                    execute::execute(&mut client, import::BEGIN).await?;
+
+                    import::run(&mut client, &params, Some(Finish::Commit)).await
+                }
+                .await;
+
+                return link.settle(outcome);
+            }
+        };
+        let link: Arc<Link> = match self.transaction(id, &params).await? {
+            Some(link) => link,
+            None => return Ok(Imported { inserted: 0 }),
+        };
+        let mut client: MutexGuard<'_, Connection> = link.client.lock().await;
+        if !self.imports.holds(id, &link).await {
+            return Err(ENDED.into());
+        }
+
+        let outcome: Result<Imported, Error> =
+            import::run(&mut client, &params, params.finish).await;
+        if outcome.is_err() || params.finish.is_some() {
+            self.imports.forget(id, &link).await;
+        }
+
+        link.settle(outcome)
     }
 
     pub async fn cancel(&self, query_id: &str) -> Result<(), Error> {
@@ -383,6 +460,26 @@ impl Session {
         let outcome: Result<Vec<Row>, Error> = fetch(&mut client, sql, parameters).await;
 
         link.settle(outcome)
+    }
+
+    async fn transaction(&self, id: &str, params: &Import) -> Result<Option<Arc<Link>>, Error> {
+        let mut open = self.imports.open.lock().await;
+        match open.get(id) {
+            Some(link) => return Ok(Some(Arc::clone(link))),
+            None if params.finish == Some(Finish::Rollback) => return Ok(None),
+            None => {}
+        }
+
+        let mut client: Connection = self::open(&self.settings, &params.database).await?;
+        execute::execute(&mut client, import::BEGIN).await?;
+        let link: Arc<Link> = Arc::new(Link {
+            broken: AtomicBool::new(false),
+            client: Mutex::new(client),
+        });
+        open.insert(id.to_string(), Arc::clone(&link));
+        log::info!("Opened import transaction {}", id);
+
+        Ok(Some(link))
     }
 
     async fn forget(&self, link: &Arc<Link>) {

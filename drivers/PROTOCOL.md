@@ -22,7 +22,7 @@ Errors use JSON-RPC error objects:
 ### `ping`
 
 ```json
-{ "name": "recordcrate-drivers", "version": "0.1.0", "protocol": 9 }
+{ "name": "recordcrate-drivers", "version": "0.1.0", "protocol": 10 }
 ```
 
 ### `describe`
@@ -41,7 +41,7 @@ What the driver can connect to.
       "schemas": true,
       "dialect": "postgres",
       "types": ["bigint", "boolean", "text", "…"],
-      "features": ["browse", "sort", "execute", "cancel", "sessions", "apply", "structure", "alter", "comments", "graph"]
+      "features": ["browse", "sort", "execute", "cancel", "sessions", "apply", "structure", "alter", "comments", "graph", "explain", "analyze", "import", "import_transaction", "script_transaction"]
     }
   ]
 }
@@ -75,6 +75,11 @@ What the driver can connect to.
 | `alter` | The Structure tab can change a table |
 | `comments` | Tables and columns take comments |
 | `graph` | The relationship graph is available |
+| `explain` | A statement's plan can be shown without running it |
+| `analyze` | A plan can be shown with what happened when the statement ran |
+| `import` | Rows can be inserted in bulk |
+| `import_transaction` | Several imports can share one transaction |
+| `script_transaction` | A transaction around `execute` calls undoes everything in it, table changes included |
 | `keys` | The database is a key-value store browsed as a whole, without tables |
 
 ### `connect`
@@ -105,15 +110,15 @@ Amazon DynamoDB takes `region`, `endpoint`, `profile`, `access_key_id` and `secr
 
 `options` holds engine-specific settings taken from a connection URL's query string, and may be omitted. MongoDB reads `"srv": "true"` for a `mongodb+srv://` address, whose hosts come from DNS SRV records and which takes no port, and passes every other option (`authSource`, `replicaSet`, …) on as a URI option. Its `host` may also list several seeds, `a:27017,b:27017`. Credentials authenticate against `admin` unless `authSource` names another database.
 
-`read_only: true` makes the driver refuse every write, enforced as close to the server as the engine allows, so it holds for query tabs too. `apply` fails with `"This connection is read-only"`.
+`read_only: true` makes the driver refuse every write, enforced as close to the server as the engine allows, so it holds for query tabs too. `apply` and `import` fail with `"This connection is read-only"`.
 
-Microsoft SQL Server has no read-only session. There `read_only` refuses `apply` and `alter`, rejects `COMMIT` and `ROLLBACK`, and runs each `execute` inside a transaction that is always rolled back, failing if a statement ended that transaction early. Dynamic SQL, procedures and non-transactional commands can still write, so on Microsoft SQL Server it is a safeguard, not a guarantee.
+Microsoft SQL Server has no read-only session. There `read_only` refuses `apply`, `import` and `alter`, rejects `COMMIT` and `ROLLBACK`, and runs each `execute` inside a transaction that is always rolled back, failing if a statement ended that transaction early. Dynamic SQL, procedures and non-transactional commands can still write, so on Microsoft SQL Server it is a safeguard, not a guarantee.
 
-Cloudflare D1 allows no `PRAGMA query_only`. There `read_only` refuses `apply` and `alter`, and `execute` runs a statement only when SQLite's own plan for it, from `EXPLAIN`, opens no write transaction. It takes one statement at a time, so `SELECT 1; DELETE …` is refused whole.
+Cloudflare D1 allows no `PRAGMA query_only`. There `read_only` refuses `apply`, `import` and `alter`, and `execute` runs a statement only when SQLite's own plan for it, from `EXPLAIN`, opens no write transaction. It takes one statement at a time, so `SELECT 1; DELETE …` is refused whole.
 
-Amazon DynamoDB has no read-only session. There `read_only` refuses `apply` and `alter`, and `execute` runs only `SELECT` statements; a script with anything else is refused whole.
+Amazon DynamoDB has no read-only session. There `read_only` refuses `apply`, `import` and `alter`, and `execute` runs only `SELECT` statements; a script with anything else is refused whole.
 
-MongoDB has no read-only session either. There `read_only` refuses `apply` and `alter`, and `execute` runs only reads: `find`, `findOne`, `countDocuments`, `distinct`, `aggregate` without `$out` or `$merge`, `getCollectionNames`, `show`, and `runCommand` with a command known to only read, such as `ping`, `hello`, `dbStats`, `collStats`, `listIndexes` or `explain`.
+MongoDB has no read-only session either. There `read_only` refuses `apply`, `import` and `alter`, and `execute` runs only reads: `find`, `findOne`, `countDocuments`, `distinct`, `aggregate` without `$out` or `$merge`, `getCollectionNames`, `show`, and `runCommand` with a command known to only read, such as `ping`, `hello`, `dbStats`, `collStats`, `listIndexes` or `explain`.
 
 TLS modes:
 
@@ -326,9 +331,119 @@ Amazon DynamoDB runs `statement` as PartiQL with `ExecuteStatement`. It may hold
 
 MongoDB's `find`, `aggregate` and `distinct` return documents flattened as in `browse`. A write returns one row summing it up (`insertedId`, `insertedIds`, `matchedCount`, `modifiedCount` and `upsertedId`, or `deletedCount`) and sets `affected`. `runCommand` returns its reply as one row, and `createIndex` the new index's name.
 
+### `explain`
+
+The plan of one statement.
+
+```json
+{
+  "database": "omnivault",
+  "session": "5E0B7C1A-…",
+  "query_id": "9F2D…",
+  "statement": "SELECT * FROM file_urls WHERE download",
+  "analyze": false
+}
+```
+
+- `session` and `query_id` work as in `execute`, so the plan sees the session's temp tables and settings and `cancel` stops it.
+- Without `analyze`, the statement never runs, even on a connection that may write. With it, the statement runs and the plan says what happened. A write really happens, and nothing rolls it back. Engines without the `analyze` feature refuse it.
+- On a read-only connection `analyze` refuses a write the same way `execute` does, which on Microsoft SQL Server means running it in a transaction that is always rolled back.
+- One statement at a time, except on Microsoft SQL Server, which plans the whole batch.
+- A statement that already starts with `EXPLAIN`, `ANALYZE`, `DESCRIBE` or `DESC` is an error, and one the server can't explain fails with the server's message.
+
+Result:
+
+```json
+{
+  "nodes": [
+    {
+      "title": "Index Scan",
+      "target": "orders o using orders_pkey",
+      "details": [{ "label": "Index Cond", "value": "(id = 7)" }],
+      "cost": 8.29,
+      "rows": 1,
+      "actual_rows": 1,
+      "time": 0.021,
+      "children": []
+    }
+  ],
+  "text": "[ { \"Plan\": … } ]"
+}
+```
+
+- `nodes` holds one tree for most statements. A node's `children` feed it.
+- `title` is the operator and `target` what it works on, or null: a table with its alias, an index, or both.
+- `cost` is the estimated cost of the node and everything below it, in the engine's own unit. `rows` is the estimated number of rows.
+- `actual_rows` is the number of rows over all loops and `time` the milliseconds spent in the node and below it over all loops. Both are null without `analyze`. In a parallel plan `time` adds up the workers.
+- All four numbers are null where the engine doesn't report them.
+- `details` are the node's other facts, in order.
+- `text` is the plan as the server gave it.
+
+PostgreSQL uses `EXPLAIN (FORMAT JSON)`, with `ANALYZE` and `BUFFERS`. Planning and execution times are details of the root.
+
+CockroachDB uses the text of `EXPLAIN`, which has no costs, and doesn't report a node's inclusive time.
+
+MySQL uses `EXPLAIN FORMAT=TREE`. Servers before 8.0.16 and statements that can't be shown as a tree, such as a single-table `DELETE`, fall back to one flat node per row of tabular `EXPLAIN`. Analyzing needs 8.0.18 and a statement MySQL can analyze. MariaDB uses `EXPLAIN FORMAT=JSON` and `ANALYZE FORMAT=JSON`, whose times are per operation rather than inclusive.
+
+SQLite and Cloudflare D1 use `EXPLAIN QUERY PLAN`, which has no numbers.
+
+ClickHouse uses `EXPLAIN json = 1, indexes = 1`, which explains only `SELECT` and has no numbers. Index use is listed in `details`, with the parts and granules selected out of all.
+
+Microsoft SQL Server uses `SET SHOWPLAN_ALL` and `SET STATISTICS PROFILE`, which need the `SHOWPLAN` permission, and reports no times. The driver turns them off again before the connection is used for anything else, or closes it.
+
+MongoDB uses the `explain` command with `queryPlanner` or `executionStats` verbosity, for `find`, `findOne`, `aggregate`, `countDocuments`, `distinct`, `updateOne`, `updateMany`, `replaceOne`, `deleteOne`, `deleteMany` and `runCommand`. MongoDB runs an analyzed update or delete without applying it. A read-only connection refuses to analyze one all the same.
+
+### `import`
+
+Inserts rows in bulk. The app sends up to 5,000 rows per call.
+
+```json
+{
+  "database": "omnivault",
+  "schema": "public",
+  "object": "file_urls",
+  "columns": ["id", "file_key"],
+  "rows": [["fu_1", "a.pdf"], ["fu_2", null]],
+  "transaction": null,
+  "finish": null
+}
+```
+
+- Values are written as text, as in `apply`. Null is NULL, and columns that aren't listed get their default.
+- Every row of a call is inserted or none is. Rows go to the server as parameters, many to a statement.
+- An unknown column, a column listed twice, no columns, or a row with the wrong number of values is an error.
+- An error names the row when it can be known, counting from 1 within the call, e.g. `"Row 37: invalid input syntax for type integer: \"x\""`. SQL databases that can undo a failed statement find the row by retrying parts of it in the same transaction before rolling back.
+
+Result: `{ "inserted": 2 }`.
+
+With the `import_transaction` feature, several calls can share one transaction:
+
+- `transaction` is an id the app makes up. The first call with a new id opens a transaction on a connection of its own, and later calls with the id add to it, one at a time. Other methods keep their own connections.
+- `"finish": "commit"` commits after inserting the call's rows. `"finish": "rollback"` discards everything. `rows` and `columns` may be empty for both. The id is forgotten and its connection closed.
+- An error rolls the whole transaction back and forgets the id, so a later call with it starts over. A call that was already waiting fails with `"This import's transaction has already ended"`.
+- Rolling back an unknown id does nothing, and committing one inserts just that call's rows.
+- A transaction left open ends with the connection or the driver, and nothing is committed.
+- Without the feature a non-null `transaction` is an error.
+
+SQLite can't write through another connection while an import transaction is open; such a write fails as locked after five seconds. Reads go on.
+
+Microsoft SQL Server makes readers of the imported table wait until the transaction ends, unless the database has `READ_COMMITTED_SNAPSHOT` on. Inserting into an identity column fails, as in `apply`.
+
+CockroachDB runs import transactions at low priority, so that readers don't wait for them. Another transaction writing the same rows can abort the import.
+
+MySQL and MariaDB tables whose engine has no transactions, such as MyISAM, keep the rows inserted before an error, which then names a range of rows, and refuse a `transaction`.
+
+ClickHouse sends all rows in one `INSERT`, which is atomic within a partition. A null for a column that isn't nullable and an integer out of its type's range are refused, where ClickHouse itself would store something else. Dates are read in any common format. JSON, array, map and tuple columns take JSON.
+
+Cloudflare D1 sends the rows as one batch, as in `apply`, so an error can't name the row.
+
+MongoDB builds one document per row. A value is read as the type its field has in a sample of the collection. A field of unknown type becomes a number, boolean, object or array when the text is one in JSON, and a string otherwise. Null sets the field to null, except `_id`, which is then generated. A standalone server has no transactions, so an error also says which rows were already inserted.
+
+Amazon DynamoDB inserts each row as `apply` does, 100 to a transaction, so a row whose key exists fails instead of replacing the item. Values follow MongoDB's rule, with the declared or sampled attribute type, and null leaves the attribute out. A throttled transaction is retried for a while. Transactions before the failing one stay, and the error says so, e.g. `"Row 111: … (rows 1–100 already inserted)"`.
+
 ### `cancel`
 
-Params `{ "query_id": "9F2D…" }`, result `{}`. Stops that `execute` if it is still running; its response is then the error `"Query cancelled"`. Cancelling something that already finished does nothing. Engines that can't cancel return an error.
+Params `{ "query_id": "9F2D…" }`, result `{}`. Stops that `execute` or `explain` if it is still running; its response is then the error `"Query cancelled"`. Cancelling something that already finished does nothing. Engines that can't cancel return an error.
 
 MongoDB tags each statement with the comment `recordcrate:<query_id>`. Cancelling abandons the request and kills the server operation carrying that comment with `killOp`.
 

@@ -72,7 +72,7 @@ pub async fn apply(session: &Session, params: &Apply) -> Result<Applied, Error> 
     })
 }
 
-fn types(documents: &[Document]) -> Vec<(String, &'static str)> {
+pub fn types(documents: &[Document]) -> Vec<(String, &'static str)> {
     let mut fields: Vec<(String, &'static str)> = Vec::new();
     for document in documents {
         for (name, value) in document {

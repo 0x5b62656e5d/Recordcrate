@@ -3,7 +3,6 @@ use crate::Error;
 use crate::engines::queries::CANCELLED;
 use crate::engines::structure::{Token, tokens};
 use crate::engines::{Column, Outcome, keyword};
-use crate::params::Execute;
 use futures_util::StreamExt;
 use std::pin::pin;
 use std::sync::atomic::Ordering;
@@ -18,9 +17,17 @@ const DRAIN_GRACE: Duration = Duration::from_secs(1);
 const FORCE_GRACE: Duration = Duration::from_millis(250);
 const ENDED_TRANSACTION: &str =
     "The statement ended the read-only transaction, so its changes may have been committed";
+const PLAN_COLUMN: &str = "PhysicalOp";
 const TRANSACTION_CONTROL: [&str; 2] = ["COMMIT", "ROLLBACK"];
 const TRANSACTION_CONTROL_REFUSED: &str =
     "Read-only Microsoft SQL Server connections can't commit or roll back";
+
+pub struct Request<'a> {
+    pub limit: usize,
+    /// Keeps every showplan result instead of the statement's last result.
+    pub plans: bool,
+    pub statement: &'a str,
+}
 
 enum Ending {
     Cancelled,
@@ -49,18 +56,18 @@ pub fn guard(statement: &str, read_only: bool) -> Result<(), Error> {
 pub async fn run(
     link: &Link,
     client: &mut Connection,
-    params: &Execute,
+    request: &Request<'_>,
     notify: &Notify,
     read_only: bool,
 ) -> Result<Outcome, Error> {
     if !read_only {
         let in_block: bool = transactions(client).await? > 0;
 
-        return outcome(link, client, params, notify, in_block).await;
+        return outcome(link, client, request, notify, in_block).await;
     }
 
     execute(client, "BEGIN TRANSACTION").await?;
-    let result: Result<Outcome, Error> = outcome(link, client, params, notify, false).await;
+    let result: Result<Outcome, Error> = outcome(link, client, request, notify, false).await;
     if link.broken.load(Ordering::SeqCst) {
         return result;
     }
@@ -74,7 +81,7 @@ pub async fn run(
     }
 }
 
-async fn transactions(client: &mut Connection) -> Result<i64, Error> {
+pub async fn transactions(client: &mut Connection) -> Result<i64, Error> {
     let rows: Vec<Row> = fetch(client, "SELECT @@TRANCOUNT", &[]).await?;
 
     Ok(rows
@@ -83,25 +90,25 @@ async fn transactions(client: &mut Connection) -> Result<i64, Error> {
         .unwrap_or_default())
 }
 
-async fn outcome(
+pub async fn outcome(
     link: &Link,
     client: &mut Connection,
-    params: &Execute,
+    request: &Request<'_>,
     notify: &Notify,
     in_block: bool,
 ) -> Result<Outcome, Error> {
-    let limit: usize = params.limit as usize;
-    let counted: bool = COUNTED_COMMANDS.contains(&keyword(&params.statement).as_str());
-    let multiline: bool = params.statement.trim().contains('\n');
+    let counted: bool = COUNTED_COMMANDS.contains(&keyword(request.statement).as_str());
+    let multiline: bool = request.statement.trim().contains('\n');
     let mut columns: Option<Vec<Column>> = None;
     let mut rows: Vec<Vec<Option<String>>> = Vec::new();
     let mut truncated: bool = false;
+    let mut wanted: bool = true;
 
     let mut cancelled: bool = false;
     let mut stop_at: Option<Instant> = None;
     let ending: Ending = {
         let started: Option<Result<QueryStream<'_>, tiberius::error::Error>> = {
-            let starting = client.simple_query(params.statement.as_str());
+            let starting = client.simple_query(request.statement);
             let mut starting = pin!(starting);
             loop {
                 tokio::select! {
@@ -147,11 +154,19 @@ async fn outcome(
                 }
                 match item {
                     QueryItem::Metadata(metadata) => {
-                        columns = Some(described(metadata.columns()));
-                        rows.clear();
+                        let found: Vec<Column> = described(metadata.columns());
+                        if request.plans {
+                            wanted = found.iter().any(|column| column.name == PLAN_COLUMN);
+                        } else {
+                            rows.clear();
+                        }
+                        if wanted {
+                            columns = Some(found);
+                        }
                     }
+                    QueryItem::Row(_) if !wanted => {}
                     QueryItem::Row(row) => {
-                        if rows.len() == limit {
+                        if rows.len() == request.limit {
                             truncated = true;
                             if !in_block {
                                 stop_at = Some(Instant::now() + DRAIN_GRACE);
