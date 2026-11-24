@@ -16,6 +16,7 @@ final class Editor: NSObject, NSTextViewDelegate {
     let scroll = NSTextView.scrollableTextView()
     let lexer: SQLLexer
     var catalog: ((Completer, Completer.Context) -> Catalog)?
+    var changed = {}
     private let undo = UndoManager()
     private var isTyping = false
     private var isWaiting = false
@@ -94,6 +95,7 @@ final class Editor: NSObject, NSTextViewDelegate {
 
     func textDidChange(_ notification: Notification) {
         highlight()
+        changed()
         if isTyping { completeTyping() }
         isTyping = false
     }

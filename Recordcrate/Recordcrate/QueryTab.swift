@@ -36,8 +36,7 @@ import RecordcrateKit
     @ObservationIgnored private var running: String?
     @ObservationIgnored private var stopped = false
 
-    init(connection: SavedConnection, engine: Engine, database: String, number: Int, text: String, process: DriverProcess, history: QueryHistory) {
-        let session = UUID()
+    init(id session: UUID, connection: SavedConnection, engine: Engine, database: String, number: Int, text: String, process: DriverProcess, history: QueryHistory) {
         id = .query(connection.id, session)
         self.session = session.uuidString
         connectionName = connection.name

@@ -99,7 +99,7 @@ public nonisolated struct Connected: Decodable, Sendable {
 }
 
 public nonisolated struct DatabaseObject: Decodable, Hashable, Sendable {
-    public enum Kind: String, Decodable, Sendable {
+    public enum Kind: String, Codable, Sendable {
         case table, view
     }
 
@@ -138,12 +138,12 @@ public nonisolated struct BrowseRequest: Encodable, Sendable {
 }
 
 public nonisolated struct Page: Decodable, Sendable {
-    public struct Column: Decodable, Hashable, Sendable {
-        public enum Kind: String, Decodable, Sendable {
+    public struct Column: Codable, Hashable, Sendable {
+        public enum Kind: String, Codable, Sendable {
             case text, integer, float, decimal, boolean, date, time, timestamp, json, bytes, uuid, other
         }
 
-        public struct Reference: Decodable, Hashable, Sendable {
+        public struct Reference: Codable, Hashable, Sendable {
             public let schema: String?
             public let table: String
             public let column: String

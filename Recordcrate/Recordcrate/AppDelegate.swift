@@ -9,6 +9,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     lazy var settingsWindow = SettingsWindow(panes: [
         SettingsPane("General", systemImage: "gearshape.fill") {
+            Section("Tabs") {
+                RestoreTabsToggle()
+            }
             SettingsDataSection()
         },
         SettingsPane("Keyboard", systemImage: "keyboard") {
@@ -39,7 +42,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
     }
 
+    func applicationDidResignActive(_ notification: Notification) {
+        workspace.saveTabs()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        workspace.writeTabs(waiting: true)
         workspace.closeTunnels()
+    }
+}
+
+private struct RestoreTabsToggle: View {
+    @AppStorage("restoresTabs") private var restoresTabs = true
+
+    var body: some View {
+        Toggle("Reopen tabs on launch", isOn: $restoresTabs)
     }
 }

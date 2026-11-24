@@ -25,6 +25,8 @@ struct TabArea: View {
                 case .graph(let tab):
                     GraphTabView(tab: tab)
                         .id(tab.id)
+                case .dormant(let tab):
+                    dormant(tab)
                 }
             }
             .navigationTitle(tab.name)
@@ -64,12 +66,36 @@ struct TabArea: View {
             }
     }
 
+    private func dormant(_ tab: DormantTab) -> some View {
+        let node = Node.connection(tab.id.connection)
+        let name = workspace.connection(tab.id.connection)?.name ?? ""
+
+        return VStack(spacing: 10) {
+            if workspace.loading.contains(node) {
+                ProgressView()
+                Text("Connecting to \(name)…")
+                    .foregroundStyle(.secondary)
+            } else {
+                if let error = workspace.errors[node] {
+                    Text(error)
+                        .foregroundStyle(.red)
+                        .multilineTextAlignment(.center)
+                        .textSelection(.enabled)
+                }
+                Button("Connect to \(name)") { workspace.open(tab.id.connection) }
+            }
+        }
+        .padding()
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
     private func subtitle(_ tab: Tab) -> String {
         switch tab {
         case .browse(let tab): tab.schema ?? ""
         case .query(let tab): tab.database
         case .create(let editor): editor.schema ?? editor.database
         case .graph(let tab): tab.subtitle
+        case .dormant(let tab): tab.saved.database
         }
     }
 

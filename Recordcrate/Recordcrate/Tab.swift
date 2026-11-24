@@ -7,6 +7,7 @@ enum Tab: Identifiable {
     case query(QueryTab)
     case create(StructureEditor)
     case graph(GraphTab)
+    case dormant(DormantTab)
 
     var id: Node {
         switch self {
@@ -14,6 +15,7 @@ enum Tab: Identifiable {
         case .query(let tab): tab.id
         case .create(let editor): editor.id
         case .graph(let tab): tab.id
+        case .dormant(let tab): tab.id
         }
     }
 
@@ -23,6 +25,7 @@ enum Tab: Identifiable {
         case .query(let tab): tab.name
         case .create(let editor): editor.title
         case .graph: "Relationships"
+        case .dormant(let tab): tab.name
         }
     }
 
@@ -32,6 +35,7 @@ enum Tab: Identifiable {
         case .create: "tablecells.badge.ellipsis"
         case .query: "apple.terminal"
         case .graph: "point.3.connected.trianglepath.dotted"
+        case .dormant(let tab): tab.symbol
         }
     }
 
@@ -39,7 +43,7 @@ enum Tab: Identifiable {
         switch self {
         case .browse(let tab): tab.changeCount + tab.structure.changeCount
         case .create(let editor): editor.changeCount
-        case .query, .graph: 0
+        case .query, .graph, .dormant: 0
         }
     }
 
@@ -49,12 +53,13 @@ enum Tab: Identifiable {
         case .query(let tab): tab.ref
         case .create(let editor): DatabaseRef(connection: editor.id.connection, database: editor.database)
         case .graph(let tab): DatabaseRef(connection: tab.id.connection, database: tab.database)
+        case .dormant(let tab): DatabaseRef(connection: tab.id.connection, database: tab.saved.database)
         }
     }
 }
 
 @Observable final class BrowseTab: Identifiable, GridSource {
-    enum Mode {
+    enum Mode: String {
         case data, structure, json
     }
 

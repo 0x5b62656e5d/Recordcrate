@@ -1,7 +1,7 @@
 import Foundation
 
-public nonisolated struct Filter: Hashable, Sendable {
-    public enum Operator: CaseIterable, Hashable, Sendable {
+public nonisolated struct Filter: Codable, Hashable, Sendable {
+    public enum Operator: String, CaseIterable, Codable, Sendable {
         case equal, notEqual, less, lessOrEqual, greater, greaterOrEqual, between, contains, notContains, begins, ends, anyOf, isNull, isNotNull
 
         public var symbol: String {
@@ -60,7 +60,7 @@ public nonisolated struct Filter: Hashable, Sendable {
         }
     }
 
-    public struct Comparison: Hashable, Sendable {
+    public struct Comparison: Codable, Hashable, Sendable {
         public var column: Page.Column
         public var op: Operator
         public var values: [String]
@@ -94,7 +94,7 @@ public nonisolated struct Filter: Hashable, Sendable {
         }
     }
 
-    public enum Condition: Hashable, Sendable {
+    public enum Condition: Codable, Hashable, Sendable {
         case comparison(Comparison)
         case expression(String)
     }

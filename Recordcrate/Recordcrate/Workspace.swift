@@ -67,8 +67,13 @@ struct Editing: Equatable {
     var errors: [Node: String] = [:]
     var expanded: Set<Node> = []
     var current: DatabaseRef?
-    var tabs: [Tab] = []
-    var active: Node?
+    var tabs: [Tab] = [] { didSet { saveTabs() } }
+    var active: Node? {
+        didSet {
+            if active != oldValue { wake() }
+            saveTabs()
+        }
+    }
     var filter = ""
     var editing: Editing?
     var askingPassword: SavedConnection?
@@ -147,13 +152,16 @@ struct Editing: Equatable {
     }
 
     var canQuery: Bool {
-        target.map { has($0.connection, .execute) } == true
+        target.map { isOpen($0.connection) && has($0.connection, .execute) } == true
     }
 
     @ObservationIgnored private var columns: [Node: [Catalog.Column]] = [:]
     private var processes: [UUID: DriverProcess] = [:]
     private var tunnels: [UUID: SSHTunnel] = [:]
     @ObservationIgnored private let store = ConnectionStore()
+    @ObservationIgnored private let savedTabs = JSONFile<SavedTabs>(SavedTabs.defaultURL)
+    @ObservationIgnored private var saving: Task<Void, Never>?
+    @ObservationIgnored private var hasRestored = false
     @ObservationIgnored private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Recordcrate", category: "workspace")
 
     func start() async {
@@ -167,6 +175,61 @@ struct Editing: Equatable {
             engines = try await DriverProcess(executable: Self.helper).describe()
         } catch {
             logger.error("Describing engines failed: \(error.localizedDescription, privacy: .public)")
+        }
+        restoreTabs()
+    }
+
+    func saveTabs() {
+        guard hasRestored, saving == nil else { return }
+        saving = Task {
+            try? await Task.sleep(for: .seconds(1))
+            saving = nil
+            writeTabs()
+        }
+    }
+
+    func writeTabs(waiting: Bool = false) {
+        guard hasRestored else { return }
+        let listed = tabs.compactMap { tab in tab.saved.map { (tab.id, $0) } }
+        savedTabs.save(SavedTabs(tabs: listed.map(\.1), active: listed.firstIndex { $0.0 == active }))
+        if waiting { savedTabs.waitForWrites() }
+    }
+
+    private func restoreTabs() {
+        defer { hasRestored = true }
+        guard UserDefaults.standard.object(forKey: "restoresTabs") as? Bool ?? true, let saved = savedTabs.load() else { return }
+        let dormant = saved.tabs.map { connection($0.connection) == nil ? nil : DormantTab($0) }
+        tabs = dormant.compactMap { $0.map(Tab.dormant) } + tabs
+        for case .query(_, let number, _) in saved.tabs.map(\.content) { queries = max(queries, number) }
+        if active == nil, let index = saved.active, dormant.indices.contains(index), let tab = dormant[index] { selection = tab.id }
+    }
+
+    // A restored tab connects and loads only once it is looked at.
+    private func wake() {
+        guard let index = tabs.firstIndex(where: { $0.id == active }), case .dormant(let tab) = tabs[index] else { return }
+        let id = tab.id.connection
+        guard isOpen(id), !loading.contains(.connection(id)) else {
+            if errors[.connection(id)] == nil { open(id) }
+            return
+        }
+        if let live = live(tab) { tabs[index] = live }
+    }
+
+    private func live(_ tab: DormantTab) -> Tab? {
+        switch tab.saved.content {
+        case .browse(let saved):
+            return browseTab(tab.id, kind: saved.kind) { browse in
+                browse.sorts = saved.sorts
+                browse.filter = saved.filter
+                browse.keyPattern = saved.keyPattern
+                browse.mode = BrowseTab.Mode(rawValue: saved.mode) ?? .data
+            }
+            .map(Tab.browse)
+        case .query(let id, let number, let text):
+            return queryTab(id, number: number, text: text, ref: DatabaseRef(connection: tab.id.connection, database: tab.saved.database)).map(Tab.query)
+        case .graph(let schema, let table, let tableSchema):
+            guard let process = processes[tab.id.connection], let engine = engine(of: tab.id.connection) else { return nil }
+            return .graph(GraphTab(id: tab.id, schema: schema, focus: table.map { TableKey(schema: tableSchema, name: $0) }, hasSchemas: engine.schemas, process: process))
         }
     }
 
@@ -228,7 +291,11 @@ struct Editing: Equatable {
         }
     }
 
-    private func drop(_ id: UUID) {
+    private func drop(_ id: UUID, keepsTabs: Bool = false) {
+        if keepsTabs {
+            for tab in tabs where tab.id.connection == id { forget(tab) }
+            tabs = tabs.map { tab in tab.id.connection == id ? tab.saved.map { .dormant(DormantTab($0)) } ?? tab : tab }
+        }
         let process = processes.removeValue(forKey: id)
         Task { await process?.terminate() }
         tunnels.removeValue(forKey: id)?.close()
@@ -241,7 +308,10 @@ struct Editing: Equatable {
         columns = columns.filter { $0.key.connection != id }
         expanded = expanded.filter { $0.connection != id }
         if current?.connection == id { current = nil }
-        closeTabs { $0.id.connection == id }
+        closeTabs { tab in
+            if keepsTabs, case .dormant = tab { return false }
+            return tab.id.connection == id
+        }
     }
 
     func setTarget(_ ref: DatabaseRef) {
@@ -250,15 +320,21 @@ struct Editing: Equatable {
     }
 
     func newQuery(_ text: String = "", on ref: DatabaseRef? = nil) {
-        guard let ref = ref ?? target, let process = processes[ref.connection], let connection = connection(ref.connection), let engine = engine(connection.engine), engine.has(.execute) else { return }
+        guard let ref = ref ?? target, let tab = queryTab(UUID(), number: queries + 1, text: text, ref: ref) else { return }
         queries += 1
-        let tab = QueryTab(connection: connection, engine: engine, database: ref.database, number: queries, text: text, process: process, history: history)
+        tabs.append(.query(tab))
+        selection = tab.id
+    }
+
+    private func queryTab(_ id: UUID, number: Int, text: String, ref: DatabaseRef) -> QueryTab? {
+        guard let process = processes[ref.connection], let connection = connection(ref.connection), let engine = engine(connection.engine), engine.has(.execute) else { return nil }
+        let tab = QueryTab(id: id, connection: connection, engine: engine, database: ref.database, number: number, text: text, process: process, history: history)
+        tab.editor.changed = { [weak self] in self?.saveTabs() }
         tab.catalog = { [weak self, weak tab] completer, context in
             guard let self, let tab else { return Catalog() }
             return catalog(tab.ref, completer, context) { tab.editor.updateCompletions() }
         }
-        tabs.append(.query(tab))
-        selection = tab.id
+        return tab
     }
 
     private func catalog(_ ref: DatabaseRef, _ completer: Completer, _ context: Completer.Context, update: @escaping () -> Void) -> Catalog {
@@ -415,7 +491,10 @@ struct Editing: Equatable {
         persist()
 
         if processes[connection.id] != nil {
-            disconnect(connection.id) { [self] in open(connection.id) }
+            leave(tabs.filter { $0.id.connection == connection.id }) { [self] in
+                drop(connection.id, keepsTabs: true)
+                open(connection.id)
+            }
         }
     }
 
@@ -480,9 +559,7 @@ struct Editing: Equatable {
             let parents = schemas[root].map { $0.map { Node.schema(ref.connection, ref.database, $0) } } ?? [root]
             let tables = parents.flatMap { parent in (objects[parent] ?? []).filter { $0.kind == .table }.map { parent.object($0.name) } }
             do {
-                importing = try Import(url: url, ref: ref, table: table, tables: tables, engine: engine, connectionName: connection.name, process: process) { [weak self] table in
-                    self?.imported(table, into: root)
-                }
+                importing = try Import(url: url, ref: ref, table: table, tables: tables, engine: engine, connectionName: connection.name, process: process) { table in self.imported(table, into: root) }
             } catch {
                 NSAlert(error: error).runModal()
             }
@@ -531,9 +608,11 @@ struct Editing: Equatable {
             servers[id] = connected.server
             if current == nil { current = DatabaseRef(connection: id, database: connected.database) }
             databases[id] = try await process.databases()
+            loading.remove(node)
+            wake()
         } catch {
             guard processes[id] === process else { return }
-            drop(id)
+            drop(id, keepsTabs: true)
             errors[node] = error.localizedDescription
         }
     }
@@ -632,17 +711,20 @@ struct Editing: Equatable {
     }
 
     private func openTab(_ node: Node, filter: Filter = Filter()) {
-        if !tabs.contains(where: { $0.id == node }) {
-            guard let tab = browseTab(node, filter: filter) else { return }
+        let index = tabs.firstIndex { $0.id == node }
+        if let index, case .dormant = tabs[index], !filter.conditions.isEmpty, let tab = browseTab(node, configure: { $0.filter = filter }) {
+            tabs[index] = .browse(tab)
+        } else if index == nil {
+            guard let tab = browseTab(node, configure: { $0.filter = filter }) else { return }
             tabs.append(.browse(tab))
         }
         active = node
     }
 
-    private func browseTab(_ node: Node, filter: Filter = Filter()) -> BrowseTab? {
+    private func browseTab(_ node: Node, kind: DatabaseObject.Kind? = nil, configure: (BrowseTab) -> Void = { _ in }) -> BrowseTab? {
         guard let process = processes[node.connection], let connection = connection(node.connection), let engine = engine(connection.engine) else { return nil }
-        let tab = BrowseTab(id: node, kind: kind(of: node), engine: engine, safeMode: connection.safeMode, process: process)
-        tab.filter = filter
+        let tab = BrowseTab(id: node, kind: kind ?? self.kind(of: node), engine: engine, safeMode: connection.safeMode, process: process)
+        configure(tab)
         tab.undoManager = undoManager
         tab.structure.undoManager = undoManager
         tab.structure.saved = { [weak self, weak tab] in
@@ -659,23 +741,32 @@ struct Editing: Equatable {
         switch tab {
         case .browse(let tab): tab.leave { tab.structure.leave { self.leave(rest, then: action) } }
         case .create(let editor): editor.leave { self.leave(rest, then: action) }
-        case .query, .graph: leave(rest, then: action)
+        case .query, .graph, .dormant: leave(rest, then: action)
         }
     }
 
     private func closeTabs(where shouldClose: (Tab) -> Bool) {
         let index = tabs.firstIndex { $0.id == active } ?? 0
-        for case .query(let tab) in tabs.filter(shouldClose) { tab.endSession() }
-        for case .browse(let tab) in tabs.filter(shouldClose) {
-            undoManager?.removeAllActions(withTarget: tab)
-            undoManager?.removeAllActions(withTarget: tab.structure)
-        }
-        for case .create(let editor) in tabs.filter(shouldClose) { undoManager?.removeAllActions(withTarget: editor) }
+        for tab in tabs.filter(shouldClose) { forget(tab) }
         tabs.removeAll(where: shouldClose)
         guard !tabs.contains(where: { $0.id == active }) else { return }
 
         active = nil
         selection = tabs.isEmpty ? nil : tabs[min(index, tabs.count - 1)].id
+    }
+
+    private func forget(_ tab: Tab) {
+        switch tab {
+        case .query(let tab):
+            tab.endSession()
+        case .browse(let tab):
+            undoManager?.removeAllActions(withTarget: tab)
+            undoManager?.removeAllActions(withTarget: tab.structure)
+        case .create(let editor):
+            undoManager?.removeAllActions(withTarget: editor)
+        case .graph, .dormant:
+            break
+        }
     }
 
     private func kind(of node: Node) -> DatabaseObject.Kind? {
@@ -688,13 +779,13 @@ struct Editing: Equatable {
     }
 
     private func tunnelClosed(_ id: UUID, reason: String) {
-        drop(id)
+        drop(id, keepsTabs: true)
         errors[.connection(id)] = "SSH tunnel closed: \(reason)"
     }
 
     private func exited(_ process: DriverProcess, connection id: UUID) {
         guard processes[id] === process else { return }
-        drop(id)
+        drop(id, keepsTabs: true)
         errors[.connection(id)] = DriverError.exited.localizedDescription
     }
 
