@@ -5,7 +5,7 @@ enum Formats {
     static func csv(_ values: [String?]) -> String {
         values.map { value in
             guard let value else { return "" }
-            guard value.rangeOfCharacter(from: CharacterSet(charactersIn: ",\"\r\n")) != nil else { return value }
+            guard value.isEmpty || value.rangeOfCharacter(from: CharacterSet(charactersIn: ",\"\r\n")) != nil else { return value }
             return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""
         }
         .joined(separator: ",")
