@@ -75,6 +75,14 @@ public nonisolated struct SQLLexer: Sendable {
         }
     }
 
+    // A T-SQL batch can hold a transaction anywhere in it, so there a COMMIT or ROLLBACK counts wherever it is.
+    public func endsTransaction(_ statement: String) -> Bool {
+        let words = tokens(in: statement).filter { $0.kind != .comment }.map { $0.kind == .keyword || $0.kind == .identifier ? (statement as NSString).substring(with: $0.range).uppercased() : "" }
+        guard let first = words.first else { return false }
+        if dialect == .tsql { return !["CREATE", "ALTER"].contains(first) && !Set(words).isDisjoint(with: ["COMMIT", "ROLLBACK"]) || words.starts(with: ["BEGIN", "TRAN"]) || words.starts(with: ["BEGIN", "TRANSACTION"]) }
+        return ["BEGIN", "COMMIT", "ROLLBACK", "END", "ABORT"].contains(first) || words.starts(with: ["START", "TRANSACTION"])
+    }
+
     private func isMongoWrite(_ statement: String) -> Bool {
         let tokens = tokens(in: statement).filter { $0.kind != .comment }
         let texts = tokens.map { (statement as NSString).substring(with: $0.range) }

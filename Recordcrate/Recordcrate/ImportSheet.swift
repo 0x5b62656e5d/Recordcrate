@@ -1,3 +1,4 @@
+import AppKit
 import RecordcrateKit
 import SwiftUI
 
@@ -29,6 +30,10 @@ struct ImportSheet: View {
         .padding()
         .frame(width: 620)
         .interactiveDismissDisabled(model.isRunning)
+        .onAppear {
+            // Otherwise the SQL preview takes the focus and swallows Return.
+            Task { NSApp.keyWindow?.makeFirstResponder(nil) }
+        }
     }
 
     @ViewBuilder private var table: some View {

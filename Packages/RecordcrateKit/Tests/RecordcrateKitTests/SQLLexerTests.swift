@@ -12,6 +12,14 @@ struct SQLLexerTests {
     private let partiql = SQLLexer(dialect: .partiql)
     private let mongo = SQLLexer(dialect: .mongo)
 
+    @Test func findsTransactionsInAScript() {
+        let postgres = SQLLexer(dialect: .postgres), tsql = SQLLexer(dialect: .tsql)
+        #expect(["BEGIN", "start transaction", "commit", "END", "rollback to x"].allSatisfy(postgres.endsTransaction))
+        #expect(!["select 'commit'", "insert into t values ('BEGIN')", "create table commits (id int)"].contains(where: postgres.endsTransaction))
+        #expect(["set nocount on begin tran insert t values (1) commit", "BEGIN TRANSACTION"].allSatisfy(tsql.endsTransaction))
+        #expect(!["begin insert t values (1) end", "create procedure p as begin tran; commit"].contains(where: tsql.endsTransaction))
+    }
+
     @Test func classifiesReads() {
         #expect(!postgres.isWrite("SELECT 1"))
         #expect(!postgres.isWrite("-- latest\n  select * from t"))

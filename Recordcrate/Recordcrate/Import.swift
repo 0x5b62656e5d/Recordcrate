@@ -36,6 +36,7 @@ import UniformTypeIdentifiers
     var completed = 0
     var phase = Phase.ready
 
+    @ObservationIgnored private var hasOwnTransactions = false
     @ObservationIgnored private let text: String
     @ObservationIgnored private let process: DriverProcess
     @ObservationIgnored private let finished: (Node?) -> Void
@@ -56,7 +57,7 @@ import UniformTypeIdentifiers
         default: .csv
         }
         delimiter = ImportedTable.delimiter(of: text)
-        isAtomic = engine.has(.importTransaction)
+        isAtomic = true
         self.table = table
         parse()
         loadColumns()
@@ -88,14 +89,14 @@ import UniformTypeIdentifiers
     }
 
     var canBeAtomic: Bool {
-        engine.has(.importTransaction) && !hasOwnTransactions
+        engine.has(kind == .sql ? .scriptTransaction : .importTransaction) && !hasOwnTransactions
     }
 
     var atomicNote: String? {
-        if hasOwnTransactions { return "The file starts or ends transactions itself." }
-        if !engine.has(.importTransaction) { return "\(engine.name) can't undo a whole import, so rows stay in if a later one fails." }
-        if kind == .sql, engine.dialect == .mysql { return "\(engine.name) saves earlier work whenever it creates or alters a table." }
-        return nil
+        if hasOwnTransactions { return "Not available because the file starts or ends transactions itself. What came before a failure stays in." }
+        guard !canBeAtomic else { return nil }
+        if kind == .sql, engine.has(.importTransaction) { return "\(engine.name) does not support undoing table changes, so a SQL file can't be all or nothing. What came before a failure stays in." }
+        return "\(engine.name) does not support undoing a whole import. What came before a failure stays in."
     }
 
     // A schemaless table accepts fields it doesn't have yet.
@@ -131,13 +132,6 @@ import UniformTypeIdentifiers
         mapping.enumerated().compactMap { index, name in name.map { (index, $0) } }
     }
 
-    private var hasOwnTransactions: Bool {
-        statements.contains { statement in
-            let words = statement.prefix(40).uppercased().split(whereSeparator: { !$0.isLetter })
-            return ["BEGIN", "COMMIT", "ROLLBACK"].contains(words.first) || words.starts(with: ["START", "TRANSACTION"])
-        }
-    }
-
     private func parse() {
         problem = nil
         do {
@@ -156,7 +150,9 @@ import UniformTypeIdentifiers
     private func parseStatements() throws {
         if text.contains(#/(?im)^copy\s.+\sfrom\s+stdin;/#) { throw ImportFailure("This dump uses COPY … FROM stdin. Make it again with pg_dump --inserts.") }
         if text.contains(#/(?im)^delimiter\s/#) { throw ImportFailure("This dump uses DELIMITER, which only the mysql command understands.") }
-        statements = SQLLexer(dialect: engine.dialect).statements(in: text).map { (text as NSString).substring(with: $0) }
+        let lexer = SQLLexer(dialect: engine.dialect)
+        statements = lexer.statements(in: text).map { (text as NSString).substring(with: $0) }
+        hasOwnTransactions = statements.contains(where: lexer.endsTransaction)
         if statements.isEmpty { throw ImportFailure("The file has no statements.") }
     }
 

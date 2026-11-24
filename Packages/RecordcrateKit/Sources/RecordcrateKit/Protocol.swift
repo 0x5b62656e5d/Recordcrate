@@ -21,6 +21,7 @@ public nonisolated struct Engine: Codable, Hashable, Identifiable, Sendable {
     public enum Feature: String, Codable, Sendable {
         case browse, sort, execute, cancel, sessions, apply, structure, alter, comments, graph, keys, explain, analyze, `import`
         case importTransaction = "import_transaction"
+        case scriptTransaction = "script_transaction"
     }
 
     public let id: String
