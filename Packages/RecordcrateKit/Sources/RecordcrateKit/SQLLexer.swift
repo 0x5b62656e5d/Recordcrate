@@ -20,7 +20,8 @@ public nonisolated enum Dialect: String, Codable, Sendable {
             return String(decoding: (try? encoder.encode(value)) ?? Data(), as: UTF8.self)
         }
         let escaped = hasBackslashEscapes ? value.replacingOccurrences(of: "\\", with: "\\\\") : value
-        return "'" + escaped.replacingOccurrences(of: "'", with: "''") + "'"
+        let prefix = self == .tsql && !value.allSatisfy(\.isASCII) ? "N" : ""
+        return prefix + "'" + escaped.replacingOccurrences(of: "'", with: "''") + "'"
     }
 
     var hasBackslashEscapes: Bool {
