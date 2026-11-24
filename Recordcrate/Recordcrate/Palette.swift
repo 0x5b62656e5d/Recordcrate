@@ -267,6 +267,7 @@ private extension AppCommand {
         case .runStatement: "play"
         case .runAll: "forward"
         case .stop: "stop"
+        case .formatQuery: "text.alignleft"
         case .saveChanges: "checkmark"
         case .previewSQL: "eye"
         case .discardChanges: "arrow.uturn.backward"

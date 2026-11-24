@@ -24,6 +24,7 @@ import RecordcrateKit
     var status = ""
 
     @ObservationIgnored let editor: Editor
+    @ObservationIgnored var catalog: (Completer, Completer.Context) -> Catalog = { _, _ in Catalog() }
     @ObservationIgnored private let process: DriverProcess
     @ObservationIgnored private let history: QueryHistory
     @ObservationIgnored private var running: String?
@@ -41,6 +42,7 @@ import RecordcrateKit
         self.process = process
         self.history = history
         editor = Editor(dialect: engine.dialect, string: text)
+        editor.catalog = { [weak self] completer, context in self?.catalog(completer, context) ?? Catalog() }
     }
 
     var name: String {
@@ -94,6 +96,7 @@ import RecordcrateKit
             let message = "Run \(plural(writes.count, "statement")) that \(writes.count == 1 ? "changes" : "change") data on \(connectionName)?"
             guard writes.isEmpty || confirmWrites(message, sql: sql, dialect: engine.dialect, action: "Run") else { return }
         }
+        editor.hideCompletions()
         results = []
         messages = []
         pane = .result(0)

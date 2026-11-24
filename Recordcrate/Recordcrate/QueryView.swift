@@ -1,4 +1,5 @@
 import AppKit
+import RecordcrateKit
 import SwiftUI
 
 struct QueryView: View {
@@ -46,6 +47,10 @@ struct QueryView: View {
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
             }
+            Button("Format", systemImage: "text.alignleft") { workspace.perform(.formatQuery) }
+                .labelStyle(.iconOnly)
+                .disabled(!workspace.canPerform(.formatQuery))
+                .help("Format the selection or the whole query")
             Button("History", systemImage: "clock.arrow.circlepath") { isShowingHistory.toggle() }
                 .labelStyle(.iconOnly)
                 .help("History")

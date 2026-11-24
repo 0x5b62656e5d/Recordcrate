@@ -27,6 +27,14 @@ enum Node: Hashable {
 }
 
 extension Node {
+    var schema: String? {
+        switch self {
+        case .schema(_, _, let schema): schema
+        case .object(_, _, let schema, _), .newTable(_, _, let schema, _): schema
+        case .connection, .database, .query, .graph: nil
+        }
+    }
+
     func object(_ name: String) -> Node {
         switch self {
         case .schema(let id, let database, let schema): .object(id, database, schema, name)
@@ -140,6 +148,7 @@ struct Editing: Equatable {
         target.map { has($0.connection, .execute) } == true
     }
 
+    @ObservationIgnored private var columns: [Node: [Catalog.Column]] = [:]
     private var processes: [UUID: DriverProcess] = [:]
     private var tunnels: [UUID: SSHTunnel] = [:]
     @ObservationIgnored private let store = ConnectionStore()
@@ -227,6 +236,7 @@ struct Editing: Equatable {
         schemas = schemas.filter { $0.key.connection != id }
         objects = objects.filter { $0.key.connection != id }
         errors = errors.filter { $0.key.connection != id }
+        columns = columns.filter { $0.key.connection != id }
         expanded = expanded.filter { $0.connection != id }
         if current?.connection == id { current = nil }
         closeTabs { $0.id.connection == id }
@@ -241,8 +251,50 @@ struct Editing: Equatable {
         guard let ref = ref ?? target, let process = processes[ref.connection], let connection = connection(ref.connection), let engine = engine(connection.engine), engine.has(.execute) else { return }
         queries += 1
         let tab = QueryTab(connection: connection, engine: engine, database: ref.database, number: queries, text: text, process: process, history: history)
+        tab.catalog = { [weak self, weak tab] completer, context in
+            guard let self, let tab else { return Catalog() }
+            return catalog(tab.ref, completer, context) { tab.editor.updateCompletions() }
+        }
         tabs.append(.query(tab))
         selection = tab.id
+    }
+
+    private func catalog(_ ref: DatabaseRef, _ completer: Completer, _ context: Completer.Context, update: @escaping () -> Void) -> Catalog {
+        let root = Node.database(ref.connection, ref.database)
+        guard schemas[root] != nil || objects[root] != nil else {
+            if !has(ref.connection, .keys), !loading.contains(root), errors[root] == nil {
+                Task {
+                    await load(root)
+                    update()
+                }
+            }
+            return Catalog()
+        }
+
+        let parents = schemas[root].map { $0.map { Node.schema(ref.connection, ref.database, $0) } } ?? [root]
+        var catalog = Catalog(schemas: schemas[root] ?? [])
+        catalog.tables = parents.flatMap { parent in
+            (objects[parent] ?? []).map { object in
+                Catalog.Table(schema: parent.schema, name: object.name, kind: object.kind, columns: columns[parent.object(object.name)] ?? [])
+            }
+        }
+        let missing = completer.tables(for: context, in: catalog).filter { table in
+            let parent = table.schema.map { Node.schema(ref.connection, ref.database, $0) } ?? root
+            return columns[parent.object(table.name)] == nil
+        }
+        for table in missing { loadColumns(table, root: root, update: update) }
+        return catalog
+    }
+
+    private func loadColumns(_ table: Catalog.Table, root: Node, update: @escaping () -> Void) {
+        guard let process = processes[root.connection], let database = root.database, has(root.connection, .structure) else { return }
+        let node = (table.schema.map { Node.schema(root.connection, database, $0) } ?? root).object(table.name)
+        columns[node] = []
+        Task {
+            guard let structure = try? await process.structure(database: database, schema: table.schema, object: table.name) else { return }
+            columns[node] = structure.columns.map { Catalog.Column(name: $0.name, type: $0.type) }
+            update()
+        }
     }
 
     func close(_ tab: Node) {
@@ -281,6 +333,7 @@ struct Editing: Equatable {
         guard let process = processes[node.connection], !loading.contains(node) else { return }
         loading.insert(node)
         errors[node] = nil
+        columns = columns.filter { $0.key.connection != node.connection || node.database != nil && $0.key.database != node.database }
         defer { loading.remove(node) }
 
         do {

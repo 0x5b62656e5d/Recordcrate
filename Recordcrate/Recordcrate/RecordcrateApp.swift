@@ -57,6 +57,8 @@ import Truss
                 item(.runStatement)
                 item(.runAll)
                 item(.stop)
+                Divider()
+                item(.formatQuery)
             }
 
             CommandMenu("Database") {
