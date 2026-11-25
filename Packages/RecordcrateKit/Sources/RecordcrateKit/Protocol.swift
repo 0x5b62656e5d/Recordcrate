@@ -97,6 +97,7 @@ public nonisolated struct ConnectParams: Encodable, Sendable {
 public nonisolated struct Connected: Decodable, Sendable {
     public let server: String
     public let database: String
+    public let importLimit: Int?
 }
 
 public nonisolated struct DatabaseObject: Decodable, Hashable, Sendable {
@@ -245,7 +246,8 @@ public nonisolated struct ImportRequest: Encodable, Sendable {
 }
 
 public nonisolated struct Imported: Decodable, Sendable {
-    public let inserted: Int
+    public let inserted: Int?
+    public let error: String?
 }
 
 public nonisolated struct ExecuteRequest: Encodable, Sendable {
