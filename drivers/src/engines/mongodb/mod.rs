@@ -108,6 +108,10 @@ impl Session {
         let server: String = format!("MongoDB {}", build.get_str("version").unwrap_or("unknown"));
         let transactions: bool =
             hello.contains_key("setName") || hello.get_str("msg").ok() == Some("isdbgrid");
+        let import_limit: Option<u64> = match transactions {
+            true => None,
+            false => Some(0),
+        };
         let database: String = match params.database.as_deref().filter(|name| !name.is_empty()) {
             Some(name) => name.to_string(),
             None => first_database(&client).await,
@@ -122,7 +126,14 @@ impl Session {
             transactions,
         };
 
-        Ok((session, Connected { database, server }))
+        Ok((
+            session,
+            Connected {
+                database,
+                import_limit,
+                server,
+            },
+        ))
     }
 
     pub async fn databases(&self) -> Result<Vec<Named>, Error> {

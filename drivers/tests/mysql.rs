@@ -2720,7 +2720,7 @@ async fn import_rows(server: Server) {
         .unwrap();
         assert_eq!(counted(&state, &scratch, "many").await, 7000);
 
-        let err: String = import(
+        let failed: Value = import(
             &state,
             &scratch,
             "loose",
@@ -2729,13 +2729,10 @@ async fn import_rows(server: Server) {
             json!({}),
         )
         .await
-        .unwrap_err();
+        .unwrap();
+        let err: &str = failed["error"].as_str().unwrap();
         assert!(err.starts_with("Rows 1–3: Duplicate entry '1'"), "{}", err);
-        assert!(
-            err.ends_with("(earlier rows may already be inserted)"),
-            "{}",
-            err
-        );
+        assert_eq!(failed["inserted"], Value::Null);
         let err: String = import(
             &state,
             &scratch,

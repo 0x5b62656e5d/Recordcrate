@@ -2,9 +2,9 @@ pub mod api;
 
 use crate::Error;
 use crate::engines::changes::Write;
-use crate::engines::d1::api::{Answer, Api, Database, Query};
+use crate::engines::d1::api::{Answer, Api, Database, Query, Refused};
 use crate::engines::graph::Diagram;
-use crate::engines::import::{Batches, Imported};
+use crate::engines::import::{Batches, Imported, Partial};
 use crate::engines::plan::Explanation;
 use crate::engines::sqlite::alter::{self, Batch};
 use crate::engines::sqlite::explain::{self, Line};
@@ -66,6 +66,7 @@ impl Session {
             session,
             Connected {
                 database,
+                import_limit: None,
                 server: SERVER.to_string(),
             },
         ))
@@ -311,12 +312,15 @@ impl Session {
             ));
             batches.settle(range, Ok(()));
         }
-        self.api.batch(&uuid, queries).await?;
+        if let Err(err) = self.api.batch(&uuid, queries).await {
+            return Err(match err.is::<Refused>() {
+                true => err,
+                false => Partial::unknown(err.to_string()),
+            });
+        }
         log::info!("Imported {} rows", params.rows.len());
 
-        Ok(Imported {
-            inserted: params.rows.len() as u64,
-        })
+        Ok(Imported::all(params.rows.len()))
     }
 
     async fn check(&self, uuid: &str, statement: &str) -> Result<(), Error> {

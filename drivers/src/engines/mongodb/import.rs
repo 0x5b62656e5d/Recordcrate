@@ -1,11 +1,11 @@
 use super::apply::types;
 use super::{ID, Session, info, sample, values};
 use crate::Error;
-use crate::engines::import::Imported;
+use crate::engines::import::{Imported, Partial};
 use crate::engines::required;
 use crate::params::Import;
 use bson::{Bson, Document};
-use mongodb::error::ErrorKind;
+use mongodb::error::{ErrorKind, UNKNOWN_TRANSACTION_COMMIT_RESULT};
 use mongodb::{ClientSession, Collection, Database};
 
 pub async fn import(session: &Session, params: &Import) -> Result<Imported, Error> {
@@ -23,7 +23,7 @@ pub async fn import(session: &Session, params: &Import) -> Result<Imported, Erro
         );
     }
     if documents.is_empty() {
-        return Ok(Imported { inserted: 0 });
+        return Ok(Imported::all(0));
     }
 
     let mut client: ClientSession = session.client.start_session().await?;
@@ -38,13 +38,11 @@ pub async fn import(session: &Session, params: &Import) -> Result<Imported, Erro
         return Err(failed(err, session.transactions));
     }
     if session.transactions {
-        client.commit_transaction().await?;
+        client.commit_transaction().await.map_err(uncommitted)?;
     }
     log::info!("Imported {} rows into {}", documents.len(), object);
 
-    Ok(Imported {
-        inserted: documents.len() as u64,
-    })
+    Ok(Imported::all(documents.len()))
 }
 
 fn document(
@@ -84,14 +82,19 @@ fn failed(err: mongodb::error::Error, undone: bool) -> Error {
     let message: String = super::clean(err.into()).to_string();
 
     match row {
-        Some(row) if undone || row == 1 => format!("Row {}: {}", row, message).into(),
-        Some(row) => format!(
-            "Row {}: {} (rows 1–{} already inserted)",
-            row,
-            message,
-            row - 1
-        )
-        .into(),
-        None => message.into(),
+        Some(row) if undone => format!("Row {}: {}", row, message).into(),
+        Some(row) => Partial::known(format!("Row {}: {}", row, message), row - 1),
+        None if undone => message.into(),
+        None => Partial::unknown(message),
+    }
+}
+
+fn uncommitted(err: mongodb::error::Error) -> Error {
+    let unknown: bool = err.contains_label(UNKNOWN_TRANSACTION_COMMIT_RESULT);
+    let message: String = super::clean(err.into()).to_string();
+
+    match unknown {
+        true => Partial::unknown(message),
+        false => message.into(),
     }
 }

@@ -3,7 +3,7 @@ use super::execute::{execute, transactions};
 use super::{Connection, describe_error, infos, quote, relation};
 use crate::Error;
 use crate::engines::changes::Write;
-use crate::engines::import::{self, Batches, Imported};
+use crate::engines::import::{self, Batches, Imported, Partial};
 use crate::engines::{Column, required};
 use crate::params::{Finish, Import};
 use futures_util::StreamExt;
@@ -22,7 +22,7 @@ pub async fn run(
     if finish == Some(Finish::Rollback) {
         execute(client, ROLLBACK).await?;
 
-        return Ok(Imported { inserted: 0 });
+        return Ok(Imported::all(0));
     }
 
     if let Err(err) = load(client, params).await {
@@ -33,13 +33,21 @@ pub async fn run(
         return Err(err);
     }
     if finish == Some(Finish::Commit) {
-        execute(client, "COMMIT TRANSACTION").await?;
+        execute(client, "COMMIT TRANSACTION")
+            .await
+            .map_err(uncommitted)?;
     }
     log::info!("Imported {} rows", params.rows.len());
 
-    Ok(Imported {
-        inserted: params.rows.len() as u64,
-    })
+    Ok(Imported::all(params.rows.len()))
+}
+
+// Only an answer from the server says the transaction is gone.
+fn uncommitted(err: Error) -> Error {
+    match err.downcast_ref::<tiberius::error::Error>() {
+        Some(tiberius::error::Error::Server(_)) => err,
+        _ => Partial::unknown(err.to_string()),
+    }
 }
 
 async fn load(client: &mut Connection, params: &Import) -> Result<(), Error> {

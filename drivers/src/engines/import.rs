@@ -4,6 +4,7 @@ use crate::engines::changes::{Dialect, Parameter, Write};
 use crate::params::Import;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+use std::fmt::{Display, Formatter};
 use std::ops::Range;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -13,7 +14,16 @@ pub const ENDED: &str = "This import's transaction has already ended";
 
 #[derive(Serialize)]
 pub struct Imported {
-    pub inserted: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub inserted: Option<u64>,
+}
+
+/// A failure that may have left rows behind, with how many when that is known.
+#[derive(Debug)]
+pub struct Partial {
+    pub inserted: Option<u64>,
+    pub message: String,
 }
 
 pub struct Transactions<T> {
@@ -30,6 +40,41 @@ pub struct Batches<'a> {
     rows: &'a [Vec<Option<String>>],
     start: usize,
 }
+
+impl Imported {
+    pub fn all(rows: usize) -> Imported {
+        Imported {
+            error: None,
+            inserted: Some(rows as u64),
+        }
+    }
+}
+
+impl Partial {
+    pub fn known(message: String, inserted: usize) -> Error {
+        Partial {
+            inserted: Some(inserted as u64),
+            message,
+        }
+        .into()
+    }
+
+    pub fn unknown(message: String) -> Error {
+        Partial {
+            inserted: None,
+            message,
+        }
+        .into()
+    }
+}
+
+impl Display for Partial {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Partial {}
 
 impl<T> Transactions<T> {
     pub async fn holds(&self, id: &str, connection: &Arc<T>) -> bool {
@@ -84,14 +129,20 @@ impl<'a> Batches<'a> {
         let left: usize = self.end.saturating_sub(self.start);
         match self.failed.take() {
             None => Ok(Some(self.start..self.reach())),
-            Some(err) if left == 1 => Err(format!("Row {}: {}", self.end, err).into()),
-            Some(err) if !self.exact => Err(format!(
-                "Rows {}–{}: {} (earlier rows may already be inserted)",
+            Some(err) if left == 1 => {
+                let message: String = format!("Row {}: {}", self.end, err);
+
+                Err(match self.exact {
+                    true => message.into(),
+                    false => Partial::known(message, self.start),
+                })
+            }
+            Some(err) if !self.exact => Err(Partial::unknown(format!(
+                "Rows {}–{}: {}",
                 self.start + 1,
                 self.end,
                 err
-            )
-            .into()),
+            ))),
             failed => {
                 self.failed = failed;
 

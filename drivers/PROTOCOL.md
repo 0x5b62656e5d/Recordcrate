@@ -139,7 +139,7 @@ MongoDB's `verify-ca` behaves like `verify-full` for the same reason, so through
 Result:
 
 ```json
-{ "server": "PostgreSQL 18.6", "database": "omnivault" }
+{ "server": "PostgreSQL 18.6", "database": "omnivault", "import_limit": null }
 ```
 
 `database` is the database the connection landed on, which becomes the current one in the app.
@@ -410,11 +410,17 @@ Inserts rows in bulk. The app sends up to 5,000 rows per call.
 ```
 
 - Values are written as text, as in `apply`. Null is NULL, and columns that aren't listed get their default.
-- Every row of a call is inserted or none is. Rows go to the server as parameters, many to a statement.
+- Every row of a call is inserted or none is, up to the `import_limit` of the `connect` result. Null there means however many are sent, and 0 that the database never promises it. Rows go to the server as parameters, many to a statement.
 - An unknown column, a column listed twice, no columns, or a row with the wrong number of values is an error.
 - An error names the row when it can be known, counting from 1 within the call, e.g. `"Row 37: invalid input syntax for type integer: \"x\""`. SQL databases that can undo a failed statement find the row by retrying parts of it in the same transaction before rolling back.
 
-Result: `{ "inserted": 2 }`.
+Result: `{ "inserted": 2 }`. An error response means nothing from the call was inserted. A failure that left rows behind, or may have, is a result instead:
+
+```json
+{ "inserted": 100, "error": "Row 111: Duplicate primary key exists in table" }
+```
+
+`inserted` is how many rows of the call stayed, or null when nobody can tell, such as when the connection is lost while committing.
 
 With the `import_transaction` feature, several calls can share one transaction:
 
@@ -431,15 +437,15 @@ Microsoft SQL Server makes readers of the imported table wait until the transact
 
 CockroachDB runs import transactions at low priority, so that readers don't wait for them. Another transaction writing the same rows can abort the import.
 
-MySQL and MariaDB tables whose engine has no transactions, such as MyISAM, keep the rows inserted before an error, which then names a range of rows, and refuse a `transaction`.
+MySQL and MariaDB tables whose engine has no transactions, such as MyISAM, keep the rows inserted before an error, which then names a range of rows, and refuse a `transaction`. How many stayed is known only when a single row failed.
 
-ClickHouse sends all rows in one `INSERT`, which is atomic within a partition. A null for a column that isn't nullable and an integer out of its type's range are refused, where ClickHouse itself would store something else. Dates are read in any common format. JSON, array, map and tuple columns take JSON.
+ClickHouse sends all rows in one `INSERT`, which is atomic within a partition, so after a failed one nobody can tell what stayed. A null for a column that isn't nullable and an integer out of its type's range are refused, where ClickHouse itself would store something else. Dates are read in any common format. JSON, array, map and tuple columns take JSON.
 
 Cloudflare D1 sends the rows as one batch, as in `apply`, so an error can't name the row.
 
-MongoDB builds one document per row. A value is read as the type its field has in a sample of the collection. A field of unknown type becomes a number, boolean, object or array when the text is one in JSON, and a string otherwise. Null sets the field to null, except `_id`, which is then generated. A standalone server has no transactions, so an error also says which rows were already inserted.
+MongoDB builds one document per row. A value is read as the type its field has in a sample of the collection. A field of unknown type becomes a number, boolean, object or array when the text is one in JSON, and a string otherwise. Null sets the field to null, except `_id`, which is then generated. A standalone server has no transactions, so the rows before a failing one stay.
 
-Amazon DynamoDB inserts each row as `apply` does, 100 to a transaction, so a row whose key exists fails instead of replacing the item. Values follow MongoDB's rule, with the declared or sampled attribute type, and null leaves the attribute out. A throttled transaction is retried for a while. Transactions before the failing one stay, and the error says so, e.g. `"Row 111: … (rows 1–100 already inserted)"`.
+Amazon DynamoDB inserts each row as `apply` does, 100 to a transaction, so a row whose key exists fails instead of replacing the item. Values follow MongoDB's rule, with the declared or sampled attribute type, and null leaves the attribute out. A throttled transaction is retried for a while. Transactions before the failing one stay.
 
 ### `cancel`
 

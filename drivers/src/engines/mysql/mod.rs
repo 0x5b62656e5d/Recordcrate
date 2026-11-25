@@ -193,7 +193,14 @@ impl Session {
             version: parse_version(number),
         };
 
-        Ok((session, Connected { database, server }))
+        Ok((
+            session,
+            Connected {
+                database,
+                import_limit: None,
+                server,
+            },
+        ))
     }
 
     pub async fn databases(&self) -> Result<Vec<Named>, Error> {
@@ -448,7 +455,7 @@ impl Session {
         };
         let link: Arc<Link> = match self.transaction(id, &params).await? {
             Some(link) => link,
-            None => return Ok(Imported { inserted: 0 }),
+            None => return Ok(Imported::all(0)),
         };
         let mut conn: MutexGuard<'_, Conn> = link.conn.lock().await;
         if !self.imports.holds(id, &link).await {

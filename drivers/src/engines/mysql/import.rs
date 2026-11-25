@@ -1,7 +1,7 @@
 use super::{DIALECT, Session, bound, db_error, quote, relation, string};
 use crate::Error;
 use crate::engines::changes::Write;
-use crate::engines::import::{self, Batches, Imported};
+use crate::engines::import::{self, Batches, Imported, Partial};
 use crate::engines::{Column, required};
 use crate::params::{Finish, Import};
 use mysql_async::prelude::Queryable;
@@ -12,6 +12,12 @@ const ENGINE_SQL: &str = "SELECT e.TRANSACTIONS FROM information_schema.TABLES t
     WHERE t.TABLE_SCHEMA = ? AND t.TABLE_NAME = ?";
 const MAX_PARAMETERS: usize = 65_535;
 
+struct Target<'a> {
+    columns: &'a [Column],
+    positions: &'a [usize],
+    table: &'a str,
+}
+
 pub async fn run(
     session: &Session,
     conn: &mut Conn,
@@ -21,7 +27,7 @@ pub async fn run(
     if finish == Some(Finish::Rollback) {
         conn.query_drop("ROLLBACK").await.map_err(db_error)?;
 
-        return Ok(Imported { inserted: 0 });
+        return Ok(Imported::all(0));
     }
 
     if let Err(err) = load(session, conn, params).await {
@@ -32,13 +38,19 @@ pub async fn run(
         return Err(err);
     }
     if finish == Some(Finish::Commit) {
-        conn.query_drop("COMMIT").await.map_err(db_error)?;
+        conn.query_drop("COMMIT").await.map_err(uncommitted)?;
     }
     log::info!("Imported {} rows", params.rows.len());
 
-    Ok(Imported {
-        inserted: params.rows.len() as u64,
-    })
+    Ok(Imported::all(params.rows.len()))
+}
+
+// Only an answer from the server says the transaction is gone.
+fn uncommitted(err: mysql_async::Error) -> Error {
+    match err {
+        mysql_async::Error::Server(_) => db_error(err),
+        err => Partial::unknown(db_error(err).to_string()),
+    }
 }
 
 async fn load(session: &Session, conn: &mut Conn, params: &Import) -> Result<(), Error> {
@@ -66,13 +78,37 @@ async fn load(session: &Session, conn: &mut Conn, params: &Import) -> Result<(),
         batches = batches.inexact();
     }
 
+    let target: Target<'_> = Target {
+        columns: &columns,
+        positions: &positions,
+        table: &table,
+    };
+    match insert(conn, &target, &params.rows, &mut batches).await {
+        Err(err) if !transactional && !err.is::<Partial>() => {
+            Err(Partial::unknown(err.to_string()))
+        }
+        outcome => outcome,
+    }
+}
+
+async fn insert(
+    conn: &mut Conn,
+    target: &Target<'_>,
+    rows: &[Vec<Option<String>>],
+    batches: &mut Batches<'_>,
+) -> Result<(), Error> {
     while let Some(range) = batches.take()? {
-        let rows: &[Vec<Option<String>>] = &params.rows[range.clone()];
-        let write: Write = import::insert(&table, &columns, &positions, rows, &DIALECT);
+        let write: Write = import::insert(
+            target.table,
+            target.columns,
+            target.positions,
+            &rows[range.clone()],
+            &DIALECT,
+        );
         let values: Vec<Value> = write
             .parameters
             .iter()
-            .map(|parameter| bound(&parameter.value, &columns[parameter.column]))
+            .map(|parameter| bound(&parameter.value, &target.columns[parameter.column]))
             .collect();
         conn.query_drop("SAVEPOINT recordcrate")
             .await

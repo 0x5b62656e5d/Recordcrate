@@ -46,7 +46,7 @@ pub fn run(
     if finish == Some(Finish::Rollback) {
         connection.execute_batch("ROLLBACK")?;
 
-        return Ok(Imported { inserted: 0 });
+        return Ok(Imported::all(0));
     }
 
     let loaded: Result<(), Error> = match (load(connection, params), finish) {
@@ -64,9 +64,7 @@ pub fn run(
     }
     log::info!("Imported {} rows", params.rows.len());
 
-    Ok(Imported {
-        inserted: params.rows.len() as u64,
-    })
+    Ok(Imported::all(params.rows.len()))
 }
 
 fn load(connection: &Connection, params: &Import) -> Result<(), Error> {

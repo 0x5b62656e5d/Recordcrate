@@ -121,6 +121,7 @@ impl Session {
             session,
             Connected {
                 database: region,
+                import_limit: Some(apply::TRANSACTION_LIMIT as u64),
                 server: SERVER.to_string(),
             },
         ))

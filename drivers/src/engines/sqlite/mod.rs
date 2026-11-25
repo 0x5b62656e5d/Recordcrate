@@ -104,6 +104,7 @@ impl Session {
             session,
             Connected {
                 database: DATABASE.to_string(),
+                import_limit: None,
                 server,
             },
         ))
@@ -212,7 +213,7 @@ impl Session {
         let finish: Option<Finish> = params.finish;
         let connection: Arc<Mutex<Connection>> = match self.transaction(&id, finish).await? {
             Some(connection) => connection,
-            None => return Ok(Imported { inserted: 0 }),
+            None => return Ok(Imported::all(0)),
         };
         if !self.imports.holds(&id, &connection).await {
             return Err(ENDED.into());

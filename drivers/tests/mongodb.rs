@@ -1445,16 +1445,29 @@ async fn import_rows() {
         assert_eq!(found.get_i64("n").unwrap(), 12_345_678_901);
         assert_eq!(found.get_str("code").unwrap(), "null");
 
-        let err: String = import(
+        let failed: Result<Value, String> = import(
             &state,
             &name,
             "people",
             json!(["_id", "name"]),
             json!([["20", "x"], ["21", "y"], ["10", "z"], ["22", "w"]]),
         )
-        .await
-        .unwrap_err();
+        .await;
+        let left: u64 = database
+            .collection::<Document>("people")
+            .count_documents(doc! { "_id": { "$in": [20, 21, 22] } })
+            .await
+            .unwrap();
+        // A standalone server keeps the rows before the failing one.
+        let (err, inserted): (String, u64) = match failed {
+            Ok(failed) => (
+                failed["error"].as_str().unwrap().to_string(),
+                failed["inserted"].as_u64().unwrap(),
+            ),
+            Err(err) => (err, 0),
+        };
         assert!(err.starts_with("Row 3: E11000 duplicate key"), "{}", err);
+        assert_eq!(left, inserted);
         let err: String = import(
             &state,
             &name,

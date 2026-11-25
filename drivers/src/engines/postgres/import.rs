@@ -1,7 +1,7 @@
 use super::{DIALECT, Flavor, columns, db_error, relation};
 use crate::Error;
 use crate::engines::changes::Write;
-use crate::engines::import::{self, Batches, Imported};
+use crate::engines::import::{self, Batches, Imported, Partial};
 use crate::engines::{Column, quote, required};
 use crate::params::{Finish, Import};
 use tokio_postgres::types::{ToSql, Type};
@@ -18,7 +18,7 @@ pub async fn run(
     if finish == Some(Finish::Rollback) {
         client.batch_execute("ROLLBACK").await.map_err(db_error)?;
 
-        return Ok(Imported { inserted: 0 });
+        return Ok(Imported::all(0));
     }
 
     if let Err(err) = load(client, flavor, params).await {
@@ -29,13 +29,19 @@ pub async fn run(
         return Err(err);
     }
     if finish == Some(Finish::Commit) {
-        client.batch_execute("COMMIT").await.map_err(db_error)?;
+        client.batch_execute("COMMIT").await.map_err(uncommitted)?;
     }
     log::info!("Imported {} rows", params.rows.len());
 
-    Ok(Imported {
-        inserted: params.rows.len() as u64,
-    })
+    Ok(Imported::all(params.rows.len()))
+}
+
+// Only an answer from the server says the transaction is gone.
+fn uncommitted(err: tokio_postgres::Error) -> Error {
+    match err.as_db_error() {
+        Some(_) => db_error(err),
+        None => Partial::unknown(db_error(err).to_string()),
+    }
 }
 
 async fn load(client: &Client, flavor: Flavor, params: &Import) -> Result<(), Error> {

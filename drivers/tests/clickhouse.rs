@@ -1211,7 +1211,7 @@ async fn result_stream_errors() {
     .expect("connect to the fake server");
     assert_eq!(
         connected,
-        json!({ "server": "ClickHouse 26.9.1.1", "database": "fake" })
+        json!({ "server": "ClickHouse 26.9.1.1", "database": "fake", "import_limit": 0 })
     );
 
     for (statement, expected) in [
@@ -1898,7 +1898,7 @@ async fn import_rows() {
             (json!(["id", "mood"]), json!(["2", "angry"])),
         ] {
             let good: Value = import_default(&columns);
-            let err: String = import(
+            let failed: Result<Value, String> = import(
                 &state,
                 &scratch,
                 "types",
@@ -1906,8 +1906,15 @@ async fn import_rows() {
                 json!([good, good, bad]),
                 json!({}),
             )
-            .await
-            .unwrap_err();
+            .await;
+            let err: String = match failed {
+                Ok(failed) => {
+                    assert_eq!(failed["inserted"], Value::Null);
+
+                    failed["error"].as_str().unwrap().to_string()
+                }
+                Err(err) => err,
+            };
             assert!(err.starts_with("Row 3: "), "{}", err);
         }
         import(

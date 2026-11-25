@@ -1,7 +1,7 @@
 use super::http::Reader;
 use super::{Request, Session, generated, kind, nullable, quote, unwrapped};
 use crate::Error;
-use crate::engines::import::{self, Imported};
+use crate::engines::import::{self, Imported, Partial};
 use crate::engines::{Column, required};
 use crate::params::Import;
 use serde_json::Value;
@@ -28,7 +28,7 @@ pub async fn import(session: &Session, params: &Import) -> Result<Imported, Erro
         .collect();
     let positions: Vec<usize> = import::positions(&columns, &params.columns)?;
     if params.rows.is_empty() {
-        return Ok(Imported { inserted: 0 });
+        return Ok(Imported::all(0));
     }
 
     let names: Vec<String> = params.columns.iter().map(|name| quote(name)).collect();
@@ -49,12 +49,13 @@ pub async fn import(session: &Session, params: &Import) -> Result<Imported, Erro
         sql.push_str(&format!("\n[{}]", values.join(", ")));
     }
 
-    insert(session, database, &sql).await.map_err(numbered)?;
+    // A failed INSERT can still have written some partitions.
+    insert(session, database, &sql)
+        .await
+        .map_err(|err| Partial::unknown(numbered(err).to_string()))?;
     log::info!("Imported {} rows", params.rows.len());
 
-    Ok(Imported {
-        inserted: params.rows.len() as u64,
-    })
+    Ok(Imported::all(params.rows.len()))
 }
 
 async fn insert(session: &Session, database: &str, sql: &str) -> Result<(), Error> {

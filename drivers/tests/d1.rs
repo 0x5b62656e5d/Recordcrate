@@ -158,6 +158,7 @@ async fn connected(account: &Account, database: &str, read_only: bool) -> State 
     .expect("connect");
     assert_eq!(result["database"], database);
     assert_eq!(result["server"], "Cloudflare D1");
+    assert_eq!(result["import_limit"], Value::Null);
 
     state
 }

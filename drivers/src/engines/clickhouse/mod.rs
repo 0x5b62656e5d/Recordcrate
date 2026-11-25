@@ -169,7 +169,14 @@ impl Session {
         log::info!("Connected to {} on {}", database, server);
         session.database = database.clone();
 
-        Ok((session, Connected { database, server }))
+        Ok((
+            session,
+            Connected {
+                database,
+                import_limit: Some(0),
+                server,
+            },
+        ))
     }
 
     pub async fn databases(&self) -> Result<Vec<Named>, Error> {

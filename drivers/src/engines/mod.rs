@@ -17,7 +17,7 @@ pub mod tls;
 
 use crate::Error;
 use crate::engines::graph::Diagram;
-use crate::engines::import::Imported;
+use crate::engines::import::{Imported, Partial};
 use crate::engines::plan::Explanation;
 use crate::engines::structure::{Altered, Definition};
 use crate::params::{
@@ -53,6 +53,7 @@ pub enum TlsMode {
 #[derive(Serialize)]
 pub struct Connected {
     pub database: String,
+    pub import_limit: Option<u64>,
     pub server: String,
 }
 
@@ -341,7 +342,7 @@ impl Session {
             return Err("This database can't keep a transaction open between imports".into());
         }
 
-        match self {
+        let outcome: Result<Imported, Error> = match self {
             Session::Clickhouse(session) => session.import(params).await,
             Session::D1(session) => session.import(params).await,
             Session::Dynamodb(session) => session.import(params).await,
@@ -351,7 +352,16 @@ impl Session {
             Session::Postgres(session) => session.import(params).await,
             Session::Redis(_) => Err("Redis can't import rows".into()),
             Session::Sqlite(session) => session.import(params).await,
-        }
+        };
+
+        outcome.or_else(|err| {
+            let partial: Box<Partial> = err.downcast::<Partial>()?;
+
+            Ok(Imported {
+                error: Some(partial.message),
+                inserted: partial.inserted,
+            })
+        })
     }
 
     pub async fn cancel(&self, params: Cancel) -> Result<(), Error> {

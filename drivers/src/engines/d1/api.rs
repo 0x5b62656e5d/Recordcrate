@@ -5,6 +5,7 @@ use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use rusqlite::types::Value;
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
+use std::fmt::{Display, Formatter};
 use std::time::Duration;
 
 const ENDPOINT: &str = "https://api.cloudflare.com/client/v4/accounts";
@@ -24,6 +25,10 @@ pub struct Database {
     pub name: String,
     pub uuid: String,
 }
+
+/// An answer from Cloudflare that it didn't run the request.
+#[derive(Debug)]
+pub struct Refused(pub String);
 
 pub struct Query {
     pub arguments: Vec<Value>,
@@ -151,7 +156,12 @@ impl Api {
                 return Err(format!("Cloudflare answered HTTP {}", status).into());
             }
 
-            return Err(messages.join("; ").into());
+            let message: String = messages.join("; ");
+            if status.is_client_error() {
+                return Err(Refused(message).into());
+            }
+
+            return Err(message.into());
         }
 
         envelope
@@ -159,6 +169,14 @@ impl Api {
             .ok_or_else(|| "Cloudflare sent no result".into())
     }
 }
+
+impl Display for Refused {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
 
 impl Query {
     pub fn new(sql: &str, arguments: Vec<Value>) -> Query {

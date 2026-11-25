@@ -142,6 +142,7 @@ impl Session {
         };
         let connected: Connected = Connected {
             database: name(database),
+            import_limit: Some(0),
             server,
         };
 

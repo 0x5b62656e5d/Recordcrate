@@ -1,7 +1,7 @@
 use super::apply::{Planned, TRANSACTION_LIMIT, Table, insertion, reasons, rejected, request};
 use super::{Session, clean, values};
 use crate::Error;
-use crate::engines::import::{Batches, Imported};
+use crate::engines::import::{Batches, Imported, Partial};
 use crate::engines::required;
 use crate::params::Import;
 use aws_sdk_dynamodb::error::SdkError;
@@ -36,23 +36,22 @@ pub async fn import(session: &Session, params: &Import) -> Result<Imported, Erro
     let mut batches: Batches<'_> = Batches::new(&params.rows, TRANSACTION_LIMIT);
     while let Some(range) = batches.take()? {
         if let Err(err) = send(session, &planned[range.clone()]).await? {
+            let refused: bool = err.as_service_error().is_some();
             let message: String = match rejected(&err) {
                 Some((index, message)) => format!("Row {}: {}", range.start + index + 1, message),
                 None => format!("Rows {}–{}: {}", range.start + 1, range.end, clean(err)),
             };
-            if range.start == 0 {
-                return Err(message.into());
-            }
 
-            return Err(format!("{} (rows 1–{} already inserted)", message, range.start).into());
+            return Err(match refused {
+                true => Partial::known(message, range.start),
+                false => Partial::unknown(message),
+            });
         }
         batches.settle(range, Ok(()));
     }
     log::info!("Imported {} rows into {}", params.rows.len(), object);
 
-    Ok(Imported {
-        inserted: params.rows.len() as u64,
-    })
+    Ok(Imported::all(params.rows.len()))
 }
 
 async fn send(

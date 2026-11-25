@@ -93,7 +93,7 @@ async fn connected(endpoint: &str, read_only: bool) -> State {
         .expect("connect");
     assert_eq!(
         result,
-        json!({ "database": REGION, "server": "Amazon DynamoDB" })
+        json!({ "database": REGION, "import_limit": 100, "server": "Amazon DynamoDB" })
     );
 
     state
@@ -981,15 +981,19 @@ async fn importing(state: &State, endpoint: &str, client: &Client, prefix: &str)
 
     let mut clashing: Vec<Value> = rows(2000, 120);
     clashing[110] = json!(["load_0000", "1"]);
-    let failed: String = import(state, &mixed, json!(["id", "n"]), json!(clashing), None)
+    let failed: Value = import(state, &mixed, json!(["id", "n"]), json!(clashing), None)
         .await
-        .unwrap_err();
-    assert!(failed.starts_with("Row 111: "), "{}", failed);
-    assert!(
-        failed.ends_with(" (rows 1–100 already inserted)"),
-        "{}",
-        failed
-    );
+        .unwrap();
+    let error: &str = failed["error"].as_str().unwrap();
+    assert!(error.starts_with("Row 111: "), "{}", error);
+    assert_eq!(failed["inserted"], 100);
+    clashing[5] = json!(["load_0000", "1"]);
+    clashing.truncate(100);
+    let failed: Value = import(state, &mixed, json!(["id", "n"]), json!(clashing), None)
+        .await
+        .unwrap();
+    assert!(failed["error"].is_string());
+    assert_eq!(failed["inserted"], 0);
     for (columns, rows, expected) in [
         (
             json!(["id", "n"]),
