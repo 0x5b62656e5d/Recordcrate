@@ -491,12 +491,13 @@ struct Editing: Equatable {
             connections.append(connection)
         }
         persist()
+    }
 
-        if processes[connection.id] != nil {
-            leave(tabs.filter { $0.id.connection == connection.id }) { [self] in
-                drop(connection.id, keepsTabs: true)
-                open(connection.id)
-            }
+    func reconnect(_ id: UUID, password: String?) {
+        guard processes[id] != nil else { return }
+        leave(tabs.filter { $0.id.connection == id }) { [self] in
+            drop(id, keepsTabs: true)
+            open(id, password: password?.isEmpty == false ? password : nil)
         }
     }
 

@@ -21,6 +21,7 @@ struct ConnectionSheet: View {
     @State private var drafts: [UUID: Draft] = [:]
     @State private var originals: [UUID: Draft] = [:]
     @State private var added: [UUID] = []
+    @State private var stale: Set<UUID> = []
     @State private var selection: UUID?
     @State private var search = ""
     @State private var status: Status?
@@ -75,12 +76,12 @@ struct ConnectionSheet: View {
                     .confirmationDialog("Discard unsaved changes?", isPresented: $isDiscarding) {
                         Button("Discard Changes", role: .destructive) { dismiss() }
                     }
-                Button("Save") { if save() { dismiss() } }
-                    .keyboardShortcut(isNewSelected ? nil : .defaultAction)
+                Button("Save") { _ = save() }
+                    .keyboardShortcut("s")
+                    .disabled(!canSave || dirty.isEmpty)
+                Button("OK", action: finish)
+                    .keyboardShortcut(.defaultAction)
                     .disabled(!canSave)
-                Button("Connect", action: connect)
-                    .keyboardShortcut(isNewSelected ? .defaultAction : nil)
-                    .disabled(!canSave || selected.map(isReady) != true)
             }
             .padding(16)
         }
@@ -93,6 +94,9 @@ struct ConnectionSheet: View {
             guard let selection, !new.contains(selection) else { return }
             let index = min(old.firstIndex(of: selection) ?? 0, new.count - 1)
             if new.indices.contains(index) { select(new[index]) } else { self.selection = nil }
+        }
+        .onDisappear {
+            for id in stale { workspace.reconnect(id, password: drafts[id]?.password) }
         }
         .onChange(of: selection) { status = nil }
         .onChange(of: selected?.connection.engine) { status = nil }
@@ -284,6 +288,11 @@ struct ConnectionSheet: View {
             for draft in dirty {
                 let isNetwork = workspace.engine(draft.connection.engine)?.connection == .network
                 try workspace.save(saved(draft), password: isNetwork ? draft.password : "", sshPassword: draft.sshPassword, secrets: draft.secrets)
+                let id = draft.connection.id
+                var renamed = originals[id]
+                renamed?.connection.name = draft.connection.name
+                if renamed != draft, workspace.isOpen(id) { stale.insert(id) }
+                originals[id] = draft
             }
             return true
         } catch {
@@ -292,10 +301,11 @@ struct ConnectionSheet: View {
         }
     }
 
-    private func connect() {
-        guard let id = selection, let draft = drafts[id], save() else { return }
+    private func finish() {
+        guard save() else { return }
         dismiss()
-        if !workspace.isOpen(id) { workspace.open(id, password: draft.password.isEmpty ? nil : draft.password) }
+        guard let id = selection, added.contains(id), let draft = drafts[id], !workspace.isOpen(id) else { return }
+        workspace.open(id, password: draft.password.isEmpty ? nil : draft.password)
     }
 }
 
