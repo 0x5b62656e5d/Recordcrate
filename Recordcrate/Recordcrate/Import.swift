@@ -8,6 +8,11 @@ import UniformTypeIdentifiers
         case csv, json, sql
     }
 
+    enum Atomicity: Equatable {
+        case optional, always
+        case never(String)
+    }
+
     enum Phase: Equatable {
         case ready, running
         case finished(String)
@@ -22,12 +27,13 @@ import UniformTypeIdentifiers
     let ref: DatabaseRef
     let engine: Engine
     let connectionName: String
+    let limit: Int?
     let tables: [Node]
     var table: Node? { didSet { if table != oldValue { loadColumns() } } }
     var hasHeader = true { didSet { parse() } }
     var delimiter: Character { didSet { parse() } }
     var emptyIsNull = true { didSet { check() } }
-    var isAtomic: Bool
+    var isAtomic = true
     var source: ImportedTable?
     var problem: String?
     var columns: [Structure.Column] = []
@@ -45,10 +51,11 @@ import UniformTypeIdentifiers
     @ObservationIgnored private let finished: (Node?) -> Void
     @ObservationIgnored private var task: Task<Void, Never>?
 
-    init(url: URL, ref: DatabaseRef, table: Node?, tables: [Node], engine: Engine, connectionName: String, process: DriverProcess, finished: @escaping (Node?) -> Void) throws {
+    init(url: URL, ref: DatabaseRef, table: Node?, tables: [Node], engine: Engine, limit: Int?, connectionName: String, process: DriverProcess, finished: @escaping (Node?) -> Void) throws {
         self.url = url
         self.ref = ref
         self.engine = engine
+        self.limit = limit
         self.connectionName = connectionName
         self.tables = tables
         self.process = process
@@ -60,7 +67,6 @@ import UniformTypeIdentifiers
         default: .csv
         }
         delimiter = ImportedTable.delimiter(of: text)
-        isAtomic = true
         self.table = table
         parse()
         loadColumns()
@@ -82,8 +88,8 @@ import UniformTypeIdentifiers
         kind == .sql ? statements.count : source?.rows.count ?? 0
     }
 
-    var unit: String {
-        kind == .sql ? "statement" : "row"
+    var unit: ImportRemains.Unit {
+        kind == .sql ? .statement : .row
     }
 
     var canStart: Bool {
@@ -91,15 +97,32 @@ import UniformTypeIdentifiers
         return kind == .sql || table != nil && !chosen.isEmpty && Set(chosen.map(\.name)).count == chosen.count
     }
 
-    var canBeAtomic: Bool {
-        engine.has(kind == .sql ? .scriptTransaction : .importTransaction) && !hasOwnTransactions
+    var atomicity: Atomicity {
+        if hasOwnTransactions { return .never("Not available because this file manages its own transactions. \(keeps)") }
+        if kind == .sql {
+            if engine.has(.scriptTransaction) { return .optional }
+            let reason = engine.has(.importTransaction) ? "undoing table changes, so a SQL file cannot be all or nothing" : "undoing a SQL file"
+            return .never("\(engine.name) does not support \(reason). \(keeps)")
+        }
+        if engine.has(.importTransaction) { return .optional }
+        guard let limit, total > limit else { return total > Self.batch ? .never(beyond(Self.batch)) : .always }
+        return .never(limit == 0 ? "\(engine.name) does not support undoing an import on this server. \(keeps)" : beyond(limit))
     }
 
-    var atomicNote: String? {
-        if hasOwnTransactions { return "Not available because the file starts or ends transactions itself. What came before a failure stays in." }
-        guard !canBeAtomic else { return nil }
-        if kind == .sql, engine.has(.importTransaction) { return "\(engine.name) does not support undoing table changes, so a SQL file can't be all or nothing. What came before a failure stays in." }
-        return "\(engine.name) does not support undoing a whole import. What came before a failure stays in."
+    var isWhole: Bool {
+        switch atomicity {
+        case .always: true
+        case .optional: isAtomic
+        case .never: false
+        }
+    }
+
+    var atomicNote: String {
+        switch atomicity {
+        case .always: "This file fits in a single transaction. If any row fails, no rows will be imported."
+        case .optional: isAtomic ? "If the import fails, all of its changes will be undone." : keeps
+        case .never(let reason): reason
+        }
     }
 
     // A schemaless table accepts fields it doesn't have yet.
@@ -115,7 +138,7 @@ import UniformTypeIdentifiers
         task = Task {
             do {
                 try await kind == .sql ? runStatements() : importRows()
-                phase = .finished("Imported \(plural(total, unit)).")
+                phase = .finished("\(kind == .sql ? "Executed" : "Imported") \(plural(total, unit.rawValue)).")
             } catch {
                 phase = .failed(message(for: error))
                 if !(error is CancellationError) { failure = message(for: error) }
@@ -131,6 +154,14 @@ import UniformTypeIdentifiers
 
     private var chosen: [(index: Int, name: String)] {
         mapping.enumerated().compactMap { index, name in name.map { (index, $0) } }
+    }
+
+    private var keeps: String {
+        kind == .sql ? "If the import fails, any changes already made will be kept." : "If the import fails, any rows already imported will be kept."
+    }
+
+    private func beyond(_ limit: Int) -> String {
+        "\(engine.name) does not support undoing more than \(limit.formatted()) rows. This file has \(total.formatted()). \(keeps)"
     }
 
     private func parse() {
@@ -202,7 +233,7 @@ import UniformTypeIdentifiers
     private func importRows() async throws {
         guard let source, case .object(_, let database, let schema, let name)? = table else { return }
         let chosen = chosen
-        let transaction = isAtomic && canBeAtomic ? UUID().uuidString : nil
+        let transaction = atomicity == .optional && isAtomic ? UUID().uuidString : nil
         func request(_ rows: [[String?]], finish: ImportRequest.Finish?) -> ImportRequest {
             ImportRequest(database: database, schema: schema, object: name, columns: chosen.map(\.name), rows: rows, transaction: transaction, finish: transaction == nil ? nil : finish)
         }
@@ -212,7 +243,8 @@ import UniformTypeIdentifiers
                 try Task.checkCancellation()
                 let end = min(start + Self.batch, source.rows.count)
                 let rows = source.rows[start..<end].map { row in chosen.map { row[$0.index] ?? (emptyIsNull || kind == .json ? nil : "") } }
-                _ = try await process.import(request(rows, finish: end == source.rows.count ? .commit : nil))
+                let imported = try await process.import(request(rows, finish: end == source.rows.count ? .commit : nil))
+                if let error = imported.error { throw ImportStopped(errorDescription: error, inserted: imported.inserted) }
                 completed = end
             }
         } catch {
@@ -223,7 +255,7 @@ import UniformTypeIdentifiers
 
     private func runStatements() async throws {
         let session = UUID().uuidString
-        let isAtomic = isAtomic && canBeAtomic
+        let isAtomic = isWhole
         func execute(_ statement: String) async throws {
             _ = try await process.execute(ExecuteRequest(database: ref.database, session: session, queryId: UUID().uuidString, statement: statement, limit: 1))
         }
@@ -246,19 +278,26 @@ import UniformTypeIdentifiers
     }
 
     private func message(for error: any Error) -> String {
-        let isUndone = isAtomic && canBeAtomic
-        let kept = isUndone || completed == 0 ? "Nothing was imported." : "The first \(plural(completed, unit)) stayed in."
-        if error is CancellationError { return "Cancelled. \(kept)" }
-        if kind == .sql { return "Statement \((completed + 1).formatted()): \(error.localizedDescription)\n\(kept)" }
-
-        // Drivers number rows within the batch they were sent.
-        var text = error.localizedDescription
-        if let match = text.firstMatch(of: #/^Rows? (\d+)(?:–(\d+))?/#), let first = Int(match.1) {
-            let last = match.2.flatMap { Int($0) }.map { "–\(($0 + completed).formatted())" } ?? ""
-            text.replaceSubrange(match.range, with: "\(last.isEmpty ? "Row" : "Rows") \((first + completed).formatted())\(last)")
-        }
-        return "\(text)\n\(kept)"
+        if error is CancellationError { return "The import was cancelled. \(ImportRemains.exactly(isWhole ? 0 : completed).note(unit))" }
+        let note = remains(after: error).note(unit)
+        guard kind == .sql else { return "\(ImportRemains.renumber(error.localizedDescription, by: completed))\n\(note)" }
+        return completed == total ? "\(error.localizedDescription)\n\(note)" : "Statement \((completed + 1).formatted()): \(error.localizedDescription)\n\(note)"
     }
+
+    private func remains(after error: any Error) -> ImportRemains {
+        let isCommitting = kind == .sql ? completed == total : completed + Self.batch >= total
+        if isWhole {
+            let isUnsure = (error as? ImportStopped).map { $0.inserted == nil } ?? (kind == .sql || error as? DriverError == .exited)
+            return isCommitting && isUnsure ? .allOrNothing : .exactly(0)
+        }
+        if let stopped = error as? ImportStopped { return stopped.inserted.map { .exactly(completed + $0) } ?? .atLeast(completed) }
+        return error as? DriverError == .exited || kind == .sql && limit == 0 ? .atLeast(completed) : .exactly(completed)
+    }
+}
+
+private struct ImportStopped: LocalizedError {
+    let errorDescription: String?
+    let inserted: Int?
 }
 
 struct ImportFailure: LocalizedError {

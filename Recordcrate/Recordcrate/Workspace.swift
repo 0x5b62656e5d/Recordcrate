@@ -156,6 +156,7 @@ struct Editing: Equatable {
     }
 
     @ObservationIgnored private var columns: [Node: [Catalog.Column]] = [:]
+    @ObservationIgnored private var importLimits: [UUID: Int] = [:]
     private var processes: [UUID: DriverProcess] = [:]
     private var tunnels: [UUID: SSHTunnel] = [:]
     @ObservationIgnored private let store = ConnectionStore()
@@ -301,6 +302,7 @@ struct Editing: Equatable {
         tunnels.removeValue(forKey: id)?.close()
 
         servers[id] = nil
+        importLimits[id] = nil
         databases[id] = nil
         schemas = schemas.filter { $0.key.connection != id }
         objects = objects.filter { $0.key.connection != id }
@@ -559,7 +561,7 @@ struct Editing: Equatable {
             let parents = schemas[root].map { $0.map { Node.schema(ref.connection, ref.database, $0) } } ?? [root]
             let tables = parents.flatMap { parent in (objects[parent] ?? []).filter { $0.kind == .table }.map { parent.object($0.name) } }
             do {
-                importing = try Import(url: url, ref: ref, table: table, tables: tables, engine: engine, connectionName: connection.name, process: process) { table in self.imported(table, into: root) }
+                importing = try Import(url: url, ref: ref, table: table, tables: tables, engine: engine, limit: importLimits[ref.connection], connectionName: connection.name, process: process) { table in self.imported(table, into: root) }
             } catch {
                 NSAlert(error: error).runModal()
             }
@@ -606,6 +608,7 @@ struct Editing: Equatable {
 
             let connected = try await process.connect(connection.connectParams(password: password, secrets: secrets(of: connection), tunnelPort: tunnelPort))
             servers[id] = connected.server
+            importLimits[id] = connected.importLimit
             if current == nil { current = DatabaseRef(connection: id, database: connected.database) }
             databases[id] = try await process.databases()
             loading.remove(node)

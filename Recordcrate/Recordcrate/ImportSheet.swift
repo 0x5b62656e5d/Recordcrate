@@ -134,9 +134,9 @@ struct ImportSheet: View {
 
     private var atomic: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Toggle("All or nothing", isOn: Binding { model.isAtomic && model.canBeAtomic } set: { model.isAtomic = $0 })
-                .disabled(!model.canBeAtomic || model.isRunning)
-            Text(model.atomicNote ?? (model.isAtomic ? "If anything fails, the whole import is undone." : "If something fails, what came before it stays in."))
+            Toggle("All or nothing", isOn: Binding { model.isWhole } set: { model.isAtomic = $0 })
+                .disabled(model.atomicity != .optional || model.isRunning)
+            Text(model.atomicNote)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .padding(.leading, 20)
@@ -151,7 +151,7 @@ struct ImportSheet: View {
             case .running:
                 ProgressView(value: Double(model.completed), total: Double(max(model.total, 1)))
                     .frame(width: 160)
-                Text("\(model.completed.formatted()) of \(plural(model.total, model.unit))")
+                Text("\(model.completed.formatted()) of \(plural(model.total, model.unit.rawValue))")
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
             case .finished(let message):
