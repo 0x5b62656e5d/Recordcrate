@@ -124,8 +124,8 @@ import RecordcrateKit
         engine.has(.comments) && (original?.options.comments ?? isNew)
     }
 
-    var types: [String] {
-        original?.options.types ?? engine.types
+    var typeGroups: [TypeGroup] {
+        TypeGroup.groups(original?.options.types ?? engine.types, builtIn: engine.types)
     }
 
     var defaults: [String] {

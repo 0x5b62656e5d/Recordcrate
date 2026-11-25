@@ -81,6 +81,7 @@ struct CommitField: View {
     let text: String
     var prompt = ""
     var suggestions: [String] = []
+    var groups: [TypeGroup] = []
     let commit: (String) -> Void
 
     @State private var draft = ""
@@ -97,12 +98,14 @@ struct CommitField: View {
                 .onChange(of: isFocused) { if !isFocused { save() } }
                 .onChange(of: text, initial: true) { draft = text }
                 .onDisappear(perform: save)
-            if !suggestions.isEmpty {
+            if !suggestions.isEmpty || !groups.isEmpty {
                 Menu {
-                    ForEach(suggestions, id: \.self) { suggestion in
-                        Button(suggestion) {
-                            draft = suggestion
-                            commit(suggestion)
+                    items(suggestions)
+                    ForEach(groups, id: \.kind) { group in
+                        if groups.count > 1 {
+                            Section(group.kind.rawValue) { items(group.types) }
+                        } else {
+                            items(group.types)
                         }
                     }
                 } label: {
@@ -112,6 +115,15 @@ struct CommitField: View {
                 .menuIndicator(.hidden)
                 .buttonStyle(.borderless)
                 .fixedSize()
+            }
+        }
+    }
+
+    private func items(_ suggestions: [String]) -> some View {
+        ForEach(suggestions, id: \.self) { suggestion in
+            Button(suggestion) {
+                draft = suggestion
+                commit(suggestion)
             }
         }
     }

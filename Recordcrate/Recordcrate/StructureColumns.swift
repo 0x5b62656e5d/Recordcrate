@@ -129,7 +129,7 @@ struct StructureColumns: View {
                     CommitField(text: column.name) { editor.renameColumn(row.id, to: $0) }
                 }
                 Labeled("Type") {
-                    CommitField(text: column.type, suggestions: editor.types) { type in
+                    CommitField(text: column.type, groups: editor.typeGroups) { type in
                         editor.update(\.columns, row.id, "Change Type") { $0.type = type }
                     }
                 }
