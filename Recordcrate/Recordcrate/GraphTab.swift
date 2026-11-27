@@ -152,11 +152,12 @@ struct GraphTabView: View {
                 Task { await tab.relayout(fit: true) }
             }) {
                 Text(tab.hasSchemas ? "Whole schema" : "Whole database").tag(GraphTab.Mode.whole)
-                if let focus = tab.focus { Text("Around \(focus.name)").tag(GraphTab.Mode.around) }
+                if let focus = tab.focus { Text("Around \(truncated(focus.name, to: 20))").tag(GraphTab.Mode.around) }
             }
             .pickerStyle(.segmented)
             .labelsHidden()
             .fixedSize()
+            .help(tab.focus.map { "Around \($0.name)" } ?? "")
 
             if tab.hasSchemas {
                 Picker("Schema", selection: Binding { tab.schema } set: { schema in
