@@ -54,6 +54,11 @@ const FIELDS_SQL: &str = "SELECT a.attname, format_type(a.atttypid, a.atttypmod)
     WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped AND NOT $hidden \
     ORDER BY a.attnum";
 
+const SERIALS_SQL: &str = "SELECT a.attname FROM pg_attribute a \
+    JOIN pg_depend d ON d.refobjid = a.attrelid AND d.refobjsubid = a.attnum AND d.deptype = 'a' \
+    JOIN pg_class s ON s.oid = d.objid AND s.relkind = 'S' \
+    WHERE a.attrelid = $1 ORDER BY a.attnum";
+
 const INDEXES_SQL: &str = "SELECT ic.relname, i.indisunique, i.indisprimary, \
     CASE am.amname WHEN 'prefix' THEN 'btree' WHEN 'inverted' THEN 'gin' ELSE am.amname::text END, \
     pg_get_expr(i.indpred, i.indrelid, true), \
@@ -128,6 +133,7 @@ pub struct Inspected {
     pub definition: Definition,
     pub generated: Vec<String>,
     pub identities: Vec<String>,
+    pub serials: Vec<String>,
 }
 
 pub async fn inspect(
@@ -376,6 +382,14 @@ pub async fn inspect(
         },
         generated,
         identities,
+        serials: match flavor {
+            Flavor::Postgres => query(client, SERIALS_SQL, oid)
+                .await?
+                .iter()
+                .map(|row| row.get(0))
+                .collect(),
+            Flavor::Cockroach => Vec::new(),
+        },
     })
 }
 

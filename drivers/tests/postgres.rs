@@ -3503,6 +3503,24 @@ async fn alter_rename_and_copy(server: Server) {
                 .unwrap();
             let page: Value = rows(&state, db, s, "full", "id").await;
             assert_eq!(page["rows"][2], json!(["3", "c", "6"]));
+
+            let serial: String = format!(
+                "CREATE TABLE \"{s}\".\"ser\" (id serial PRIMARY KEY, v text); INSERT INTO \"{s}\".\"ser\" (v) VALUES ('a'), ('b')"
+            );
+            execute(&state, db, None, &serial, 10).await.unwrap();
+            let copied: Value = alter(&state, db, s, "ser", json!([{ "op": "copy_table", "name": "ser_copy", "data": true }]), false)
+                .await
+                .unwrap();
+            assert_eq!(
+                copied["statements"][1],
+                json!(format!("CREATE SEQUENCE \"{s}\".\"ser_copy_id_seq\" OWNED BY \"{s}\".\"ser_copy\".\"id\""))
+            );
+            execute(&state, db, None, &format!("DROP TABLE \"{s}\".\"ser\""), 10).await.unwrap();
+            execute(&state, db, None, &format!("INSERT INTO \"{s}\".\"ser_copy\" (v) VALUES ('c')"), 10)
+                .await
+                .unwrap();
+            let page: Value = rows(&state, db, s, "ser_copy", "id").await;
+            assert_eq!(page["rows"][2], json!(["3", "c"]));
         }
 
         let read_only: State = State::default();

@@ -21,6 +21,7 @@ struct Model {
     copied: Vec<String>,
     foreign_keys: Vec<String>,
     identities: Vec<String>,
+    serials: Vec<String>,
     indexes: Vec<(String, Option<String>)>,
     methods: Vec<String>,
     primary: Option<String>,
@@ -50,6 +51,7 @@ pub fn plan(
             copied: Vec::new(),
             foreign_keys: Vec::new(),
             identities: Vec::new(),
+            serials: Vec::new(),
             indexes: Vec::new(),
             methods: Vec::new(),
             primary: None,
@@ -162,6 +164,7 @@ fn model(current: &Inspected) -> Model {
             .map(|key| key.name.clone())
             .collect(),
         identities: current.identities.clone(),
+        serials: current.serials.clone(),
         indexes: definition
             .indexes
             .iter()
@@ -438,6 +441,25 @@ fn step(model: &mut Model, names: &Names, change: &Edit) -> Result<Vec<String>, 
                 "CREATE TABLE {} (LIKE {} INCLUDING ALL)",
                 copy, table
             ));
+            for serial in &model.serials {
+                let sequence: String = format!(
+                    "{}.{}",
+                    quote(names.schema),
+                    quote(&format!("{}_{}_seq", name, serial))
+                );
+                sql.push(format!(
+                    "CREATE SEQUENCE {} OWNED BY {}.{}",
+                    sequence,
+                    copy,
+                    quote(serial)
+                ));
+                sql.push(format!(
+                    "ALTER TABLE {} ALTER COLUMN {} SET DEFAULT nextval({})",
+                    copy,
+                    quote(serial),
+                    string_literal(&sequence)
+                ));
+            }
             if change.data {
                 let copied: String = columns(&model.copied);
                 sql.push(format!(
@@ -445,7 +467,7 @@ fn step(model: &mut Model, names: &Names, change: &Edit) -> Result<Vec<String>, 
                     copy, copied, copied, table
                 ));
                 if names.flavor == Flavor::Postgres {
-                    for identity in &model.identities {
+                    for identity in model.identities.iter().chain(&model.serials) {
                         sql.push(format!(
                             "SELECT setval(pg_get_serial_sequence({}, {}), max({})) FROM {}",
                             string_literal(&copy),
