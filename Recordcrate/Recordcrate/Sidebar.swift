@@ -318,6 +318,10 @@ private struct DoubleClickToggle: ViewModifier {
             .simultaneousGesture(TapGesture(count: 2).onEnded {
                 workspace.setExpanded(node, !workspace.expanded.contains(node))
             })
+            // The tap gestures keep the click from reaching the list, so a single click selects here.
+            .simultaneousGesture(TapGesture().onEnded {
+                workspace.selection = node
+            })
     }
 }
 
