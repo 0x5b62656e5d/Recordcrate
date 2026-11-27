@@ -1,5 +1,6 @@
 use super::{ID, Session, sample, values};
 use crate::Error;
+use crate::engines::reconnect;
 use crate::engines::structure::label;
 use crate::engines::{Applied, required};
 use crate::params::{Apply, Change};
@@ -47,7 +48,11 @@ pub async fn apply(session: &Session, params: &Apply) -> Result<Applied, Error> 
     let mut applied: Vec<usize> = Vec::new();
     for (index, operation) in operations.iter().enumerate() {
         if let Err(err) = run(&collection, operation, &mut client).await {
-            let message: String = format!("Change {}: {}", index + 1, super::clean(err));
+            let err: Error = super::clean(err);
+            if reconnect::is_lost(&err) && (session.transactions || applied.is_empty()) {
+                return Err(err);
+            }
+            let message: String = format!("Change {}: {}", index + 1, err);
             if session.transactions || applied.is_empty() {
                 return Err(message.into());
             }

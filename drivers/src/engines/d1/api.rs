@@ -1,8 +1,10 @@
 use crate::Error;
+use crate::engines::reconnect::{self, Build, KEEPALIVE_IDLE, Pool};
 use crate::engines::{TlsMode, tls, transport};
 use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use rusqlite::types::Value;
+use rustls::ClientConfig;
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 use std::fmt::{Display, Formatter};
@@ -16,7 +18,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub struct Api {
     base: String,
-    client: Client,
+    client: Pool,
     token: String,
 }
 
@@ -73,23 +75,27 @@ struct Table {
 
 impl Api {
     pub fn new(account: &str, token: &str) -> Result<Api, Error> {
-        let client: Client = Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
-            .tls_backend_preconfigured(tls::config(TlsMode::VerifyFull, &None)?)
-            .build()
-            .map_err(transport)?;
+        let secure: ClientConfig = tls::config(TlsMode::VerifyFull, &None)?;
+        let build: Build = Box::new(move || {
+            Client::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
+                .timeout(REQUEST_TIMEOUT)
+                .tcp_keepalive(KEEPALIVE_IDLE)
+                .tls_backend_preconfigured(secure.clone())
+                .build()
+                .map_err(transport)
+        });
 
         Ok(Api {
             base: format!("{}/{}/d1/database", ENDPOINT, account),
-            client,
+            client: Pool::new(build)?,
             token: token.to_string(),
         })
     }
 
     pub async fn databases(&self) -> Result<Vec<Database>, Error> {
         let url: String = format!("{}?per_page={}", self.base, PER_PAGE);
-        let result: Json = self.send(self.client.get(url)).await?;
+        let result: Json = self.send(self.client.current().get(url)).await?;
 
         Ok(serde_json::from_value(result)?)
     }
@@ -110,6 +116,7 @@ impl Api {
         let body: Vec<u8> = serde_json::to_vec(&json!({ "batch": batch }))?;
         let request: RequestBuilder = self
             .client
+            .current()
             .post(format!("{}/{}/raw", self.base, uuid))
             .header(CONTENT_TYPE, "application/json")
             .body(body);
@@ -133,15 +140,19 @@ impl Api {
     async fn send(&self, request: RequestBuilder) -> Result<Json, Error> {
         let request: RequestBuilder = request.bearer_auth(&self.token);
         let retry: Option<RequestBuilder> = request.try_clone();
-        let mut response: Response = request.send().await.map_err(transport)?;
+        let mut response: Response = request.send().await.map_err(reconnect::sending)?;
         if let (StatusCode::TOO_MANY_REQUESTS, Some(retry)) = (response.status(), retry) {
             log::warn!("Cloudflare rate limited a request, retrying once");
             tokio::time::sleep(wait(&response)).await;
-            response = retry.send().await.map_err(transport)?;
+            response = retry.send().await.map_err(reconnect::sending)?;
         }
 
         let status: StatusCode = response.status();
-        let body: Vec<u8> = response.bytes().await.map_err(transport)?.to_vec();
+        let body: Vec<u8> = response
+            .bytes()
+            .await
+            .map_err(|err| reconnect::lost(transport(err)))?
+            .to_vec();
         let envelope: Envelope = match serde_json::from_slice(&body) {
             Ok(envelope) => envelope,
             Err(_) => return Err(format!("Cloudflare answered HTTP {}", status).into()),

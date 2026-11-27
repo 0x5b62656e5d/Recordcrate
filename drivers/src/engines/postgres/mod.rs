@@ -12,6 +12,9 @@ use crate::engines::graph::Diagram;
 use crate::engines::import::{ENDED, Imported, Transactions};
 use crate::engines::plan::Explanation;
 use crate::engines::queries::Queries;
+use crate::engines::reconnect::{
+    self, CHECK_TIMEOUT, Idle, KEEPALIVE_IDLE, KEEPALIVE_INTERVAL, KEEPALIVE_RETRIES, LOST_SESSION,
+};
 use crate::engines::results::{Rest, Results};
 use crate::engines::structure::{Altered, Definition};
 use crate::engines::{
@@ -25,6 +28,7 @@ use crate::params::{
 use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::error::Error as _;
+use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -159,6 +163,7 @@ pub struct Session {
 
 pub struct Link {
     pub client: Client,
+    pub idle: Idle,
     pub turn: Mutex<()>,
 }
 
@@ -211,6 +216,9 @@ impl Session {
             .user(required(&params.user, "user")?)
             .ssl_mode(tls::ssl_mode(mode))
             .connect_timeout(CONNECT_TIMEOUT)
+            .keepalives_idle(KEEPALIVE_IDLE)
+            .keepalives_interval(KEEPALIVE_INTERVAL)
+            .keepalives_retries(KEEPALIVE_RETRIES)
             .application_name(APPLICATION_NAME);
         if let Some(password) = params.password.as_deref() {
             config.password(password);
@@ -247,6 +255,7 @@ impl Session {
 
         let link: Link = Link {
             client,
+            idle: Idle::default(),
             turn: Mutex::new(()),
         };
         let links: HashMap<Key, Arc<Link>> =
@@ -354,7 +363,7 @@ impl Session {
             Err(err) => {
                 let hint: String = hint(client, &err).await;
 
-                return Err(format!("{}{}", db_error(err), hint).into());
+                return Err(hinted(db_error(err), hint));
             }
         };
         let next_page: Option<String> = if rows.len() > params.limit as usize {
@@ -655,7 +664,7 @@ impl Session {
         };
         let hint: String = hint(client, &failure).await;
 
-        Err(format!("{}{}", statement_error(failure), hint).into())
+        Err(hinted(statement_error(failure), hint))
     }
 
     async fn transaction(&self, id: &str, params: &Import) -> Result<Option<Arc<Link>>, Error> {
@@ -666,12 +675,7 @@ impl Session {
             None => {}
         }
 
-        let mut config: Config = self.config.clone();
-        config.dbname(&params.database);
-        let link: Arc<Link> = Arc::new(Link {
-            client: self::open(&config, &self.connector, self.read_only).await?,
-            turn: Mutex::new(()),
-        });
+        let link: Arc<Link> = Arc::new(self.connection(&params.database).await?);
         link.client
             .batch_execute(self.flavor.begin_import())
             .await
@@ -687,7 +691,7 @@ impl Session {
         if let Err(err) = client.prepare(&params.statement).await {
             let hint: String = hint(client, &err).await;
 
-            return Err(format!("{}{}", statement_error(err), hint).into());
+            return Err(hinted(statement_error(err), hint));
         }
         self.queries
             .start(&params.query_id, client.cancel_token())?;
@@ -772,31 +776,98 @@ impl Session {
         Ok((outcome, unread))
     }
 
+    pub async fn reconnect(
+        &self,
+        database: Option<&str>,
+        session: Option<&str>,
+    ) -> Result<(), Error> {
+        let database: &str = database.unwrap_or(&self.database);
+        let link: Arc<Link> = Arc::new(self.connection(database).await?);
+        let key: Key = (database.to_string(), session.map(str::to_string));
+        self.links.lock().await.insert(key, link);
+        match session {
+            Some(session) => log::info!("Reconnected session {} to database {}", session, database),
+            None => log::info!("Reconnected to database {}", database),
+        }
+
+        Ok(())
+    }
+
     async fn link(&self, database: &str, session: Option<&str>) -> Result<Arc<Link>, Error> {
         let key: Key = (database.to_string(), session.map(str::to_string));
         let mut links = self.links.lock().await;
-        match links.get(&key) {
-            Some(link) if !link.client.is_closed() => return Ok(Arc::clone(link)),
-            _ => {}
+        let held: Option<Arc<Link>> = links.get(&key).map(Arc::clone);
+        if let Some(link) = &held
+            && alive(link).await
+        {
+            link.idle.touch();
+
+            return Ok(Arc::clone(link));
         }
 
-        let mut config: Config = self.config.clone();
-        config.dbname(database);
-        let link: Arc<Link> = Arc::new(Link {
-            client: open(&config, &self.connector, self.read_only).await?,
-            turn: Mutex::new(()),
-        });
+        let link: Arc<Link> = Arc::new(self.connection(database).await?);
         links.insert(key, Arc::clone(&link));
-        match session {
-            Some(session) => log::info!(
+        match (session, held.is_some()) {
+            (Some(session), true) => {
+                log::info!(
+                    "Reconnected session {} to database {} after its connection died",
+                    session,
+                    database
+                );
+
+                return Err(LOST_SESSION.into());
+            }
+            (Some(session), false) => log::info!(
                 "Opened connection to database {} for session {}",
                 database,
                 session
             ),
-            None => log::info!("Opened connection to database {}", database),
+            (None, true) => log::info!(
+                "Reconnected to database {} after its connection died",
+                database
+            ),
+            (None, false) => log::info!("Opened connection to database {}", database),
         }
 
         Ok(link)
+    }
+
+    async fn connection(&self, database: &str) -> Result<Link, Error> {
+        let mut config: Config = self.config.clone();
+        config.dbname(database);
+
+        Ok(Link {
+            client: open(&config, &self.connector, self.read_only).await?,
+            idle: Idle::default(),
+            turn: Mutex::new(()),
+        })
+    }
+}
+
+async fn alive(link: &Link) -> bool {
+    if link.client.is_closed() {
+        return false;
+    }
+    if !link.idle.is_stale() {
+        return true;
+    }
+    let _turn: MutexGuard<'_, ()> = match link.turn.try_lock() {
+        Ok(turn) => turn,
+        Err(_) => return true,
+    };
+
+    match tokio::time::timeout(CHECK_TIMEOUT, link.client.simple_query("SELECT 1")).await {
+        Ok(Ok(_)) => true,
+        Ok(Err(err)) => {
+            log::info!("An idle connection failed its check: {}", err);
+
+            false
+        }
+        Err(_) => {
+            log::info!("An idle connection didn't answer its check");
+
+            false
+        }
     }
 }
 
@@ -865,7 +936,10 @@ async fn open(
     connector: &tls::Connector,
     read_only: bool,
 ) -> Result<Client, Error> {
-    let (client, connection) = config.connect(connector.clone()).await.map_err(db_error)?;
+    let (client, connection) = config
+        .connect(connector.clone())
+        .await
+        .map_err(|err| reconnect::plain(db_error(err)))?;
     tokio::spawn(async move {
         match connection.await {
             Ok(()) => log::debug!("Postgres connection closed"),
@@ -877,7 +951,10 @@ async fn open(
     } else {
         "SET bytea_output = 'hex'"
     };
-    client.batch_execute(setup).await.map_err(db_error)?;
+    client
+        .batch_execute(setup)
+        .await
+        .map_err(|err| reconnect::plain(db_error(err)))?;
 
     Ok(client)
 }
@@ -950,7 +1027,8 @@ async fn write(client: &Client, writes: &[Write]) -> Result<u64, Error> {
                 Ok(statement) => client.execute(&statement, &values).await,
                 Err(err) => Err(err),
             };
-        let count: u64 = count.map_err(|err| format!("Change {}: {}", number, db_error(err)))?;
+        let count: u64 = count
+            .map_err(|err| reconnect::labelled(format!("Change {}", number), db_error(err)))?;
         if write.checked && count != 1 {
             return Err(format!("Change {} matched {} rows", number, count).into());
         }
@@ -1192,10 +1270,18 @@ async fn hint(client: &Client, err: &tokio_postgres::Error) -> String {
     )
 }
 
+fn hinted(err: Error, hint: String) -> Error {
+    if hint.is_empty() {
+        return err;
+    }
+
+    format!("{}{}", err, hint).into()
+}
+
 fn statement_error(err: tokio_postgres::Error) -> Error {
     let db: &DbError = match err.as_db_error() {
-        Some(db) => db,
-        None => return db_error(err),
+        Some(db) if !ends_connection(db) => db,
+        _ => return db_error(err),
     };
 
     match db.position() {
@@ -1208,11 +1294,28 @@ fn statement_error(err: tokio_postgres::Error) -> Error {
 
 fn db_error(err: tokio_postgres::Error) -> Error {
     if let Some(db) = err.as_db_error() {
+        if ends_connection(db) {
+            return reconnect::lost(db.message());
+        }
+
         return db.message().into();
     }
 
-    match err.source() {
-        Some(source) => format!("{}: {}", err, source).into(),
-        None => err.to_string().into(),
+    let message: String = match err.source() {
+        Some(source) => format!("{}: {}", err, source),
+        None => err.to_string(),
+    };
+    let broken: bool =
+        err.is_closed() || err.source().is_some_and(|source| source.is::<io::Error>());
+    if broken {
+        return reconnect::lost(message);
     }
+
+    message.into()
+}
+
+fn ends_connection(db: &DbError) -> bool {
+    let code: &str = db.code().code();
+
+    matches!(db.severity(), "FATAL" | "PANIC") || code.starts_with("57P") || code.starts_with("08")
 }

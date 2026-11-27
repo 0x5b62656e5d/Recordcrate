@@ -7,6 +7,7 @@ use crate::Error;
 use crate::engines::dynamodb::values::Item;
 use crate::engines::import::Imported;
 use crate::engines::queries::{CANCELLED, Queries};
+use crate::engines::reconnect;
 use crate::engines::results::{Rest, Results};
 use crate::engines::structure::{Altered, Definition, Kind, Token, tokens};
 use crate::engines::{
@@ -16,14 +17,16 @@ use crate::engines::{
 use crate::params::{Alter, Apply, Browse, Connect, Execute, Import, Structure};
 use aws_config::timeout::TimeoutConfig;
 use aws_config::{BehaviorVersion, ConfigLoader, SdkConfig};
-use aws_sdk_dynamodb::Client;
+use aws_sdk_dynamodb::config::retry::RetryConfig;
 use aws_sdk_dynamodb::config::{Credentials, Region};
 use aws_sdk_dynamodb::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_dynamodb::operation::describe_table::DescribeTableOutput;
 use aws_sdk_dynamodb::operation::execute_statement::ExecuteStatementOutput;
+use aws_sdk_dynamodb::operation::execute_statement::builders::ExecuteStatementFluentBuilder;
 use aws_sdk_dynamodb::operation::list_tables::ListTablesOutput;
 use aws_sdk_dynamodb::operation::scan::ScanOutput;
 use aws_sdk_dynamodb::types::{KeySchemaElement, KeyType, TableDescription};
+use aws_sdk_dynamodb::{Client, Config};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -312,15 +315,24 @@ impl Session {
     ) -> Result<(Outcome, Option<Tail>), Error> {
         let mut items: Vec<Item> = Vec::new();
         let mut token: Option<String> = None;
+        let reads: bool = keyword(statement) == "SELECT";
         loop {
-            let output: ExecuteStatementOutput = self
+            let request: ExecuteStatementFluentBuilder = self
                 .client
                 .execute_statement()
                 .statement(statement)
-                .set_next_token(token)
-                .send()
-                .await
-                .map_err(clean)?;
+                .set_next_token(token);
+            let sent: Result<ExecuteStatementOutput, Error> = if reads {
+                request.send().await.map_err(clean)
+            } else {
+                request
+                    .customize()
+                    .config_override(Config::builder().retry_config(RetryConfig::disabled()))
+                    .send()
+                    .await
+                    .map_err(clean)
+            };
+            let output: ExecuteStatementOutput = sent?;
             items.extend(output.items.unwrap_or_default());
             token = output.next_token;
             if token.is_none() || items.len() >= limit {
@@ -552,6 +564,10 @@ where
         return code.to_string().into();
     }
 
+    let broken: bool = matches!(
+        err,
+        SdkError::DispatchFailure(_) | SdkError::ResponseError(_) | SdkError::TimeoutError(_)
+    );
     let mut message: String = err.to_string();
     let mut source: Option<&dyn std::error::Error> = std::error::Error::source(&err);
     while let Some(cause) = source {
@@ -561,6 +577,9 @@ where
             message.push_str(&text);
         }
         source = cause.source();
+    }
+    if broken {
+        return reconnect::lost(message);
     }
 
     message.into()

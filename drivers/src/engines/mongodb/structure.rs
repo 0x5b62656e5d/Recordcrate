@@ -2,6 +2,7 @@ use super::apply::target;
 use super::execute::create_index;
 use super::{ID, Session, TYPES, info, is_view, literal, sample, values};
 use crate::Error;
+use crate::engines::reconnect;
 use crate::engines::structure::{
     Altered, Definition, Field, Index, Options, Size, alone, label, named, need,
 };
@@ -139,7 +140,11 @@ pub async fn alter(session: &Session, params: &Alter) -> Result<Altered, Error> 
     let mut applied: Vec<usize> = Vec::new();
     for step in &steps {
         if let Err(err) = run(&database, &admin, object, &step.edit).await {
-            let message: String = format!("Change {}: {}", step.change, super::clean(err));
+            let err: Error = super::clean(err);
+            if reconnect::is_lost(&err) && applied.is_empty() {
+                return Err(err);
+            }
+            let message: String = format!("Change {}: {}", step.change, err);
             if applied.is_empty() {
                 return Err(message.into());
             }

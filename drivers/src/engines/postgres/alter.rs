@@ -1,6 +1,7 @@
 use super::structure::Inspected;
 use super::{Flavor, db_error};
 use crate::Error;
+use crate::engines::reconnect;
 use crate::engines::structure::{
     self, Check, Definition, Field, ForeignKey, Index, action, check_type, columns, existing,
     filled, given, label, list, named, need, numbered, unused,
@@ -88,7 +89,10 @@ pub async fn run(client: &Client, flavor: Flavor, steps: &[Step]) -> Result<(), 
                 log::warn!("Could not roll back structure changes: {}", rollback);
             }
 
-            return Err(format!("Change {}: {}", step.change, db_error(err)).into());
+            return Err(reconnect::labelled(
+                format!("Change {}", step.change),
+                db_error(err),
+            ));
         }
     }
     client.batch_execute("COMMIT").await.map_err(db_error)?;
@@ -100,8 +104,12 @@ async fn run_each(client: &Client, steps: &[Step]) -> Result<(), Error> {
     let mut applied: Vec<usize> = Vec::new();
     for step in steps {
         if let Err(err) = client.batch_execute(&step.sql).await {
+            let err: Error = db_error(err);
+            if reconnect::is_lost(&err) {
+                return Err(err);
+            }
             applied.retain(|number| *number != step.change);
-            let message: String = format!("Change {}: {}", step.change, db_error(err));
+            let message: String = format!("Change {}: {}", step.change, err);
             if applied.is_empty() {
                 return Err(message.into());
             }

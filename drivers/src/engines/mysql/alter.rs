@@ -1,6 +1,7 @@
 use super::structure::{ACTIONS, Attributes, Inspected};
 use super::{db_error, quote, text_literal};
 use crate::Error;
+use crate::engines::reconnect;
 use crate::engines::structure::{
     self, Check, Definition, Field, ForeignKey, Index, existing, filled, given, label, list, named,
     need, numbered, unused,
@@ -99,7 +100,11 @@ pub async fn run(conn: &mut Conn, steps: &[Step]) -> Result<(), Error> {
             conn.query_drop(step.sql.as_str()).await
         };
         if let Err(err) = outcome {
-            let message: String = format!("{}: {}", label(&step.changes), db_error(err));
+            let err: Error = db_error(err);
+            if reconnect::is_lost(&err) {
+                return Err(err);
+            }
+            let message: String = format!("{}: {}", label(&step.changes), err);
             if applied.is_empty() {
                 return Err(message.into());
             }

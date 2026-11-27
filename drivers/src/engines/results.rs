@@ -49,6 +49,10 @@ impl<T: Rest> Results<T> {
         self.lock().contains_key(id)
     }
 
+    pub fn session(&self, id: &str) -> Option<String> {
+        self.lock().get(id).and_then(|held| held.session.clone())
+    }
+
     pub async fn fetch(&self, id: &str, limit: usize) -> Result<Batch, Error> {
         let held: Arc<Held<T>> = self.lock().get(id).cloned().ok_or(CLOSED)?;
         let mut slot: tokio::sync::MutexGuard<'_, Option<T>> = held.rest.lock().await;

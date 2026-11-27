@@ -19,7 +19,7 @@ pub async fn explain(
             database: &params.database,
             parameters: &[],
             query_id: &params.query_id,
-            session: slot.map(|slot| slot.id.as_str()),
+            session: slot,
             sql: &sql,
         })
         .await?;

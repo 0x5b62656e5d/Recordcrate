@@ -5,6 +5,7 @@ use crate::engines::changes::Write;
 use crate::engines::graph::Diagram;
 use crate::engines::import::{Batches, Imported, Partial};
 use crate::engines::plan::Explanation;
+use crate::engines::reconnect;
 use crate::engines::sqlite::alter::{self, Batch};
 use crate::engines::sqlite::explain::{self, Line};
 use crate::engines::sqlite::import::Target;
@@ -417,6 +418,15 @@ impl Session {
         }
     }
 
+    pub async fn reconnect(&self, session: Option<&str>) {
+        let session: &str = match session {
+            Some(session) => session,
+            None => return,
+        };
+        self.sessions.lock().await.remove(session);
+        log::info!("Session {} will start on a new stream", session);
+    }
+
     async fn statement(&self, session: &Option<String>, sql: &str) -> Result<Answer, Error> {
         let guarded: bool = self.guard == Guard::QueryOnly;
         let mut requests: Vec<Request> = Vec::new();
@@ -521,7 +531,9 @@ impl Session {
         let mut replies: Vec<Result<Reply, Error>> = match outcome {
             Ok(replies) => replies,
             Err(err) => {
-                *stream = Stream::default();
+                if reconnect::was_sent(&err) {
+                    *stream = Stream::default();
+                }
 
                 return Err(err);
             }

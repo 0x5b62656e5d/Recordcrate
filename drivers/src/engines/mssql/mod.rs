@@ -13,6 +13,7 @@ use crate::engines::graph::Diagram;
 use crate::engines::import::{ENDED, Imported, Transactions};
 use crate::engines::plan::Explanation;
 use crate::engines::queries::Queries;
+use crate::engines::reconnect::{self, CHECK_TIMEOUT, Idle, LOST_SESSION};
 use crate::engines::results::Results;
 use crate::engines::structure::{Altered, Definition, Token, closing, tokens};
 use crate::engines::{
@@ -162,6 +163,7 @@ pub struct Session {
 pub struct Link {
     pub broken: AtomicBool,
     pub client: Mutex<Connection>,
+    pub idle: Idle,
 }
 
 pub struct Info {
@@ -214,6 +216,7 @@ impl Session {
         let link: Link = Link {
             broken: AtomicBool::new(false),
             client: Mutex::new(client),
+            idle: Idle::default(),
         };
         let session: Session = Session {
             database: database.clone(),
@@ -595,11 +598,21 @@ impl Session {
         let link: Arc<Link> = Arc::new(Link {
             broken: AtomicBool::new(false),
             client: Mutex::new(client),
+            idle: Idle::default(),
         });
         open.insert(id.to_string(), Arc::clone(&link));
         log::info!("Opened import transaction {}", id);
 
         Ok(Some(link))
+    }
+
+    pub async fn forget_broken(&self) {
+        let mut links = self.links.lock().await;
+        let before: usize = links.len();
+        links.retain(|_, link| !link.broken.load(Ordering::SeqCst));
+        if links.len() < before {
+            log::info!("Closed a connection that a released result left unusable");
+        }
     }
 
     async fn forget(&self, link: &Arc<Link>) {
@@ -608,29 +621,68 @@ impl Session {
         log::info!("Closed a connection that can't be reused");
     }
 
+    pub async fn reconnect(
+        &self,
+        database: Option<&str>,
+        session: Option<&str>,
+    ) -> Result<(), Error> {
+        let database: &str = database.unwrap_or(&self.database);
+        let link: Arc<Link> = Arc::new(self.connection(database).await?);
+        let key: Key = (database.to_string(), session.map(str::to_string));
+        self.links.lock().await.insert(key, link);
+        match session {
+            Some(session) => log::info!("Reconnected session {} to database {}", session, database),
+            None => log::info!("Reconnected to database {}", database),
+        }
+
+        Ok(())
+    }
+
     pub async fn link(&self, database: &str, session: Option<&str>) -> Result<Arc<Link>, Error> {
         let key: Key = (database.to_string(), session.map(str::to_string));
         let mut links = self.links.lock().await;
-        match links.get(&key) {
-            Some(link) if !link.broken.load(Ordering::SeqCst) => return Ok(Arc::clone(link)),
-            _ => {}
+        let held: Option<Arc<Link>> = links.get(&key).map(Arc::clone);
+        if let Some(link) = &held
+            && alive(link).await
+        {
+            link.idle.touch();
+
+            return Ok(Arc::clone(link));
         }
 
-        let link: Arc<Link> = Arc::new(Link {
-            broken: AtomicBool::new(false),
-            client: Mutex::new(open(&self.settings, database).await?),
-        });
+        let link: Arc<Link> = Arc::new(self.connection(database).await?);
         links.insert(key, Arc::clone(&link));
-        match session {
-            Some(session) => log::info!(
+        match (session, held.is_some()) {
+            (Some(session), true) => {
+                log::info!(
+                    "Reconnected session {} to database {} after its connection died",
+                    session,
+                    database
+                );
+
+                return Err(LOST_SESSION.into());
+            }
+            (Some(session), false) => log::info!(
                 "Opened connection to database {} for session {}",
                 database,
                 session
             ),
-            None => log::info!("Opened connection to database {}", database),
+            (None, true) => log::info!(
+                "Reconnected to database {} after its connection died",
+                database
+            ),
+            (None, false) => log::info!("Opened connection to database {}", database),
         }
 
         Ok(link)
+    }
+
+    async fn connection(&self, database: &str) -> Result<Link, Error> {
+        Ok(Link {
+            broken: AtomicBool::new(false),
+            client: Mutex::new(open(&self.settings, database).await?),
+            idle: Idle::default(),
+        })
     }
 }
 
@@ -646,9 +698,39 @@ impl Link {
         }
 
         outcome.map_err(|err| match err.downcast::<tiberius::error::Error>() {
+            Ok(err) if matches!(*err, tiberius::error::Error::Io { .. }) => {
+                reconnect::lost(describe_error(*err))
+            }
             Ok(err) => describe_error(*err).into(),
             Err(err) => err,
         })
+    }
+}
+
+async fn alive(link: &Link) -> bool {
+    if link.broken.load(Ordering::SeqCst) {
+        return false;
+    }
+    if !link.idle.is_stale() {
+        return true;
+    }
+    let mut client: MutexGuard<'_, Connection> = match link.client.try_lock() {
+        Ok(client) => client,
+        Err(_) => return true,
+    };
+
+    match tokio::time::timeout(CHECK_TIMEOUT, fetch(&mut client, "SELECT 1", &[])).await {
+        Ok(Ok(_)) => true,
+        Ok(Err(err)) => {
+            log::info!("An idle connection failed its check: {}", err);
+
+            false
+        }
+        Err(_) => {
+            log::info!("An idle connection didn't answer its check");
+
+            false
+        }
     }
 }
 
@@ -670,6 +752,7 @@ async fn open(settings: &Settings, database: &str) -> Result<Connection, Error> 
         Err(_) => return Err(format!("Timed out connecting to {}", address).into()),
     };
     tcp.set_nodelay(true)?;
+    reconnect::keepalive(&tcp)?;
 
     Client::connect(config, tcp.compat_write())
         .await

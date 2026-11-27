@@ -30,18 +30,18 @@ pub struct Tls {
     pub server_name: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Schemas {
     pub database: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Objects {
     pub database: String,
     pub schema: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Source {
     pub database: String,
     pub kind: String,
@@ -50,7 +50,7 @@ pub struct Source {
     pub signature: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Browse {
     pub database: String,
     pub filter: Option<String>,
@@ -61,13 +61,13 @@ pub struct Browse {
     pub sort: Option<Vec<Sort>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Sort {
     pub column: String,
     pub descending: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Apply {
     pub changes: Vec<Change>,
     pub database: String,
@@ -77,7 +77,7 @@ pub struct Apply {
     pub schema: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Change {
     #[serde(default)]
     pub defaults: Vec<String>,
@@ -87,7 +87,7 @@ pub struct Change {
     pub values: HashMap<String, Option<String>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Execute {
     pub database: String,
     #[serde(default)]
@@ -109,7 +109,7 @@ pub struct CloseResult {
     pub query_id: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Explain {
     #[serde(default)]
     pub analyze: bool,
@@ -119,7 +119,7 @@ pub struct Explain {
     pub statement: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Import {
     pub columns: Vec<String>,
     pub database: String,
@@ -147,20 +147,20 @@ pub struct EndSession {
     pub session: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Structure {
     pub database: String,
     pub object: Option<String>,
     pub schema: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Graph {
     pub database: String,
     pub schema: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Alter {
     pub changes: Vec<Edit>,
     pub database: String,
@@ -170,7 +170,7 @@ pub struct Alter {
     pub schema: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Edit {
     pub check: Option<Check>,
     pub column: Option<Field>,

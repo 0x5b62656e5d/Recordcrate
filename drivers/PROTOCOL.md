@@ -17,6 +17,32 @@ Errors use JSON-RPC error objects:
 | -32601 | Unknown method |
 | -32000 | Anything else; `message` is shown to the user as is |
 
+## Lost connections
+
+Connections die under the driver when the Mac sleeps, the network changes, the server restarts or a proxy closes an idle connection. The driver reconnects with the parameters `connect` was given (TLS, credentials, options, database) and logs every reconnect at info.
+
+- Sockets send TCP keepalive probes (after 30 seconds of silence, every 10 seconds, 3 times) where the client library allows it, so a dead server is noticed even while a statement runs. There is no time limit on a statement, so a long one isn't cut off; `cancel` still stops it.
+- A connection that sat idle for more than 60 seconds, measured by the wall clock so that time asleep counts, gets a cheap check with a 5-second limit before it is used again, and is replaced if the check fails. A connection holding a result kept for `fetch` is never checked: the session's next request releases the result before its connection is checked. HTTP engines open new connections after such an idle spell instead of reusing pooled ones.
+- A request outside a session that only reads (`databases`, `schemas`, `objects`, `browse`, `structure`, `definition`, `graph`, an `apply` or `alter` preview, `explain` without `analyze`, and an `execute` or analyzed `explain` that is provably read-only) and fails because the connection died, rather than because the server answered with an error, reconnects and runs once more. If that fails too, its error is returned.
+- A write (`apply`, `alter` that isn't a preview, including `rename_table` and `copy_table`, `import`, and an `execute` or analyzed `explain` that isn't provably read-only) never runs twice. When the connection died after the write was sent, it fails with `"The connection to the server was lost. It has been reopened; the change may or may not have been saved."` When it provably never reached the server, because the connection was found dead before anything was sent or an HTTP engine couldn't connect, it runs on the new connection.
+- A statement is provably read-only when it is one statement that starts with `SELECT`, `SHOW`, `VALUES`, `TABLE`, `DESCRIBE` or `DESC` and contains none of the words `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `INTO`, `CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `GRANT`, `REVOKE`, `CALL`, `DO`, `EXEC`, `EXECUTE`, `NEXTVAL` or `SETVAL`, not even inside a string. Functions it calls are trusted not to write. MongoDB uses the list of reads it allows on a read-only connection, and Redis the server's own command flags.
+- In a session, when the session's connection died, the driver reconnects the session and fails that one request with `"The connection to the server was lost and has been reopened. This tab's transaction, temporary tables and session settings are gone. Run the statement again."` It never runs the statement again by itself. The session's next statement runs on the new connection.
+- `fetch` never runs again, since a kept result lives on the server and a new connection doesn't have it. When a result kept on a session's connection loses that connection, as on PostgreSQL, CockroachDB, MySQL, MariaDB and Microsoft SQL Server, `fetch` fails with the session message above, and the session's next statement runs on a new connection. Any other kept result that loses its connection fails with `"This result is closed. Run the statement again."`
+- When reconnecting fails as well, a read returns the reconnect's error, a session request fails with `"The connection to the server was lost and couldn't be reopened: …"`, and a write with `"The connection to the server was lost and couldn't be reopened (…); the change may or may not have been saved."` The next request tries again.
+- `import` keeps its own way of reporting rows that may have stayed, such as `{ "inserted": null, "error": … }` for a connection lost while committing.
+
+MySQL and MariaDB also count a connection the server closed for inactivity, killed, or lost to a shutdown as lost. PostgreSQL and CockroachDB count a fatal error, an administrator shutdown and a connection exception the same way.
+
+ClickHouse and Turso keep a session's state on the server rather than in a connection, so a session survives a dropped connection while nothing is running. When a request in flight is cut off, its reply is lost and with it the session's outcome or Hrana baton, so the session rule applies and the next statement starts a new server session. ClickHouse checks that the server still has the session, so a session lost to a server restart, or expired after an hour without a request, fails with the session message too. A ClickHouse read that runs again replaces the abandoned run of the same `query_id`.
+
+Redis replaces a connection that dropped or didn't answer within 30 seconds; a command that timed out counts as a lost connection.
+
+MongoDB's client library reconnects by itself and retries a read once; a write that lost its connection fails with the message above. A connection that died silently is noticed by its server monitor, within about 25 seconds.
+
+Amazon DynamoDB's SDK retries reads and transactions, which carry an idempotency token, by itself. Other PartiQL writes are sent once.
+
+SQLite has no connection to lose.
+
 ## Methods
 
 ### `ping`
@@ -390,7 +416,7 @@ Result:
 
 - `rows` continue where the last `execute` or `fetch` of that `query_id` stopped, in order, rendered exactly like the `execute` rows and under its `columns`. At most `limit` come back, from 1 to 100,000.
 - `more` is false once the result has run out, and the driver has then released it.
-- A `query_id` that isn't kept, or no longer is, fails with `"This result is closed. Run the statement again."`. An error while reading also releases the result.
+- A `query_id` that isn't kept, or no longer is, fails with `"This result is closed. Run the statement again."`. An error while reading also releases the result. A `fetch` whose connection died fails as described under Lost connections and is never retried.
 - Fetches of one result run one at a time, in the order they arrive. A release that arrives during a `fetch`, from `close_result`, `cancel` or anything below, waits for that `fetch` to answer.
 
 The driver releases a kept result, closing its server cursor or stream and freeing the locks and connection it holds:
@@ -408,7 +434,7 @@ SQLite keeps the statement on its one connection, so any other request, from any
 
 Microsoft SQL Server keeps the result stream on the session's connection, which can do nothing else until the result is released, so only a statement with a `session` is kept. Releasing it works like a result cut off at `limit`: read to the end inside a transaction, otherwise read for up to a second and then cancelled with an attention, which can close the connection. A read-only connection rolls back its transaction once the result is released.
 
-ClickHouse keeps the HTTP response open, with or without a `session`. A ClickHouse session runs one query at a time, so the session's next statement releases the result first. Releasing it closes the response and stops the query with `KILL QUERY … SYNC`. A server that can't buffer the rest may give up on a response nobody has read for longer than its `http_send_timeout`, 30 seconds by default, and `fetch` then fails with an error.
+ClickHouse keeps the HTTP response open, with or without a `session`. A ClickHouse session runs one query at a time, so the session's next statement releases the result first. Releasing it closes the response and stops the query with `KILL QUERY … SYNC`. A server that can't buffer the rest may give up on a response nobody has read for longer than its `http_send_timeout`, 30 seconds by default, and `fetch` then fails as for a released result.
 
 MongoDB keeps the cursor of `find` and `aggregate`, including `db.aggregate`, and `fetch` continues it with `getMore`. The server closes a cursor that sat idle for 10 minutes on its own, after which `fetch` fails as for a released result. Other statements are never kept. Fetched rows use the first page's columns: a field that first appears later is left out.
 

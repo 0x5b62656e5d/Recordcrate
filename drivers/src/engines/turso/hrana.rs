@@ -1,4 +1,5 @@
 use crate::Error;
+use crate::engines::reconnect::{self, Build, KEEPALIVE_IDLE, Pool};
 use crate::engines::{TlsMode, tls, transport};
 use base64::alphabet;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
@@ -6,6 +7,7 @@ use base64::engine::{DecodePaddingMode, Engine};
 use reqwest::header::CONTENT_TYPE;
 use reqwest::{Client, Response, StatusCode};
 use rusqlite::types::Value;
+use rustls::ClientConfig;
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 use std::fmt::{Display, Formatter};
@@ -25,7 +27,7 @@ const SQLITE_PREFIXES: [&str; 3] = [
 ];
 
 pub struct Api {
-    client: Client,
+    client: Pool,
     token: String,
     url: String,
 }
@@ -155,15 +157,19 @@ struct Problem {
 
 impl Api {
     pub fn new(url: &str, token: &str) -> Result<Api, Error> {
-        let client: Client = Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
-            .tls_backend_preconfigured(tls::config(TlsMode::VerifyFull, &None)?)
-            .build()
-            .map_err(transport)?;
+        let secure: ClientConfig = tls::config(TlsMode::VerifyFull, &None)?;
+        let build: Build = Box::new(move || {
+            Client::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
+                .timeout(REQUEST_TIMEOUT)
+                .tcp_keepalive(KEEPALIVE_IDLE)
+                .tls_backend_preconfigured(secure.clone())
+                .build()
+                .map_err(transport)
+        });
 
         Ok(Api {
-            client,
+            client: Pool::new(build)?,
             token: token.to_string(),
             url: url.to_string(),
         })
@@ -181,19 +187,35 @@ impl Api {
         }))?;
         let base: &str = stream.base_url.as_deref().unwrap_or(&self.url);
         let url: String = format!("{}/{}", base.trim_end_matches('/'), PIPELINE_PATH);
-        let resumed: bool = stream.baton.take().is_some();
+        let baton: Option<String> = stream.baton.take();
+        let resumed: bool = baton.is_some();
 
-        let response: Response = self
+        let sent: Result<Response, reqwest::Error> = self
             .client
+            .current()
             .post(url)
             .bearer_auth(&self.token)
             .header(CONTENT_TYPE, "application/json")
             .body(body)
             .send()
-            .await
-            .map_err(transport)?;
+            .await;
+        let response: Response = match sent {
+            Ok(response) => response,
+            Err(err) => {
+                let err: Error = reconnect::sending(err);
+                if !reconnect::was_sent(&err) {
+                    stream.baton = baton;
+                }
+
+                return Err(err);
+            }
+        };
         let status: StatusCode = response.status();
-        let bytes: Vec<u8> = response.bytes().await.map_err(transport)?.to_vec();
+        let bytes: Vec<u8> = response
+            .bytes()
+            .await
+            .map_err(|err| reconnect::lost(transport(err)))?
+            .to_vec();
         if !status.is_success() {
             let message: String = problem(status, &bytes);
             if resumed && status == StatusCode::BAD_REQUEST {

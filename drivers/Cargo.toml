@@ -28,6 +28,7 @@ rustls = "0.23.46"
 rustls-native-certs = "0.8.5"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order", "raw_value"] }
+socket2 = "0.6.5"
 tiberius = { version = "0.13.0", default-features = false, features = ["rustls", "tds73", "sql-browser-tokio"] }
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-postgres = "0.7.18"

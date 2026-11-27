@@ -1,4 +1,5 @@
 use crate::Error;
+use crate::engines::reconnect;
 use crate::engines::transport;
 use reqwest::Response;
 use serde::Deserialize;
@@ -17,7 +18,7 @@ pub struct Reader {
     pub written: Option<u64>,
     buffer: Vec<u8>,
     done: bool,
-    failed: Option<String>,
+    failed: Option<Error>,
     matches: bool,
     read: usize,
     response: Response,
@@ -114,7 +115,7 @@ impl Reader {
                 }
                 (None, true) if self.read == self.buffer.len() => {
                     return match self.failed.take() {
-                        Some(failed) => Err(failed.into()),
+                        Some(failed) => Err(failed),
                         None => Ok(None),
                     };
                 }
@@ -154,10 +155,10 @@ impl Reader {
             Ok(Some(chunk)) => self.buffer.extend_from_slice(&chunk),
             Ok(None) => self.done = true,
             Err(err) => {
-                self.failed = Some(format!(
+                self.failed = Some(reconnect::lost(format!(
                     "ClickHouse stopped sending results: {}",
                     transport(err)
-                ));
+                )));
                 self.done = true;
             }
         }

@@ -10,6 +10,7 @@ pub mod mysql;
 pub mod plan;
 pub mod postgres;
 pub mod queries;
+pub mod reconnect;
 pub mod redis;
 pub mod results;
 pub mod sqlite;
@@ -21,6 +22,7 @@ use crate::Error;
 use crate::engines::graph::Diagram;
 use crate::engines::import::{Imported, Partial};
 use crate::engines::plan::Explanation;
+use crate::engines::reconnect::{LOST_CHANGE, LOST_SESSION};
 use crate::engines::results::CLOSED;
 use crate::engines::structure::{Altered, Definition};
 use crate::params::{
@@ -28,6 +30,8 @@ use crate::params::{
     Import, Objects, Schemas, Sort, Source, Structure, Tls,
 };
 use serde::Serialize;
+use std::future::Future;
+use std::pin::Pin;
 
 pub const KINDS: [&str; 7] = [
     "table",
@@ -42,6 +46,8 @@ pub const MAX_LIMIT: u32 = 100_000;
 pub const MAX_PAGE: u32 = 10_000;
 pub const READ_ONLY: &str = "This connection is read-only";
 
+type Attempt<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>;
+
 pub enum Session {
     Clickhouse(clickhouse::Session),
     D1(d1::Session),
@@ -53,6 +59,14 @@ pub enum Session {
     Redis(redis::Session),
     Sqlite(sqlite::Session),
     Turso(turso::Session),
+}
+
+#[derive(Clone, Copy)]
+pub enum Effect<'a> {
+    Read,
+    Session(&'a str),
+    Statement(&'a str),
+    Write,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -217,51 +231,73 @@ impl Session {
     }
 
     pub async fn databases(&self) -> Result<Vec<Named>, Error> {
-        match self {
-            Session::Clickhouse(session) => session.databases().await,
-            Session::D1(session) => session.databases().await,
-            Session::Dynamodb(session) => Ok(session.databases()),
-            Session::Mongodb(session) => session.databases().await.map_err(mongodb::clean),
-            Session::Mssql(session) => session.databases().await,
-            Session::Mysql(session) => session.databases().await,
-            Session::Postgres(session) => session.databases().await,
-            Session::Redis(session) => session.databases().await.map_err(redis::clean),
-            Session::Sqlite(session) => Ok(session.databases()),
-            Session::Turso(session) => Ok(session.databases()),
-        }
+        self.guarded(None, Effect::Read, move || {
+            Box::pin(async move {
+                match self {
+                    Session::Clickhouse(session) => session.databases().await,
+                    Session::D1(session) => session.databases().await,
+                    Session::Dynamodb(session) => Ok(session.databases()),
+                    Session::Mongodb(session) => session.databases().await.map_err(mongodb::clean),
+                    Session::Mssql(session) => session.databases().await,
+                    Session::Mysql(session) => session.databases().await,
+                    Session::Postgres(session) => session.databases().await,
+                    Session::Redis(session) => session.databases().await.map_err(redis::clean),
+                    Session::Sqlite(session) => Ok(session.databases()),
+                    Session::Turso(session) => Ok(session.databases()),
+                }
+            })
+        })
+        .await
     }
 
     pub async fn schemas(&self, params: Schemas) -> Result<Vec<Named>, Error> {
-        match self {
-            Session::Clickhouse(_) => Err("ClickHouse has no schemas".into()),
-            Session::D1(_) => Err("Cloudflare D1 has no schemas".into()),
-            Session::Dynamodb(_) => Err("DynamoDB has no schemas".into()),
-            Session::Mongodb(_) => Err("MongoDB has no schemas".into()),
-            Session::Mssql(session) => session.schemas(&params.database).await,
-            Session::Mysql(_) => Err("MySQL has no schemas".into()),
-            Session::Postgres(session) => session.schemas(&params.database).await,
-            Session::Redis(_) => Err("Redis has no schemas".into()),
-            Session::Sqlite(_) => Err("SQLite has no schemas".into()),
-            Session::Turso(_) => Err("Turso has no schemas".into()),
-        }
+        let request: &Schemas = &params;
+        self.guarded(Some(&params.database), Effect::Read, move || {
+            Box::pin(async move {
+                let params: Schemas = request.clone();
+
+                match self {
+                    Session::Clickhouse(_) => Err("ClickHouse has no schemas".into()),
+                    Session::D1(_) => Err("Cloudflare D1 has no schemas".into()),
+                    Session::Dynamodb(_) => Err("DynamoDB has no schemas".into()),
+                    Session::Mongodb(_) => Err("MongoDB has no schemas".into()),
+                    Session::Mssql(session) => session.schemas(&params.database).await,
+                    Session::Mysql(_) => Err("MySQL has no schemas".into()),
+                    Session::Postgres(session) => session.schemas(&params.database).await,
+                    Session::Redis(_) => Err("Redis has no schemas".into()),
+                    Session::Sqlite(_) => Err("SQLite has no schemas".into()),
+                    Session::Turso(_) => Err("Turso has no schemas".into()),
+                }
+            })
+        })
+        .await
     }
 
     pub async fn objects(&self, params: Objects) -> Result<Vec<Object>, Error> {
-        let mut objects: Vec<Object> = match self {
-            Session::Clickhouse(session) => session.objects(params).await,
-            Session::D1(session) => session.objects(&params.database).await,
-            Session::Dynamodb(session) => session.objects().await,
-            Session::Mongodb(session) => session
-                .objects(&params.database)
-                .await
-                .map_err(mongodb::clean),
-            Session::Mssql(session) => session.objects(params).await,
-            Session::Mysql(session) => session.objects(params).await,
-            Session::Postgres(session) => session.objects(params).await,
-            Session::Redis(_) => Ok(Vec::new()),
-            Session::Sqlite(session) => session.objects().await,
-            Session::Turso(session) => session.objects(&params.database).await,
-        }?;
+        let request: &Objects = &params;
+        let mut objects: Vec<Object> = self
+            .guarded(Some(&params.database), Effect::Read, move || {
+                Box::pin(async move {
+                    let params: Objects = request.clone();
+
+                    match self {
+                        Session::Clickhouse(session) => session.objects(params).await,
+                        Session::D1(session) => session.objects(&params.database).await,
+                        Session::Dynamodb(session) => session.objects().await,
+                        Session::Mongodb(session) => session
+                            .objects(&params.database)
+                            .await
+                            .map_err(mongodb::clean),
+                        Session::Mssql(session) => session.objects(params).await,
+                        Session::Mysql(session) => session.objects(params).await,
+                        Session::Postgres(session) => session.objects(params).await,
+                        Session::Redis(_) => Ok(Vec::new()),
+                        Session::Sqlite(session) => session.objects().await,
+                        Session::Turso(session) => session.objects(&params.database).await,
+                    }
+                })
+            })
+            .await?;
         objects.sort_by_key(|object| rank(&object.kind));
 
         Ok(objects)
@@ -272,63 +308,115 @@ impl Session {
             return Err(format!("limit must be between 1 and {}", MAX_PAGE).into());
         }
 
-        match self {
-            Session::Clickhouse(session) => session.browse(params).await,
-            Session::D1(session) => session.browse(params).await,
-            Session::Dynamodb(session) => session.browse(params).await,
-            Session::Mongodb(session) => session.browse(params).await.map_err(mongodb::clean),
-            Session::Mssql(session) => session.browse(params).await,
-            Session::Mysql(session) => session.browse(params).await,
-            Session::Postgres(session) => session.browse(params).await,
-            Session::Redis(session) => session.browse(params).await.map_err(redis::clean),
-            Session::Sqlite(session) => session.browse(params).await,
-            Session::Turso(session) => session.browse(params).await,
-        }
+        let request: &Browse = &params;
+        self.guarded(Some(&params.database), Effect::Read, move || {
+            Box::pin(async move {
+                let params: Browse = request.clone();
+
+                match self {
+                    Session::Clickhouse(session) => session.browse(params).await,
+                    Session::D1(session) => session.browse(params).await,
+                    Session::Dynamodb(session) => session.browse(params).await,
+                    Session::Mongodb(session) => {
+                        session.browse(params).await.map_err(mongodb::clean)
+                    }
+                    Session::Mssql(session) => session.browse(params).await,
+                    Session::Mysql(session) => session.browse(params).await,
+                    Session::Postgres(session) => session.browse(params).await,
+                    Session::Redis(session) => session.browse(params).await.map_err(redis::clean),
+                    Session::Sqlite(session) => session.browse(params).await,
+                    Session::Turso(session) => session.browse(params).await,
+                }
+            })
+        })
+        .await
     }
 
     pub async fn apply(&self, params: Apply) -> Result<Applied, Error> {
-        match self {
-            Session::Clickhouse(_) => Err("ClickHouse row editing isn't supported".into()),
-            Session::D1(session) => session.apply(params).await,
-            Session::Dynamodb(session) => session.apply(params).await,
-            Session::Mongodb(session) => session.apply(params).await.map_err(mongodb::clean),
-            Session::Mssql(session) => session.apply(params).await,
-            Session::Mysql(session) => session.apply(params).await,
-            Session::Postgres(session) => session.apply(params).await,
-            Session::Redis(_) => Err("Redis key editing isn't supported yet".into()),
-            Session::Sqlite(session) => session.apply(params).await,
-            Session::Turso(session) => session.apply(params).await,
-        }
+        let effect: Effect<'_> = if params.preview {
+            Effect::Read
+        } else {
+            Effect::Write
+        };
+
+        let request: &Apply = &params;
+        self.guarded(Some(&params.database), effect, move || {
+            Box::pin(async move {
+                let params: Apply = request.clone();
+
+                match self {
+                    Session::Clickhouse(_) => Err("ClickHouse row editing isn't supported".into()),
+                    Session::D1(session) => session.apply(params).await,
+                    Session::Dynamodb(session) => session.apply(params).await,
+                    Session::Mongodb(session) => {
+                        session.apply(params).await.map_err(mongodb::clean)
+                    }
+                    Session::Mssql(session) => session.apply(params).await,
+                    Session::Mysql(session) => session.apply(params).await,
+                    Session::Postgres(session) => session.apply(params).await,
+                    Session::Redis(_) => Err("Redis key editing isn't supported yet".into()),
+                    Session::Sqlite(session) => session.apply(params).await,
+                    Session::Turso(session) => session.apply(params).await,
+                }
+            })
+        })
+        .await
     }
 
     pub async fn structure(&self, params: Structure) -> Result<Definition, Error> {
-        match self {
-            Session::Clickhouse(session) => session.structure(params).await,
-            Session::D1(session) => session.structure(params).await,
-            Session::Dynamodb(session) => session.structure(params).await,
-            Session::Mongodb(session) => session.structure(params).await.map_err(mongodb::clean),
-            Session::Mssql(session) => session.structure(params).await,
-            Session::Mysql(session) => session.structure(params).await,
-            Session::Postgres(session) => session.structure(params).await,
-            Session::Redis(_) => Err("Redis keys have no table structure".into()),
-            Session::Sqlite(session) => session.structure(params).await,
-            Session::Turso(session) => session.structure(params).await,
-        }
+        let request: &Structure = &params;
+        self.guarded(Some(&params.database), Effect::Read, move || {
+            Box::pin(async move {
+                let params: Structure = request.clone();
+
+                match self {
+                    Session::Clickhouse(session) => session.structure(params).await,
+                    Session::D1(session) => session.structure(params).await,
+                    Session::Dynamodb(session) => session.structure(params).await,
+                    Session::Mongodb(session) => {
+                        session.structure(params).await.map_err(mongodb::clean)
+                    }
+                    Session::Mssql(session) => session.structure(params).await,
+                    Session::Mysql(session) => session.structure(params).await,
+                    Session::Postgres(session) => session.structure(params).await,
+                    Session::Redis(_) => Err("Redis keys have no table structure".into()),
+                    Session::Sqlite(session) => session.structure(params).await,
+                    Session::Turso(session) => session.structure(params).await,
+                }
+            })
+        })
+        .await
     }
 
     pub async fn alter(&self, params: Alter) -> Result<Altered, Error> {
-        match self {
-            Session::Clickhouse(session) => session.alter(params).await,
-            Session::D1(session) => session.alter(params).await,
-            Session::Dynamodb(session) => session.alter(params).await,
-            Session::Mongodb(session) => session.alter(params).await.map_err(mongodb::clean),
-            Session::Mssql(session) => session.alter(params).await,
-            Session::Mysql(session) => session.alter(params).await,
-            Session::Postgres(session) => session.alter(params).await,
-            Session::Redis(_) => Err("Redis keys have no table structure".into()),
-            Session::Sqlite(session) => session.alter(params).await,
-            Session::Turso(session) => session.alter(params).await,
-        }
+        let effect: Effect<'_> = if params.preview {
+            Effect::Read
+        } else {
+            Effect::Write
+        };
+
+        let request: &Alter = &params;
+        self.guarded(Some(&params.database), effect, move || {
+            Box::pin(async move {
+                let params: Alter = request.clone();
+
+                match self {
+                    Session::Clickhouse(session) => session.alter(params).await,
+                    Session::D1(session) => session.alter(params).await,
+                    Session::Dynamodb(session) => session.alter(params).await,
+                    Session::Mongodb(session) => {
+                        session.alter(params).await.map_err(mongodb::clean)
+                    }
+                    Session::Mssql(session) => session.alter(params).await,
+                    Session::Mysql(session) => session.alter(params).await,
+                    Session::Postgres(session) => session.alter(params).await,
+                    Session::Redis(_) => Err("Redis keys have no table structure".into()),
+                    Session::Sqlite(session) => session.alter(params).await,
+                    Session::Turso(session) => session.alter(params).await,
+                }
+            })
+        })
+        .await
     }
 
     pub async fn definition(&self, params: Source) -> Result<Script, Error> {
@@ -346,35 +434,52 @@ impl Session {
             return Ok(Script { ddl });
         }
 
-        let ddl: String = match self {
-            Session::Clickhouse(session) => session.definition(&params).await,
-            Session::D1(session) => session.definition(&params).await,
-            Session::Dynamodb(_) => Err(unrenderable("Amazon DynamoDB", &params.kind)),
-            Session::Mongodb(session) => session.definition(&params).await.map_err(mongodb::clean),
-            Session::Mssql(session) => session.definition(&params).await,
-            Session::Mysql(session) => session.definition(&params).await,
-            Session::Postgres(session) => session.definition(&params).await,
-            Session::Redis(_) => Err(unrenderable("Redis", &params.kind)),
-            Session::Sqlite(session) => session.definition(&params).await,
-            Session::Turso(session) => session.definition(&params).await,
-        }?;
+        let params: &Source = &params;
+        let ddl: String = self
+            .guarded(Some(&params.database), Effect::Read, move || {
+                Box::pin(async move {
+                    match self {
+                        Session::Clickhouse(session) => session.definition(params).await,
+                        Session::D1(session) => session.definition(params).await,
+                        Session::Dynamodb(_) => Err(unrenderable("Amazon DynamoDB", &params.kind)),
+                        Session::Mongodb(session) => {
+                            session.definition(params).await.map_err(mongodb::clean)
+                        }
+                        Session::Mssql(session) => session.definition(params).await,
+                        Session::Mysql(session) => session.definition(params).await,
+                        Session::Postgres(session) => session.definition(params).await,
+                        Session::Redis(_) => Err(unrenderable("Redis", &params.kind)),
+                        Session::Sqlite(session) => session.definition(params).await,
+                        Session::Turso(session) => session.definition(params).await,
+                    }
+                })
+            })
+            .await?;
 
         Ok(Script { ddl })
     }
 
     pub async fn graph(&self, params: Graph) -> Result<Diagram, Error> {
-        match self {
-            Session::Clickhouse(_) => Err("ClickHouse has no relationship graph".into()),
-            Session::D1(session) => session.graph(&params.database).await,
-            Session::Dynamodb(_) => Err("DynamoDB has no relationship graph".into()),
-            Session::Mongodb(_) => Err("MongoDB has no relationship graph".into()),
-            Session::Mssql(session) => session.graph(params).await,
-            Session::Mysql(session) => session.graph(params).await,
-            Session::Postgres(session) => session.graph(params).await,
-            Session::Redis(_) => Err("Redis has no relationship graph".into()),
-            Session::Sqlite(session) => session.graph().await,
-            Session::Turso(session) => session.graph(&params.database).await,
-        }
+        let request: &Graph = &params;
+        self.guarded(Some(&params.database), Effect::Read, move || {
+            Box::pin(async move {
+                let params: Graph = request.clone();
+
+                match self {
+                    Session::Clickhouse(_) => Err("ClickHouse has no relationship graph".into()),
+                    Session::D1(session) => session.graph(&params.database).await,
+                    Session::Dynamodb(_) => Err("DynamoDB has no relationship graph".into()),
+                    Session::Mongodb(_) => Err("MongoDB has no relationship graph".into()),
+                    Session::Mssql(session) => session.graph(params).await,
+                    Session::Mysql(session) => session.graph(params).await,
+                    Session::Postgres(session) => session.graph(params).await,
+                    Session::Redis(_) => Err("Redis has no relationship graph".into()),
+                    Session::Sqlite(session) => session.graph().await,
+                    Session::Turso(session) => session.graph(&params.database).await,
+                }
+            })
+        })
+        .await
     }
 
     pub async fn execute(&self, params: Execute) -> Result<Executed, Error> {
@@ -382,27 +487,42 @@ impl Session {
             return Err(format!("limit must be between 1 and {}", MAX_LIMIT).into());
         }
         self.release_session(params.session.as_deref()).await;
-        let query_id: String = params.query_id.clone();
+        let effect: Effect<'_> = match self.session(&params.session) {
+            Some(session) => Effect::Session(session),
+            None => Effect::Statement(&params.statement),
+        };
 
-        let outcome: Outcome = match self {
-            Session::Clickhouse(session) => session.execute(params).await,
-            Session::D1(session) => session.execute(params).await,
-            Session::Dynamodb(session) => session.execute(params).await,
-            Session::Mongodb(session) => session.execute(params).await,
-            Session::Mssql(session) => session.execute(params).await,
-            Session::Mysql(session) => session.execute(params).await,
-            Session::Postgres(session) => session.execute(params).await,
-            Session::Redis(session) => session.execute(params).await.map_err(redis::clean),
-            Session::Sqlite(session) => session.execute(params).await,
-            Session::Turso(session) => session.execute(params).await,
-        }?;
+        let request: &Execute = &params;
+        let outcome: Outcome = self
+            .guarded(Some(&params.database), effect, move || {
+                Box::pin(async move {
+                    let params: Execute = request.clone();
+
+                    match self {
+                        Session::Clickhouse(session) => session.execute(params).await,
+                        Session::D1(session) => session.execute(params).await,
+                        Session::Dynamodb(session) => session.execute(params).await,
+                        Session::Mongodb(session) => session.execute(params).await,
+                        Session::Mssql(session) => session.execute(params).await,
+                        Session::Mysql(session) => session.execute(params).await,
+                        Session::Postgres(session) => session.execute(params).await,
+                        Session::Redis(session) => {
+                            session.execute(params).await.map_err(redis::clean)
+                        }
+                        Session::Sqlite(session) => session.execute(params).await,
+                        Session::Turso(session) => session.execute(params).await,
+                    }
+                })
+            })
+            .await?;
 
         Ok(Executed {
-            more: self.holds(&query_id),
+            more: self.holds(&params.query_id),
             outcome,
         })
     }
 
+    // A kept result is server-side state, so a lost connection closes it instead of retrying.
     pub async fn fetch(&self, params: Fetch) -> Result<Batch, Error> {
         if params.limit == 0 || params.limit > MAX_LIMIT {
             return Err(format!("limit must be between 1 and {}", MAX_LIMIT).into());
@@ -410,7 +530,8 @@ impl Session {
 
         let id: &str = &params.query_id;
         let limit: usize = params.limit as usize;
-        match self {
+        let keeper: Option<String> = self.keeper(id);
+        let batch: Result<Batch, Error> = match self {
             Session::Clickhouse(session) => session.results.fetch(id, limit).await,
             Session::Dynamodb(session) => session.results.fetch(id, limit).await,
             Session::Mongodb(session) => session.results.fetch(id, limit).await,
@@ -419,7 +540,25 @@ impl Session {
             Session::Postgres(session) => session.results.fetch(id, limit).await,
             Session::Sqlite(session) => session.results.fetch(id, limit).await,
             Session::D1(_) | Session::Redis(_) | Session::Turso(_) => Err(CLOSED.into()),
+        };
+        let err: Error = match batch {
+            Err(err) if reconnect::is_lost(&err) => err,
+            batch => return batch,
+        };
+        log::info!(
+            "The connection to the server was lost during a fetch: {}",
+            err
+        );
+
+        let dropped: bool = match keeper {
+            Some(keeper) => self.drop_links(&keeper).await,
+            None => false,
+        };
+        if dropped {
+            return Err(LOST_SESSION.into());
         }
+
+        Err(CLOSED.into())
     }
 
     pub async fn close_result(&self, params: CloseResult) {
@@ -428,7 +567,10 @@ impl Session {
             Session::Clickhouse(session) => session.results.release(id).await,
             Session::Dynamodb(session) => session.results.release(id).await,
             Session::Mongodb(session) => session.results.release(id).await,
-            Session::Mssql(session) => session.results.release(id).await,
+            Session::Mssql(session) => {
+                session.results.release(id).await;
+                session.forget_broken().await;
+            }
             Session::Mysql(session) => session.results.release(id).await,
             Session::Postgres(session) => session.results.release(id).await,
             Session::Sqlite(session) => session.results.release(id).await,
@@ -441,19 +583,32 @@ impl Session {
             plan::check(&params.statement)?;
         }
         self.release_session(params.session.as_deref()).await;
+        let effect: Effect<'_> = match (self.session(&params.session), params.analyze) {
+            (Some(session), _) => Effect::Session(session),
+            (None, true) => Effect::Statement(&params.statement),
+            (None, false) => Effect::Read,
+        };
 
-        match self {
-            Session::Clickhouse(session) => session.explain(params).await,
-            Session::D1(session) => session.explain(params).await,
-            Session::Dynamodb(_) => Err("DynamoDB can't explain statements".into()),
-            Session::Mongodb(session) => session.explain(params).await,
-            Session::Mssql(session) => session.explain(params).await,
-            Session::Mysql(session) => session.explain(params).await,
-            Session::Postgres(session) => session.explain(params).await,
-            Session::Redis(_) => Err("Redis can't explain commands".into()),
-            Session::Sqlite(session) => session.explain(params).await,
-            Session::Turso(session) => session.explain(params).await,
-        }
+        let request: &Explain = &params;
+        self.guarded(Some(&params.database), effect, move || {
+            Box::pin(async move {
+                let params: Explain = request.clone();
+
+                match self {
+                    Session::Clickhouse(session) => session.explain(params).await,
+                    Session::D1(session) => session.explain(params).await,
+                    Session::Dynamodb(_) => Err("DynamoDB can't explain statements".into()),
+                    Session::Mongodb(session) => session.explain(params).await,
+                    Session::Mssql(session) => session.explain(params).await,
+                    Session::Mysql(session) => session.explain(params).await,
+                    Session::Postgres(session) => session.explain(params).await,
+                    Session::Redis(_) => Err("Redis can't explain commands".into()),
+                    Session::Sqlite(session) => session.explain(params).await,
+                    Session::Turso(session) => session.explain(params).await,
+                }
+            })
+        })
+        .await
     }
 
     pub async fn import(&self, params: Import) -> Result<Imported, Error> {
@@ -466,18 +621,29 @@ impl Session {
             return Err("This database can't keep a transaction open between imports".into());
         }
 
-        let outcome: Result<Imported, Error> = match self {
-            Session::Clickhouse(session) => session.import(params).await,
-            Session::D1(session) => session.import(params).await,
-            Session::Dynamodb(session) => session.import(params).await,
-            Session::Mongodb(session) => session.import(params).await.map_err(mongodb::clean),
-            Session::Mssql(session) => session.import(params).await,
-            Session::Mysql(session) => session.import(params).await,
-            Session::Postgres(session) => session.import(params).await,
-            Session::Redis(_) => Err("Redis can't import rows".into()),
-            Session::Sqlite(session) => session.import(params).await,
-            Session::Turso(session) => session.import(params).await,
-        };
+        let request: &Import = &params;
+        let outcome: Result<Imported, Error> = self
+            .guarded(Some(&params.database), Effect::Write, move || {
+                Box::pin(async move {
+                    let params: Import = request.clone();
+
+                    match self {
+                        Session::Clickhouse(session) => session.import(params).await,
+                        Session::D1(session) => session.import(params).await,
+                        Session::Dynamodb(session) => session.import(params).await,
+                        Session::Mongodb(session) => {
+                            session.import(params).await.map_err(mongodb::clean)
+                        }
+                        Session::Mssql(session) => session.import(params).await,
+                        Session::Mysql(session) => session.import(params).await,
+                        Session::Postgres(session) => session.import(params).await,
+                        Session::Redis(_) => Err("Redis can't import rows".into()),
+                        Session::Sqlite(session) => session.import(params).await,
+                        Session::Turso(session) => session.import(params).await,
+                    }
+                })
+            })
+            .await;
 
         outcome.or_else(|err| {
             let partial: Box<Partial> = err.downcast::<Partial>()?;
@@ -535,7 +701,10 @@ impl Session {
             Session::Clickhouse(session) => session.results.release_session(name).await,
             Session::Dynamodb(session) => session.results.release_session(name).await,
             Session::Mongodb(session) => session.results.release_session(name).await,
-            Session::Mssql(session) => session.results.release_session(name).await,
+            Session::Mssql(session) => {
+                session.results.release_session(name).await;
+                session.forget_broken().await;
+            }
             Session::Mysql(session) => session.results.release_session(name).await,
             Session::Postgres(session) => session.results.release_session(name).await,
             Session::Sqlite(session) => session.results.release_session(name).await,
@@ -553,6 +722,143 @@ impl Session {
             Session::Postgres(session) => session.results.holds(id),
             Session::Sqlite(session) => session.results.holds(id),
             Session::D1(_) | Session::Redis(_) | Session::Turso(_) => false,
+        }
+    }
+
+    async fn drop_links(&self, session: &str) -> bool {
+        match self {
+            Session::Mssql(engine) => engine.end_session(session).await,
+            Session::Mysql(engine) => engine.end_session(session).await,
+            Session::Postgres(engine) => engine.end_session(session).await,
+            Session::Clickhouse(_)
+            | Session::D1(_)
+            | Session::Dynamodb(_)
+            | Session::Mongodb(_)
+            | Session::Redis(_)
+            | Session::Sqlite(_)
+            | Session::Turso(_) => return false,
+        }
+
+        true
+    }
+
+    fn keeper(&self, id: &str) -> Option<String> {
+        match self {
+            Session::Clickhouse(session) => session.results.session(id),
+            Session::Dynamodb(session) => session.results.session(id),
+            Session::Mongodb(session) => session.results.session(id),
+            Session::Mssql(session) => session.results.session(id),
+            Session::Mysql(session) => session.results.session(id),
+            Session::Postgres(session) => session.results.session(id),
+            Session::Sqlite(session) => session.results.session(id),
+            Session::D1(_) | Session::Redis(_) | Session::Turso(_) => None,
+        }
+    }
+
+    async fn guarded<'a, T>(
+        &self,
+        database: Option<&str>,
+        effect: Effect<'_>,
+        run: impl Fn() -> Attempt<'a, T>,
+    ) -> Result<T, Error> {
+        let err: Error = match run().await {
+            Err(err) if reconnect::is_lost(&err) => err,
+            outcome => return outcome,
+        };
+        log::info!("The connection to the server was lost: {}", err);
+
+        if let Effect::Session(session) = effect {
+            if !reconnect::was_sent(&err) {
+                log::info!("Retrying once, since the request never reached the server");
+
+                return run().await.map_err(reconnect::plain);
+            }
+
+            return match self.reconnect(database, Some(session)).await {
+                Ok(()) => Err(LOST_SESSION.into()),
+                Err(failed) => Err(format!(
+                    "The connection to the server was lost and couldn't be reopened: {}",
+                    failed
+                )
+                .into()),
+            };
+        }
+
+        let reconnected: Result<(), Error> = self.reconnect(database, None).await;
+        let safe: bool = match effect {
+            Effect::Read => true,
+            Effect::Statement(statement) => self.reads(statement).await,
+            Effect::Session(_) | Effect::Write => !reconnect::was_sent(&err),
+        };
+        match (safe, reconnected) {
+            (true, Ok(())) => {
+                log::info!("Retrying once on the new connection");
+
+                run().await.map_err(reconnect::plain)
+            }
+            (true, Err(failed)) => Err(failed),
+            (false, Ok(())) => Err(LOST_CHANGE.into()),
+            (false, Err(failed)) => Err(format!(
+                "The connection to the server was lost and couldn't be reopened ({}); the change may or may not have been saved.",
+                failed
+            )
+            .into()),
+        }
+    }
+
+    async fn reconnect(&self, database: Option<&str>, session: Option<&str>) -> Result<(), Error> {
+        match self {
+            Session::Clickhouse(engine) => {
+                engine.reconnect(session).await;
+
+                Ok(())
+            }
+            Session::Mssql(engine) => engine.reconnect(database, session).await,
+            Session::Mysql(engine) => engine.reconnect(database, session).await,
+            Session::Postgres(engine) => engine.reconnect(database, session).await,
+            Session::Redis(engine) => {
+                engine.reconnect(database).await;
+
+                Ok(())
+            }
+            Session::Turso(engine) => {
+                engine.reconnect(session).await;
+
+                Ok(())
+            }
+            Session::D1(_) | Session::Dynamodb(_) | Session::Mongodb(_) | Session::Sqlite(_) => {
+                Ok(())
+            }
+        }
+    }
+
+    async fn reads(&self, statement: &str) -> bool {
+        match self {
+            Session::Mongodb(_) => mongodb::reads(statement),
+            Session::Redis(engine) => engine.reads(statement).await,
+            Session::Clickhouse(_)
+            | Session::D1(_)
+            | Session::Dynamodb(_)
+            | Session::Mssql(_)
+            | Session::Mysql(_)
+            | Session::Postgres(_)
+            | Session::Sqlite(_)
+            | Session::Turso(_) => reconnect::reads_only(statement),
+        }
+    }
+
+    fn session<'a>(&self, session: &'a Option<String>) -> Option<&'a str> {
+        match self {
+            Session::Clickhouse(_)
+            | Session::Mssql(_)
+            | Session::Mysql(_)
+            | Session::Postgres(_)
+            | Session::Turso(_) => session.as_deref(),
+            Session::D1(_)
+            | Session::Dynamodb(_)
+            | Session::Mongodb(_)
+            | Session::Redis(_)
+            | Session::Sqlite(_) => None,
         }
     }
 }

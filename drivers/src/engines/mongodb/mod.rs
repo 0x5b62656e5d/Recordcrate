@@ -10,6 +10,7 @@ use crate::Error;
 use crate::engines::import::Imported;
 use crate::engines::plan::Explanation;
 use crate::engines::queries::{CANCELLED, Queries};
+use crate::engines::reconnect;
 use crate::engines::results::Results;
 use crate::engines::structure::{Altered, Definition};
 use crate::engines::{
@@ -595,6 +596,13 @@ pub fn flatten(documents: &[Document], editing: bool) -> (Vec<Column>, Vec<Vec<O
     (columns, rows)
 }
 
+pub fn reads(statement: &str) -> bool {
+    match execute::parse(statement) {
+        Ok(statement) => !execute::writes(&statement),
+        Err(_) => false,
+    }
+}
+
 pub fn clean(err: Error) -> Error {
     let err: Box<mongodb::error::Error> = match err.downcast::<mongodb::error::Error>() {
         Ok(err) => err,
@@ -602,6 +610,7 @@ pub fn clean(err: Error) -> Error {
     };
 
     match err.kind.as_ref() {
+        ErrorKind::Io(_) | ErrorKind::ConnectionPoolCleared { .. } => reconnect::lost(err),
         ErrorKind::Command(command) => {
             format!("{} ({})", command.message, command.code_name).into()
         }

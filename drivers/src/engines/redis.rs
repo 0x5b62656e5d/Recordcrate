@@ -1,9 +1,11 @@
 use crate::Error;
+use crate::engines::reconnect::{self, CHECK_TIMEOUT, Idle};
 use crate::engines::{
     Column, Connected, Named, Outcome, Page, READ_ONLY, TlsMode, Total, required, tls_mode,
 };
 use crate::params::{Browse, Connect, Execute, Tls};
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
+use redis::io::tcp::TcpSettings;
 use redis::{
     Client, ClientTlsConfig, Cmd, ConnectionAddr, ConnectionInfo, IntoConnectionInfo, Pipeline,
     RedisConnectionInfo, RedisError, TlsCertificates, Value,
@@ -49,7 +51,7 @@ const UNSUPPORTED_COMMANDS: [&str; 13] = [
 
 pub struct Session {
     pub commands: Mutex<HashMap<String, Option<Command>>>,
-    pub connections: Mutex<HashMap<i64, ConnectionManager>>,
+    pub connections: Mutex<HashMap<i64, Link>>,
     pub info: ConnectionInfo,
     pub read_only: bool,
 }
@@ -58,6 +60,11 @@ pub struct Session {
 pub struct Command {
     pub container: bool,
     pub write: bool,
+}
+
+pub struct Link {
+    pub connection: ConnectionManager,
+    pub idle: Idle,
 }
 
 struct Scan {
@@ -136,7 +143,13 @@ impl Session {
 
         let session: Session = Session {
             commands: Mutex::new(HashMap::new()),
-            connections: Mutex::new(HashMap::from([(database, connection)])),
+            connections: Mutex::new(HashMap::from([(
+                database,
+                Link {
+                    connection,
+                    idle: Idle::default(),
+                },
+            )])),
             info,
             read_only: params.read_only,
         };
@@ -242,6 +255,27 @@ impl Session {
         Ok(outcome(reply, paired, params.limit as usize))
     }
 
+    pub async fn reads(&self, statement: &str) -> bool {
+        let arguments: Vec<Vec<u8>> = match split(statement) {
+            Ok(arguments) => arguments,
+            Err(_) => return false,
+        };
+        let name: String = match arguments.first() {
+            Some(name) => String::from_utf8_lossy(name).to_lowercase(),
+            None => return false,
+        };
+        let mut connection: ConnectionManager =
+            match self.connection(self.info.redis_settings().db()).await {
+                Ok(connection) => connection,
+                Err(_) => return false,
+            };
+
+        match self.command(&mut connection, &name).await {
+            Ok(Some(_)) => matches!(self.writes(&mut connection, &arguments).await, Ok(false)),
+            _ => false,
+        }
+    }
+
     async fn writes(
         &self,
         connection: &mut ConnectionManager,
@@ -308,19 +342,70 @@ impl Session {
         Ok(command)
     }
 
+    pub async fn reconnect(&self, database: Option<&str>) {
+        let database: i64 = match database.map(index) {
+            Some(Ok(database)) => database,
+            Some(Err(_)) => return,
+            None => self.info.redis_settings().db(),
+        };
+        if self.connections.lock().await.remove(&database).is_some() {
+            log::info!("Closed the connection to {}", name(database));
+        }
+    }
+
     async fn connection(&self, database: i64) -> Result<ConnectionManager, Error> {
         let mut connections = self.connections.lock().await;
-        if let Some(connection) = connections.get(&database) {
-            return Ok(connection.clone());
-        }
+        let held: bool = match connections.get(&database) {
+            Some(link) if alive(link).await => {
+                link.idle.touch();
+
+                return Ok(link.connection.clone());
+            }
+            Some(_) => true,
+            None => false,
+        };
 
         let settings: RedisConnectionInfo = self.info.redis_settings().clone().set_db(database);
         let connection: ConnectionManager =
             open(&self.info.clone().set_redis_settings(settings)).await?;
-        connections.insert(database, connection.clone());
-        log::info!("Opened connection to {}", name(database));
+        connections.insert(
+            database,
+            Link {
+                connection: connection.clone(),
+                idle: Idle::default(),
+            },
+        );
+        match held {
+            true => log::info!(
+                "Reconnected to {} after its connection died",
+                name(database)
+            ),
+            false => log::info!("Opened connection to {}", name(database)),
+        }
 
         Ok(connection)
+    }
+}
+
+async fn alive(link: &Link) -> bool {
+    if !link.idle.is_stale() {
+        return true;
+    }
+
+    let mut connection: ConnectionManager = link.connection.clone();
+    let ping: Cmd = redis::cmd("PING");
+    match tokio::time::timeout(CHECK_TIMEOUT, ping.query_async::<Value>(&mut connection)).await {
+        Ok(Ok(_)) => true,
+        Ok(Err(err)) => {
+            log::info!("An idle connection failed its check: {}", err);
+
+            false
+        }
+        Err(_) => {
+            log::info!("An idle connection didn't answer its check");
+
+            false
+        }
     }
 }
 
@@ -329,7 +414,8 @@ async fn open(info: &ConnectionInfo) -> Result<ConnectionManager, Error> {
         .set_connection_timeout(Some(CONNECT_TIMEOUT))
         .set_response_timeout(Some(RESPONSE_TIMEOUT))
         .set_number_of_retries(CONNECT_RETRIES);
-    let client: Client = Client::open(info.clone())?;
+    let settings: TcpSettings = TcpSettings::default().set_keepalive(reconnect::probes());
+    let client: Client = Client::open(info.clone().set_tcp_settings(settings))?;
 
     Ok(ConnectionManager::new_with_config(client, config).await?)
 }
@@ -809,11 +895,16 @@ fn field<'a>(report: &'a str, key: &str) -> Option<&'a str> {
 }
 
 pub fn clean(err: Error) -> Error {
-    match err.downcast_ref::<RedisError>() {
-        Some(redis) => redis
-            .to_string()
-            .replacen(&format!(" - {:?}", redis.kind()), "", 1)
-            .into(),
-        None => err,
+    let redis: &RedisError = match err.downcast_ref::<RedisError>() {
+        Some(redis) => redis,
+        None => return err,
+    };
+    let message: String = redis
+        .to_string()
+        .replacen(&format!(" - {:?}", redis.kind()), "", 1);
+    if redis.is_connection_dropped() || redis.is_io_error() {
+        return reconnect::lost(message);
     }
+
+    message.into()
 }

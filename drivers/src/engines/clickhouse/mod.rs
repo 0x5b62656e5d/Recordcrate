@@ -9,6 +9,7 @@ use crate::engines::clickhouse::http::{FORMAT, Header, Reader};
 use crate::engines::import::Imported;
 use crate::engines::plan::Explanation;
 use crate::engines::queries::{CANCELLED, Queries};
+use crate::engines::reconnect::{self, Build, KEEPALIVE_IDLE, Pool};
 use crate::engines::results::{Rest, Results};
 use crate::engines::structure::{
     Altered, Definition, Field, Token, closing, parenthesized, replacing, split, tokens,
@@ -19,11 +20,13 @@ use crate::engines::{
 };
 use crate::params::{Alter, Browse, Connect, Execute, Explain, Import, Objects, Source, Structure};
 use reqwest::{Client, ClientBuilder, Response, Url};
+use rustls::ClientConfig;
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, MutexGuard, Notify};
 
@@ -37,12 +40,14 @@ const INTEGER_TYPES: [&str; 12] = [
     "UInt128", "UInt256",
 ];
 const READ_ONLY_SETTING: (&str, &str) = ("readonly", "2");
+const SESSION_GONE: &str = "SESSION_NOT_FOUND";
 const SESSION_TIMEOUT: &str = "3600";
-const SETTINGS: [(&str, &str); 4] = [
+const SETTINGS: [(&str, &str); 5] = [
     ("cancel_http_readonly_queries_on_client_close", "1"),
     ("default_format", FORMAT),
     ("http_write_exception_in_output_format", "0"),
     ("output_format_json_quote_64bit_integers", "0"),
+    ("replace_running_query", "1"),
 ];
 const SYSTEM_DATABASES: [&str; 3] = ["INFORMATION_SCHEMA", "information_schema", "system"];
 pub const TYPES: [&str; 24] = [
@@ -91,7 +96,7 @@ const FIELDS_SQL: &str = "SELECT name, type, default_kind, default_expression, c
     ORDER BY position";
 
 pub struct Session {
-    pub client: Client,
+    pub client: Pool,
     pub database: String,
     pub endpoint: Url,
     pub password: String,
@@ -115,6 +120,7 @@ pub struct Tail {
 
 pub struct Slot {
     pub id: String,
+    pub started: AtomicBool,
     pub turn: Mutex<()>,
 }
 
@@ -122,7 +128,7 @@ pub struct Request<'a> {
     pub database: &'a str,
     pub parameters: &'a [(&'a str, &'a str)],
     pub query_id: &'a str,
-    pub session: Option<&'a str>,
+    pub session: Option<&'a Slot>,
     pub sql: &'a str,
 }
 
@@ -145,25 +151,34 @@ impl Session {
             _ => None,
         };
 
-        let mut builder: ClientBuilder = Client::builder()
-            .http1_only()
-            .no_proxy()
-            .connect_timeout(CONNECT_TIMEOUT);
-        let scheme: &str = if mode == TlsMode::Disable {
-            "http"
-        } else {
-            builder = builder.tls_backend_preconfigured(tls::config(mode, &params.tls)?);
-
-            "https"
+        let secure: Option<ClientConfig> = match mode {
+            TlsMode::Disable => None,
+            mode => Some(tls::config(mode, &params.tls)?),
         };
-        let address: String = match server_name {
-            Some(name) => {
-                builder = builder.resolve(&name, resolve(host, port).await?);
-
-                name
-            }
+        let scheme: &str = if secure.is_some() { "https" } else { "http" };
+        let resolved: Option<(String, SocketAddr)> = match server_name {
+            Some(name) => Some((name, resolve(host, port).await?)),
+            None => None,
+        };
+        let address: String = match &resolved {
+            Some((name, _)) => name.clone(),
             None => host.to_string(),
         };
+        let build: Build = Box::new(move || {
+            let mut builder: ClientBuilder = Client::builder()
+                .http1_only()
+                .no_proxy()
+                .connect_timeout(CONNECT_TIMEOUT)
+                .tcp_keepalive(KEEPALIVE_IDLE);
+            if let Some(secure) = &secure {
+                builder = builder.tls_backend_preconfigured(secure.clone());
+            }
+            if let Some((name, address)) = &resolved {
+                builder = builder.resolve(name, *address);
+            }
+
+            builder.build().map_err(transport)
+        });
 
         let user: String = params
             .user
@@ -172,7 +187,7 @@ impl Session {
             .unwrap_or_else(|| DEFAULT_USER.to_string());
         let requested: String = params.database.clone().unwrap_or_default();
         let mut session: Session = Session {
-            client: builder.build().map_err(transport)?,
+            client: Pool::new(build)?,
             database: requested.clone(),
             endpoint: endpoint(scheme, &address, port)?,
             password: params.password.clone().unwrap_or_default(),
@@ -525,7 +540,7 @@ impl Session {
                 database: &params.database,
                 parameters: &[],
                 query_id: &params.query_id,
-                session: slot.map(|slot| slot.id.as_str()),
+                session: slot,
                 sql: &params.statement,
             })
             .await?;
@@ -595,7 +610,7 @@ impl Session {
             sql: "",
         });
         let tail: Tail = Tail {
-            client: self.client.clone(),
+            client: self.client.current(),
             ended: false,
             kill,
             next,
@@ -616,14 +631,23 @@ impl Session {
         }
     }
 
+    pub async fn reconnect(&self, session: Option<&str>) {
+        let session: &str = match session {
+            Some(session) => session,
+            None => return,
+        };
+        self.sessions
+            .lock()
+            .await
+            .insert(session.to_string(), Arc::new(fresh()));
+        log::info!("Started a new server session for session {}", session);
+    }
+
     async fn slot(&self, session: &str) -> Arc<Slot> {
         let mut sessions = self.sessions.lock().await;
-        let slot: &Arc<Slot> = sessions.entry(session.to_string()).or_insert_with(|| {
-            Arc::new(Slot {
-                id: generated(),
-                turn: Mutex::new(()),
-            })
-        });
+        let slot: &Arc<Slot> = sessions
+            .entry(session.to_string())
+            .or_insert_with(|| Arc::new(fresh()));
 
         Arc::clone(slot)
     }
@@ -701,8 +725,21 @@ impl Session {
 
     pub async fn open(&self, request: Request<'_>) -> Result<Reader, Error> {
         let url: Url = self.url(&request);
+        let client: Client = self.client.current();
+        let reader: Reader = match post(&client, url, &self.user, &self.password, request.sql).await
+        {
+            Err(failure)
+                if request.session.is_some() && failure.to_string().contains(SESSION_GONE) =>
+            {
+                return Err(reconnect::lost(failure));
+            }
+            reader => reader?,
+        };
+        if let Some(slot) = request.session {
+            slot.started.store(true, Ordering::SeqCst);
+        }
 
-        post(&self.client, url, &self.user, &self.password, request.sql).await
+        Ok(reader)
     }
 
     fn url(&self, request: &Request<'_>) -> Url {
@@ -719,9 +756,12 @@ impl Session {
             if self.read_only {
                 pairs.append_pair(READ_ONLY_SETTING.0, READ_ONLY_SETTING.1);
             }
-            if let Some(session) = request.session {
-                pairs.append_pair("session_id", session);
+            if let Some(slot) = request.session {
+                pairs.append_pair("session_id", &slot.id);
                 pairs.append_pair("session_timeout", SESSION_TIMEOUT);
+                if slot.started.load(Ordering::SeqCst) {
+                    pairs.append_pair("session_check", "1");
+                }
             }
             for (name, value) in request.parameters {
                 pairs.append_pair(&format!("param_{}", name), &escaped(value));
@@ -794,7 +834,7 @@ async fn post(
         .body(sql.to_string())
         .send()
         .await
-        .map_err(transport)?;
+        .map_err(reconnect::sending)?;
     if !response.status().is_success() {
         return Err(http::failure(response).await);
     }
@@ -834,6 +874,14 @@ fn checked(query_id: &str) -> Result<(), Error> {
     }
 
     Ok(())
+}
+
+fn fresh() -> Slot {
+    Slot {
+        id: generated(),
+        started: AtomicBool::new(false),
+        turn: Mutex::new(()),
+    }
 }
 
 fn generated() -> String {

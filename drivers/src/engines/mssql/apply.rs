@@ -97,7 +97,14 @@ async fn write(
             Ok(stream) => stream.into_results().await,
             Err(err) => Err(err),
         }
-        .map_err(|err| format!("Change {}: {}", number, describe_error(err)))?;
+        .map_err(|err| -> Error {
+            match err {
+                tiberius::error::Error::Server(_) => {
+                    format!("Change {}: {}", number, describe_error(err)).into()
+                }
+                err => err.into(),
+            }
+        })?;
         let count: u64 = results
             .last()
             .and_then(|rows| rows.first())

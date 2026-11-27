@@ -11,6 +11,7 @@ use crate::engines::graph::Diagram;
 use crate::engines::import::{ENDED, Imported, Transactions};
 use crate::engines::plan::Explanation;
 use crate::engines::queries::{CANCELLED, Queries};
+use crate::engines::reconnect::{self, CHECK_TIMEOUT, Idle, KEEPALIVE_IDLE, LOST_SESSION};
 use crate::engines::results::{CLOSED, Rest, Results};
 use crate::engines::structure::{Altered, Definition, replacing};
 use crate::engines::{
@@ -38,6 +39,7 @@ const BINARY_CHARSET: u16 = 63;
 const CHECKS_SINCE_MARIADB: (u16, u16, u16) = (10, 2, 22);
 const CHECKS_SINCE_MYSQL: (u16, u16, u16) = (8, 0, 16);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const CONNECTION_ENDED: [u16; 3] = [1053, 1927, 4031];
 const COUNTED_COMMANDS: [&str; 5] = ["DELETE", "INSERT", "REPLACE", "UPDATE", "WITH"];
 pub const DEFAULT_PORT: u16 = 3306;
 const DRAIN_GRACE: Duration = Duration::from_millis(100);
@@ -128,6 +130,7 @@ pub struct Session {
 
 pub struct Link {
     pub conn: Mutex<Conn>,
+    pub idle: Idle,
 }
 
 pub struct Tail {
@@ -164,6 +167,7 @@ impl Session {
             .pass(params.password.clone())
             .prefer_socket(false)
             .client_found_rows(true)
+            .tcp_keepalive(Some(KEEPALIVE_IDLE))
             .connect_attribute("program_name", APPLICATION_NAME)
             .init(init);
         let requested: Option<String> = params.database.clone().filter(|name| !name.is_empty());
@@ -179,7 +183,9 @@ impl Session {
             {
                 log::info!("The server doesn't offer TLS, connecting without it");
                 let plain: Opts = builder.into();
-                let conn: Conn = open(&plain, requested.as_deref()).await.map_err(db_error)?;
+                let conn: Conn = open(&plain, requested.as_deref())
+                    .await
+                    .map_err(opening_error)?;
 
                 (plain, conn)
             }
@@ -214,6 +220,7 @@ impl Session {
 
         let link: Link = Link {
             conn: Mutex::new(conn),
+            idle: Idle::default(),
         };
         let session: Session = Session {
             database: database.clone(),
@@ -794,12 +801,13 @@ impl Session {
 
         let mut conn: Conn = self::open(&self.opts, Some(&params.database))
             .await
-            .map_err(db_error)?;
+            .map_err(opening_error)?;
         conn.query_drop("START TRANSACTION")
             .await
             .map_err(db_error)?;
         let link: Arc<Link> = Arc::new(Link {
             conn: Mutex::new(conn),
+            idle: Idle::default(),
         });
         open.insert(id.to_string(), Arc::clone(&link));
         log::info!("Opened import transaction {}", id);
@@ -807,29 +815,71 @@ impl Session {
         Ok(Some(link))
     }
 
+    pub async fn reconnect(
+        &self,
+        database: Option<&str>,
+        session: Option<&str>,
+    ) -> Result<(), Error> {
+        let database: &str = database.unwrap_or(&self.database);
+        let link: Arc<Link> = Arc::new(self.connection(database).await?);
+        let key: Key = (database.to_string(), session.map(str::to_string));
+        self.links.lock().await.insert(key, link);
+        match session {
+            Some(session) => log::info!("Reconnected session {} to database {}", session, database),
+            None => log::info!("Reconnected to database {}", database),
+        }
+
+        Ok(())
+    }
+
     async fn link(&self, database: &str, session: Option<&str>) -> Result<Arc<Link>, Error> {
         let key: Key = (database.to_string(), session.map(str::to_string));
         let mut links = self.links.lock().await;
-        match links.get(&key) {
-            Some(link) if alive(link) => return Ok(Arc::clone(link)),
-            _ => {}
+        let held: Option<Arc<Link>> = links.get(&key).map(Arc::clone);
+        if let Some(link) = &held
+            && alive(link).await
+        {
+            link.idle.touch();
+
+            return Ok(Arc::clone(link));
         }
 
-        let conn: Conn = open(&self.opts, Some(database)).await.map_err(db_error)?;
-        let link: Arc<Link> = Arc::new(Link {
-            conn: Mutex::new(conn),
-        });
+        let link: Arc<Link> = Arc::new(self.connection(database).await?);
         links.insert(key, Arc::clone(&link));
-        match session {
-            Some(session) => log::info!(
+        match (session, held.is_some()) {
+            (Some(session), true) => {
+                log::info!(
+                    "Reconnected session {} to database {} after its connection died",
+                    session,
+                    database
+                );
+
+                return Err(LOST_SESSION.into());
+            }
+            (Some(session), false) => log::info!(
                 "Opened connection to database {} for session {}",
                 database,
                 session
             ),
-            None => log::info!("Opened connection to database {}", database),
+            (None, true) => log::info!(
+                "Reconnected to database {} after its connection died",
+                database
+            ),
+            (None, false) => log::info!("Opened connection to database {}", database),
         }
 
         Ok(link)
+    }
+
+    async fn connection(&self, database: &str) -> Result<Link, Error> {
+        let conn: Conn = open(&self.opts, Some(database))
+            .await
+            .map_err(opening_error)?;
+
+        Ok(Link {
+            conn: Mutex::new(conn),
+            idle: Idle::default(),
+        })
     }
 }
 
@@ -891,7 +941,7 @@ async fn stop(
 }
 
 async fn kill(opts: &Opts, id: u32) -> Result<(), Error> {
-    let mut conn: Conn = open(opts, None).await.map_err(db_error)?;
+    let mut conn: Conn = open(opts, None).await.map_err(opening_error)?;
     conn.query_drop(format!("KILL QUERY {}", id))
         .await
         .map_err(db_error)?;
@@ -929,10 +979,30 @@ fn in_transaction(conn: &Conn) -> bool {
     }
 }
 
-fn alive(link: &Link) -> bool {
-    match link.conn.try_lock() {
-        Ok(conn) => !conn.is_disconnected(),
-        Err(_) => true,
+async fn alive(link: &Link) -> bool {
+    let mut conn: MutexGuard<'_, Conn> = match link.conn.try_lock() {
+        Ok(conn) => conn,
+        Err(_) => return true,
+    };
+    if conn.is_disconnected() {
+        return false;
+    }
+    if !link.idle.is_stale() {
+        return true;
+    }
+
+    match tokio::time::timeout(CHECK_TIMEOUT, conn.ping()).await {
+        Ok(Ok(())) => true,
+        Ok(Err(err)) => {
+            log::info!("An idle connection failed its check: {}", err);
+
+            false
+        }
+        Err(_) => {
+            log::info!("An idle connection didn't answer its check");
+
+            false
+        }
     }
 }
 
@@ -983,7 +1053,7 @@ async fn write(conn: &mut Conn, writes: &[Write], columns: &[Column]) -> Result<
             .collect();
         conn.exec_drop(write.sql.as_str(), values)
             .await
-            .map_err(|err| format!("Change {}: {}", number, db_error(err)))?;
+            .map_err(|err| reconnect::labelled(format!("Change {}", number), db_error(err)))?;
         let count: u64 = conn.affected_rows();
         if write.checked && count != 1 {
             return Err(format!("Change {} matched {} rows", number, count).into());
@@ -1290,7 +1360,7 @@ pub fn flag(row: &Row, index: usize) -> bool {
 
 fn statement_error(err: mysql_async::Error) -> Error {
     match err {
-        mysql_async::Error::Server(server) => {
+        mysql_async::Error::Server(server) if !CONNECTION_ENDED.contains(&server.code) => {
             format!("{} (error {})", server.message, server.code).into()
         }
         err => db_error(err),
@@ -1310,8 +1380,15 @@ fn connect_error(err: mysql_async::Error, mode: TlsMode) -> Error {
     message.into()
 }
 
+fn opening_error(err: mysql_async::Error) -> Error {
+    reconnect::plain(db_error(err))
+}
+
 pub fn db_error(err: mysql_async::Error) -> Error {
     match err {
+        mysql_async::Error::Server(server) if CONNECTION_ENDED.contains(&server.code) => {
+            reconnect::lost(server.message)
+        }
         mysql_async::Error::Server(server) => server.message.into(),
         mysql_async::Error::Driver(DriverError::UnknownAuthPlugin { name }) => format!(
             "The server asks for the {} authentication plugin, which Recordcrate doesn't support",
@@ -1321,8 +1398,11 @@ pub fn db_error(err: mysql_async::Error) -> Error {
         mysql_async::Error::Driver(DriverError::NoClientSslFlagFromServer) => {
             "The server does not support TLS".into()
         }
-        mysql_async::Error::Io(IoError::Io(err)) => err.to_string().into(),
-        mysql_async::Error::Io(IoError::Tls(err)) => format!("TLS error: {}", err).into(),
+        mysql_async::Error::Driver(DriverError::ConnectionClosed) => {
+            reconnect::lost("The server closed the connection")
+        }
+        mysql_async::Error::Io(IoError::Io(err)) => reconnect::lost(err),
+        mysql_async::Error::Io(IoError::Tls(err)) => reconnect::lost(format!("TLS error: {}", err)),
         err => err.to_string().into(),
     }
 }
