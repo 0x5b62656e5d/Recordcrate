@@ -3,6 +3,7 @@ import SwiftUI
 
 struct TabArea: View {
     @Environment(Workspace.self) private var workspace
+    @Environment(AppTheme.self) private var theme
 
     var body: some View {
         if let tab = workspace.activeTab {
@@ -130,7 +131,7 @@ struct TabArea: View {
                     }
                     .padding()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color(nsColor: .controlBackgroundColor))
+                    .background(Color(nsColor: theme.background ?? .controlBackgroundColor))
                 } else if tab.isLoading {
                     ProgressView()
                 }

@@ -2,6 +2,7 @@ import RecordcrateKit
 import SwiftUI
 
 struct StructureView: View {
+    @Environment(AppTheme.self) private var theme
     let editor: StructureEditor
     var total: Page.Total?
 
@@ -38,7 +39,7 @@ struct StructureView: View {
                 }
             }
         }
-        .background(Color(nsColor: .textBackgroundColor))
+        .background(Color(nsColor: theme.background ?? .textBackgroundColor))
         .overlay {
             if let error = editor.error {
                 VStack(spacing: 8) {
@@ -50,7 +51,7 @@ struct StructureView: View {
                 }
                 .padding()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color(nsColor: .controlBackgroundColor))
+                .background(Color(nsColor: theme.sidebar ?? .controlBackgroundColor))
             } else if editor.isLoading {
                 ProgressView()
             }
@@ -216,7 +217,7 @@ private struct CommentLine: View {
                     .font(.system(size: 14))
                     .foregroundStyle(comment.isEmpty ? .tertiary : .secondary)
                     .padding(.horizontal, isEdited ? 4 : 0)
-                    .background(isEdited ? Color.accentColor.opacity(0.15) : .clear, in: .rect(cornerRadius: 4))
+                    .background(isEdited ? AnyShapeStyle(.tint.opacity(0.15)) : AnyShapeStyle(.clear), in: .rect(cornerRadius: 4))
                 if isEdited { Tag("edited", tint: .accentColor) }
             }
             .tappable(editor.isEditable) { draft = comment }

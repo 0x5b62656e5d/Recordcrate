@@ -3,15 +3,6 @@ import RecordcrateKit
 import SwiftUI
 
 final class Editor: NSObject, NSTextViewDelegate {
-    private static let colors: [Token.Kind: NSColor] = [
-        .keyword: .systemPink,
-        .string: .systemOrange,
-        .number: .systemBlue,
-        .comment: .systemGray,
-        .quotedIdentifier: .systemTeal,
-        .parameter: .systemPurple,
-    ]
-
     let scroll = NSScrollView()
     let lexer: SQLLexer
     var catalog: ((Completer, Completer.Context) -> Catalog)?
@@ -21,6 +12,9 @@ final class Editor: NSObject, NSTextViewDelegate {
     private var gutter: Gutter?
     private var settings = EditorSettings(.standard)
     private let wraps: Bool?
+    private var colors: [Token.Kind: NSColor] = [:]
+    private var textColor = NSColor.textColor
+    private var accentColor = NSColor.controlAccentColor
     private var font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
     private let undo = UndoManager()
     private var isTyping = false
@@ -45,6 +39,10 @@ final class Editor: NSObject, NSTextViewDelegate {
         scroll.hasVerticalScroller = true
         scroll.drawsBackground = true
         text.delegate = self
+        text.appearanceChanged = { [weak self] in
+            guard let self else { return }
+            apply(self.settings)
+        }
         text.selectedTextAttributes = [.backgroundColor: NSColor.selectedTextBackgroundColor]
         text.isRichText = false
         text.importsGraphics = false
@@ -86,8 +84,9 @@ final class Editor: NSObject, NSTextViewDelegate {
         self.settings = settings
         font = NSFont(name: settings.font, size: settings.editorFontSize) ?? .monospacedSystemFont(ofSize: settings.editorFontSize, weight: .regular)
         let text = textView
+        paint(settings.theme(dark: text.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua))
         text.font = font
-        text.typingAttributes = [.font: font, .foregroundColor: NSColor.textColor, .paragraphStyle: paragraph]
+        text.typingAttributes = [.font: font, .foregroundColor: textColor, .paragraphStyle: paragraph]
         text.highlightsLine = settings.currentLine && text.isEditable
 
         text.textContainer?.widthTracksTextView = settings.wraps
@@ -107,6 +106,28 @@ final class Editor: NSObject, NSTextViewDelegate {
         scroll.rulersVisible = gutter?.isNeeded == true
         highlight()
         text.needsDisplay = true
+    }
+
+    private func paint(_ theme: EditorTheme) {
+        let background = NSColor.theme(theme.background) ?? .textBackgroundColor
+        let comment = NSColor.theme(theme.comment) ?? .systemGray
+        textColor = NSColor.theme(theme.text) ?? .textColor
+        accentColor = NSColor.theme(theme.accent) ?? .controlAccentColor
+        colors = [
+            .keyword: NSColor.theme(theme.keyword) ?? .systemPink,
+            .string: NSColor.theme(theme.string) ?? .systemOrange,
+            .number: NSColor.theme(theme.number) ?? .systemBlue,
+            .comment: comment,
+            .quotedIdentifier: NSColor.theme(theme.identifier) ?? .systemTeal,
+            .parameter: NSColor.theme(theme.parameter) ?? .systemPurple,
+        ]
+        textView.backgroundColor = background
+        scroll.backgroundColor = background
+        textView.insertionPointColor = theme.text == nil ? .textInsertionPointColor : textColor
+        textView.selectedTextAttributes = [.backgroundColor: theme.text == nil ? NSColor.selectedTextBackgroundColor : textColor.withAlphaComponent(0.22)]
+        textView.lineColor = (theme.text == nil ? NSColor.labelColor : textColor).withAlphaComponent(0.06)
+        gutter?.background = background
+        gutter?.numberColor = theme.text == nil ? .tertiaryLabelColor : comment
     }
 
     private var paragraph: NSParagraphStyle {
@@ -255,9 +276,9 @@ final class Editor: NSObject, NSTextViewDelegate {
         let tokens = lexer.tokens(in: storage.string)
 
         storage.beginEditing()
-        storage.addAttributes([.font: font, .foregroundColor: NSColor.textColor, .paragraphStyle: paragraph], range: NSRange(location: 0, length: storage.length))
+        storage.addAttributes([.font: font, .foregroundColor: textColor, .paragraphStyle: paragraph], range: NSRange(location: 0, length: storage.length))
         for token in tokens {
-            if let color = Self.colors[token.kind] { storage.addAttribute(.foregroundColor, value: color, range: token.range) }
+            if let color = colors[token.kind] { storage.addAttribute(.foregroundColor, value: color, range: token.range) }
         }
         storage.endEditing()
 
@@ -277,7 +298,7 @@ final class Editor: NSObject, NSTextViewDelegate {
         guard settings.currentStatement, text.isEditable, selection.length == 0,
               let statement = lexer.statement(at: selection.location, in: text.string),
               selection.location >= statement.location, selection.location <= NSMaxRange(statement) else { return }
-        layoutManager.addTemporaryAttribute(.backgroundColor, value: NSColor.controlAccentColor.withAlphaComponent(0.1), forCharacterRange: statement)
+        layoutManager.addTemporaryAttribute(.backgroundColor, value: accentColor.withAlphaComponent(0.1), forCharacterRange: statement)
     }
 }
 
@@ -296,13 +317,15 @@ struct SQLView: NSViewRepresentable {
     let text: String
     let dialect: Dialect
     var wraps: Bool?
+    var appearance: NSAppearance.Name?
 
     func makeCoordinator() -> Editor {
         Editor(dialect: dialect, isEditable: false, wraps: wraps)
     }
 
     func makeNSView(context: Context) -> NSScrollView {
-        context.coordinator.scroll
+        context.coordinator.scroll.appearance = appearance.flatMap(NSAppearance.init(named:))
+        return context.coordinator.scroll
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {

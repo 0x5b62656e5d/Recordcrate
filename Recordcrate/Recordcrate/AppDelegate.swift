@@ -6,6 +6,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let updater = Updater(repo: "0x5b62656e5d/Recordcrate")
     let workspace = Workspace()
     let shortcuts = Shortcuts()
+    lazy var theme = AppTheme()
 
     lazy var settingsWindow = SettingsWindow(panes: [
         SettingsPane("General", systemImage: "gearshape.fill") {
@@ -13,6 +14,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 RestoreTabsToggle()
             }
             SettingsDataSection()
+        },
+        SettingsPane("Appearance", systemImage: "paintpalette") {
+            AppearanceSettings()
         },
         SettingsPane("Query Editor", systemImage: "text.cursor") {
             EditorSettingsView()
@@ -25,6 +29,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         NSWindow.allowsAutomaticWindowTabbing = false
+        applyAppearance()
+        NotificationCenter.default.addObserver(self, selector: #selector(applyAppearance), name: UserDefaults.didChangeNotification, object: nil)
+    }
+
+    @objc private func applyAppearance() {
+        let name = Appearance.current.name
+        if NSApp.appearance?.name != name { NSApp.appearance = name.flatMap(NSAppearance.init(named:)) }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {

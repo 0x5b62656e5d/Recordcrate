@@ -16,6 +16,7 @@ protocol GridSource: AnyObject {
 struct Grid: NSViewRepresentable {
     @Environment(Shortcuts.self) private var shortcuts
     @AppStorage(EditorSettings.Key.zoom) private var zoom = 0
+    @Environment(AppTheme.self) private var theme
 
     let source: any GridSource
     var follow: ((Page.Column, String) -> Void)?
@@ -40,6 +41,7 @@ struct Grid: NSViewRepresentable {
         table.doubleAction = #selector(Coordinator.doubleClick(_:))
         table.menu = NSMenu()
         table.menu?.delegate = context.coordinator
+        table.headerView = GridHeader(frame: table.headerView?.frame ?? .zero)
         table.headerView?.menu = NSMenu()
         table.headerView?.menu?.delegate = context.coordinator
 
@@ -55,6 +57,7 @@ struct Grid: NSViewRepresentable {
         context.coordinator.follow = follow
         context.coordinator.shortcuts = shortcuts
         context.coordinator.zoom(zoom, in: scroll)
+        context.coordinator.paint(theme, in: scroll)
         context.coordinator.show(source, in: scroll)
     }
 
@@ -70,6 +73,12 @@ struct Grid: NSViewRepresentable {
         private var nullFont = NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
         private var characterWidth: CGFloat = 0
         private var zoom: Int?
+        private var palette: EditorTheme?
+        private var textColor = NSColor.labelColor
+        private var mutedColor = NSColor.secondaryLabelColor
+        private var stripe: NSColor?
+        private var selectionColor: NSColor?
+        private var accentColor = NSColor.controlAccentColor
 
         private var source: (any GridSource)?
         private var columns: [Page.Column] = []
@@ -98,6 +107,32 @@ struct Grid: NSViewRepresentable {
             guard !isFirst else { return }
             rebuild(table)
             table.tableColumns.first?.width = width(String(offset + rows.count).count)
+        }
+
+        func paint(_ theme: AppTheme, in scroll: NSScrollView) {
+            guard theme.theme != palette, let table = scroll.documentView as? NSTableView else { return }
+            let isFirst = palette == nil
+            palette = theme.theme
+            textColor = theme.text ?? .labelColor
+            mutedColor = theme.muted ?? .secondaryLabelColor
+            stripe = theme.surface.map { $0.withAlphaComponent(0.35) }
+            selectionColor = theme.accent.map { $0.withAlphaComponent(0.35) }
+            accentColor = theme.accent ?? .controlAccentColor
+            table.backgroundColor = theme.background ?? .controlBackgroundColor
+            table.usesAlternatingRowBackgroundColors = !theme.isThemed
+            (table.headerView as? GridHeader)?.paint(fill: theme.sidebar, text: theme.text, muted: theme.muted)
+            guard !isFirst else { return }
+            rebuild(table)
+            table.tableColumns.first?.width = width(String(offset + rows.count).count)
+        }
+
+        func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+            guard stripe != nil || selectionColor != nil else { return nil }
+            let view = tableView.makeView(withIdentifier: GridRow.identifier, owner: nil) as? GridRow ?? GridRow()
+            view.identifier = GridRow.identifier
+            view.stripe = row.isMultiple(of: 2) ? nil : stripe
+            view.selection = selectionColor
+            return view
         }
 
         func show(_ source: any GridSource, in scroll: NSScrollView) {
@@ -170,16 +205,16 @@ struct Grid: NSViewRepresentable {
             if tableColumn.identifier == Self.number {
                 field.stringValue = String(offset + row + 1)
                 field.font = font
-                field.textColor = .secondaryLabelColor
+                field.textColor = mutedColor
                 field.alignment = .right
             } else if let index = Int(tableColumn.identifier.rawValue) {
                 let edit = tab?.edit(row, index) ?? .value(rows[row][index])
                 let placeholder = edit == .default ? "DEFAULT" : edit.text == nil ? "NULL" : nil
                 field.stringValue = placeholder ?? edit.text?.components(separatedBy: .newlines).joined(separator: " ") ?? ""
                 field.font = placeholder == nil ? font : nullFont
-                field.textColor = placeholder == nil ? .labelColor : .tertiaryLabelColor
+                field.textColor = placeholder == nil ? textColor : mutedColor.withAlphaComponent(0.7)
                 field.alignment = [.integer, .float, .decimal].contains(columns[index].kind) ? .right : .left
-                if status == nil, changes.edits[row]?[index] != nil { cell.tint = .controlAccentColor }
+                if status == nil, changes.edits[row]?[index] != nil { cell.tint = accentColor }
                 if let follow, columns[index].references != nil, row < rows.count, let value = rows[row][index] {
                     let column = columns[index]
                     cell.link = { follow(column, value) }
@@ -189,7 +224,7 @@ struct Grid: NSViewRepresentable {
                     paragraph.alignment = field.alignment
                     field.attributedStringValue = NSAttributedString(string: field.stringValue, attributes: [
                         .font: field.font ?? font,
-                        .foregroundColor: NSColor.secondaryLabelColor,
+                        .foregroundColor: mutedColor,
                         .strikethroughStyle: NSUnderlineStyle.single.rawValue,
                         .paragraphStyle: paragraph,
                     ])
@@ -360,7 +395,7 @@ struct Grid: NSViewRepresentable {
             field.drawsBackground = true
             field.backgroundColor = .textBackgroundColor
             field.font = font
-            field.textColor = .labelColor
+            field.textColor = textColor
             field.stringValue = tab.edit(row, index).text ?? ""
             field.delegate = self
             return table.window?.makeFirstResponder(field) == true
@@ -410,8 +445,8 @@ struct Grid: NSViewRepresentable {
             table.reloadData()
 
             for (index, column) in columns.enumerated() {
-                let header = NSMutableAttributedString(string: column.name, attributes: [.foregroundColor: NSColor.labelColor])
-                header.append(NSAttributedString(string: "  \(column.type)", attributes: [.foregroundColor: NSColor.secondaryLabelColor]))
+                let header = NSMutableAttributedString(string: column.name, attributes: [.foregroundColor: textColor])
+                header.append(NSAttributedString(string: "  \(column.type)", attributes: [.foregroundColor: mutedColor]))
                 header.addAttribute(.font, value: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize + CGFloat(zoom ?? 0)), range: NSRange(location: 0, length: header.length))
 
                 let tableColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(String(index)))
@@ -429,6 +464,60 @@ struct Grid: NSViewRepresentable {
         private func width(_ characters: Int) -> CGFloat {
             CGFloat(characters) * characterWidth + 24
         }
+    }
+}
+
+// A theme's own stripes and selection, which NSTableView only draws in system colours.
+private final class GridRow: NSTableRowView {
+    static let identifier = NSUserInterfaceItemIdentifier("row")
+
+    var stripe: NSColor?
+    var selection: NSColor?
+
+    override func drawBackground(in dirtyRect: NSRect) {
+        super.drawBackground(in: dirtyRect)
+        guard let stripe else { return }
+        stripe.setFill()
+        bounds.fill()
+    }
+
+    override func drawSelection(in dirtyRect: NSRect) {
+        guard let selection else { return super.drawSelection(in: dirtyRect) }
+        (isEmphasized ? selection : selection.withAlphaComponent(0.2)).setFill()
+        bounds.fill()
+    }
+}
+
+// NSTableHeaderView only draws the system's header; a theme draws its own titles over its own fill.
+private final class GridHeader: NSTableHeaderView {
+    private var fill: NSColor?
+    private var muted: NSColor?
+
+    func paint(fill: NSColor?, text: NSColor?, muted: NSColor?) {
+        self.fill = fill
+        self.muted = muted
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let fill, let tableView else { return super.draw(dirtyRect) }
+        fill.setFill()
+        bounds.fill()
+        let line = (muted ?? .separatorColor).withAlphaComponent(0.3)
+        for (index, column) in tableView.tableColumns.enumerated() {
+            let rect = headerRect(ofColumn: index)
+            guard rect.intersects(dirtyRect) else { continue }
+            let title = column.headerCell.attributedStringValue
+            let size = title.size()
+            title.draw(in: NSRect(x: rect.minX + 6, y: rect.midY - size.height / 2, width: rect.width - 22, height: size.height))
+            if let indicator = tableView.indicatorImage(in: column) {
+                indicator.draw(in: NSRect(x: rect.maxX - 16, y: rect.midY - 5, width: 9, height: 10))
+            }
+            line.setFill()
+            NSRect(x: rect.maxX - 1, y: rect.minY + 4, width: 1, height: rect.height - 8).fill()
+        }
+        line.setFill()
+        NSRect(x: bounds.minX, y: bounds.maxY - 1, width: bounds.width, height: 1).fill()
     }
 }
 

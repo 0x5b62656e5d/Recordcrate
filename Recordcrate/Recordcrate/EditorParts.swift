@@ -2,11 +2,18 @@ import AppKit
 
 final class EditorTextView: NSTextView {
     var highlightsLine = false
+    var lineColor = NSColor.labelColor.withAlphaComponent(0.06)
+    var appearanceChanged = {}
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        appearanceChanged()
+    }
 
     override func drawBackground(in rect: NSRect) {
         super.drawBackground(in: rect)
         guard highlightsLine, let line = currentLine() else { return }
-        NSColor.labelColor.withAlphaComponent(0.06).setFill()
+        lineColor.setFill()
         line.fill()
     }
 
@@ -34,6 +41,8 @@ final class Gutter: NSRulerView {
     var lines: [Int] = [0]
     var starts: [Int] = []
     var run: (Int) -> Void = { _ in }
+    var background = NSColor.textBackgroundColor
+    var numberColor = NSColor.tertiaryLabelColor
 
     private var font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
 
@@ -60,7 +69,7 @@ final class Gutter: NSRulerView {
     }
 
     override func drawHashMarksAndLabels(in rect: NSRect) {
-        NSColor.textBackgroundColor.setFill()
+        background.setFill()
         bounds.fill()
         guard let text = clientView as? NSTextView, let layoutManager = text.layoutManager, let container = text.textContainer else { return }
 
@@ -79,12 +88,12 @@ final class Gutter: NSRulerView {
             let isCurrent = caret >= start && caret < end
 
             if showsNumbers {
-                let label = NSAttributedString(string: "\(index + 1)", attributes: [.font: font, .foregroundColor: isCurrent ? NSColor.labelColor : NSColor.tertiaryLabelColor])
+                let label = NSAttributedString(string: "\(index + 1)", attributes: [.font: font, .foregroundColor: isCurrent ? numberColor.withAlphaComponent(1) : numberColor])
                 let size = label.size()
                 label.draw(at: NSPoint(x: ruleThickness - size.width - 8, y: y + (fragment.height - size.height) / 2))
             }
             if showsRuns, starts.contains(where: { $0 >= start && $0 < end }), let image = NSImage(systemSymbolName: "play.fill", accessibilityDescription: "Run") {
-                let tinted = image.withSymbolConfiguration(.init(pointSize: 8, weight: .bold).applying(.init(paletteColors: [.secondaryLabelColor])))
+                let tinted = image.withSymbolConfiguration(.init(pointSize: 8, weight: .bold).applying(.init(paletteColors: [numberColor])))
                 tinted?.draw(in: NSRect(x: 6, y: y + (fragment.height - 10) / 2, width: 9, height: 10))
             }
             index += 1
@@ -115,5 +124,19 @@ final class Gutter: NSRulerView {
         let digits = CGFloat(max(String(lines.count).count, 2))
         let numbers = showsNumbers ? digits * font.maximumAdvancement.width + 12 : 0
         ruleThickness = (showsRuns ? 20 : 4) + numbers
+    }
+}
+
+extension NSColor {
+    private static let system: [String: NSColor] = [
+        "systemPink": .systemPink, "systemOrange": .systemOrange, "systemBlue": .systemBlue, "systemGray": .systemGray, "systemTeal": .systemTeal, "systemPurple": .systemPurple,
+    ]
+
+    // A theme colour: "#rrggbb", or the name of a system colour, which keeps following the appearance.
+    static func theme(_ value: String?) -> NSColor? {
+        guard let value else { return nil }
+        if let color = system[value] { return color }
+        guard value.hasPrefix("#"), value.count == 7, let rgb = Int(value.dropFirst(), radix: 16) else { return nil }
+        return NSColor(srgbRed: CGFloat(rgb >> 16 & 0xFF) / 255, green: CGFloat(rgb >> 8 & 0xFF) / 255, blue: CGFloat(rgb & 0xFF) / 255, alpha: 1)
     }
 }

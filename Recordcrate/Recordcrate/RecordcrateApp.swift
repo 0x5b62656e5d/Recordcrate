@@ -10,6 +10,7 @@ import Truss
             ContentView()
                 .environment(delegate.workspace)
                 .environment(delegate.shortcuts)
+                .environment(delegate.theme)
         }
         .commands {
             CommandGroup(after: .appInfo) {

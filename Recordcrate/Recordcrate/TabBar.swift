@@ -3,6 +3,7 @@ import SwiftUI
 
 struct TabBar: View {
     @Environment(Workspace.self) private var workspace
+    @Environment(AppTheme.self) private var theme
     @Environment(\.colorScheme) private var colorScheme
     @State private var width: CGFloat = 0
     @State private var dragging: Node?
@@ -37,7 +38,13 @@ struct TabBar: View {
         }
         .scrollIndicators(.never)
         .frame(height: 38)
-        .background(Color(nsColor: .controlBackgroundColor).overlay(.black.opacity(colorScheme == .dark ? 0.3 : 0.08)))
+        .background {
+            if let sidebar = theme.sidebar {
+                Color(nsColor: sidebar)
+            } else {
+                Color(nsColor: .controlBackgroundColor).overlay(.black.opacity(colorScheme == .dark ? 0.3 : 0.08))
+            }
+        }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
     }
 
@@ -72,6 +79,7 @@ private struct TabItem: View {
     let width: CGFloat
 
     @Environment(Workspace.self) private var workspace
+    @Environment(AppTheme.self) private var theme
     @State private var isHovering = false
 
     var body: some View {
@@ -115,7 +123,7 @@ private struct TabItem: View {
         }
         .padding(.horizontal, 10)
         .frame(width: width, height: 38)
-        .background(isActive ? Color(nsColor: .controlBackgroundColor) : .clear, ignoresSafeAreaEdges: [])
+        .background(isActive ? Color(nsColor: theme.background ?? .controlBackgroundColor) : .clear, ignoresSafeAreaEdges: [])
         .overlay(alignment: .top) {
             if isActive { Rectangle().fill(.tint).frame(height: 2) }
         }

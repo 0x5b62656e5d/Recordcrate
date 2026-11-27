@@ -138,7 +138,7 @@ private struct Field: View {
         .labelsHidden()
         .pickerStyle(.menu)
         .padding(2)
-        .background(isStaged ? Color.accentColor.opacity(0.18) : .clear, in: .rect(cornerRadius: 6))
+        .background(isStaged ? AnyShapeStyle(.tint.opacity(0.18)) : AnyShapeStyle(.clear), in: .rect(cornerRadius: 6))
     }
 }
 
@@ -225,7 +225,7 @@ private struct TextBox: View {
 
 private extension View {
     func fieldBackground(_ isStaged: Bool) -> some View {
-        background(isStaged ? Color.accentColor.opacity(0.18) : Color(nsColor: .textBackgroundColor), in: .rect(cornerRadius: 5))
+        background(isStaged ? AnyShapeStyle(.tint.opacity(0.18)) : AnyShapeStyle(Color(nsColor: .textBackgroundColor)), in: .rect(cornerRadius: 5))
             .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(.separator))
     }
 }

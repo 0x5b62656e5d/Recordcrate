@@ -170,7 +170,7 @@ extension View {
 
     func editingCard() -> some View {
         background(Color(nsColor: .controlBackgroundColor), in: .rect(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.accentColor))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.tint))
     }
 }
 

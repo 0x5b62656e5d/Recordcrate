@@ -3,6 +3,7 @@ import SwiftUI
 
 struct ContentView: View {
     @Environment(Workspace.self) private var workspace
+    @Environment(AppTheme.self) private var theme
     @Environment(\.undoManager) private var undoManager
 
     var body: some View {
@@ -10,13 +11,17 @@ struct ContentView: View {
 
         NavigationSplitView {
             Sidebar()
+                .scrollContentBackground(theme.isThemed ? .hidden : .automatic)
+                .background(theme.sidebar.map { Color(nsColor: $0) } ?? .clear)
         } detail: {
             TabArea()
+                .background(theme.background.map { Color(nsColor: $0) } ?? .clear)
                 .toolbar {
                     ToolbarItem(placement: .navigation) { DatabaseSwitcher() }
                 }
                 .inspector(isPresented: Binding { workspace.showsInspector && workspace.activeStructure == nil } set: { if workspace.activeStructure == nil { workspace.showsInspector = $0 } }) {
                     Inspector()
+                        .background(theme.sidebar.map { Color(nsColor: $0) } ?? .clear)
                         .inspectorColumnWidth(min: 240, ideal: 280, max: 420)
                         .toolbar {
                             Spacer()
@@ -25,6 +30,7 @@ struct ContentView: View {
                 }
         }
         .frame(minWidth: 720, minHeight: 420)
+        .themed(theme)
         .overlay {
             if let mode = workspace.palette { Palette(mode: mode) }
         }

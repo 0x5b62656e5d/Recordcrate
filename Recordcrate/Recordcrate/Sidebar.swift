@@ -73,7 +73,7 @@ struct Sidebar: View {
                 HStack(spacing: 6) {
                     Text(database).fontWeight(isCurrent(node) ? .bold : nil)
                     if isCurrent(node) {
-                        Circle().fill(Color.accentColor).frame(width: 6, height: 6)
+                        Circle().fill(.tint).frame(width: 6, height: 6)
                     }
                 }
             } icon: {
