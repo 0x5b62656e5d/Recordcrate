@@ -168,6 +168,7 @@ struct Editing: Equatable {
     }
 
     @ObservationIgnored private var columns: [Node: [Catalog.Column]] = [:]
+    @ObservationIgnored private var reconnects: [UUID: Int] = [:]
     @ObservationIgnored private var importLimits: [UUID: Int] = [:]
     private var processes: [UUID: DriverProcess] = [:]
     private var tunnels: [UUID: SSHTunnel] = [:]
@@ -305,6 +306,7 @@ struct Editing: Equatable {
     }
 
     private func drop(_ id: UUID, keepsTabs: Bool = false) {
+        if !keepsTabs { reconnects[id] = nil }
         if keepsTabs {
             for tab in tabs where tab.id.connection == id { forget(tab) }
             tabs = tabs.map { tab in tab.id.connection == id ? tab.saved.map { .dormant(DormantTab($0)) } ?? tab : tab }
@@ -635,6 +637,7 @@ struct Editing: Equatable {
             importLimits[id] = connected.importLimit
             if current == nil { current = DatabaseRef(connection: id, database: connected.database) }
             databases[id] = try await process.databases()
+            reconnects[id] = nil
             loading.remove(node)
             wake()
         } catch {
@@ -859,13 +862,31 @@ struct Editing: Equatable {
 
     private func tunnelClosed(_ id: UUID, reason: String) {
         drop(id, keepsTabs: true)
-        errors[.connection(id)] = "SSH tunnel closed: \(reason)"
+        reconnect(id, after: "SSH tunnel closed: \(reason)")
     }
 
     private func exited(_ process: DriverProcess, connection id: UUID) {
         guard processes[id] === process else { return }
         drop(id, keepsTabs: true)
-        errors[.connection(id)] = DriverError.exited.localizedDescription
+        reconnect(id, after: DriverError.exited.localizedDescription)
+    }
+
+    // A tunnel that died with sleep or a crashed driver comes back on its own a few times, when it needs no password typed.
+    private func reconnect(_ id: UUID, after reason: String) {
+        let node = Node.connection(id)
+        let attempt = reconnects[id, default: 0]
+        guard let connection = connection(id), attempt < 3, connection.passwordPolicy == .keychain,
+              !connection.ssh.enabled || connection.ssh.auth != .password || connection.ssh.passwordPolicy == .keychain else {
+            errors[node] = reason
+            return
+        }
+        reconnects[id] = attempt + 1
+        errors[node] = "\(reason) Reconnecting…"
+        Task {
+            try? await Task.sleep(for: .seconds(1 << attempt))
+            guard !isOpen(id), errors[node]?.hasSuffix("Reconnecting…") == true else { return }
+            open(id)
+        }
     }
 
     private func persist() {
