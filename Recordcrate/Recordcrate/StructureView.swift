@@ -33,9 +33,13 @@ struct StructureView: View {
                 VStack(spacing: 0) {
                     header
                         .padding([.horizontal, .top], 30)
-                        .padding(.bottom, 20)
-                    Divider()
-                    if editor.pane == .triggers { triggers } else { ddl }
+                        .padding(.bottom, 24)
+                    Group {
+                        if editor.pane == .triggers { triggers } else { ddl }
+                    }
+                    .clipShape(.rect(cornerRadius: 8))
+                    .container(nil)
+                    .padding([.horizontal, .bottom], 30)
                 }
             }
         }
@@ -144,6 +148,7 @@ struct StructureView: View {
                 }
                 .frame(minHeight: 100)
                 SQLView(text: selected?.value.definition ?? "", dialect: editor.engine.dialect)
+                    .padding(10)
                     .frame(minHeight: 100)
             }
             Divider()
@@ -172,6 +177,7 @@ struct StructureView: View {
 
         return VStack(spacing: 0) {
             SQLView(text: ddl, dialect: editor.engine.dialect)
+                .padding(10)
             Divider()
             HStack {
                 Spacer()
