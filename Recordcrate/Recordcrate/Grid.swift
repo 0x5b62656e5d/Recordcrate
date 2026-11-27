@@ -15,6 +15,7 @@ protocol GridSource: AnyObject {
 
 struct Grid: NSViewRepresentable {
     @Environment(Shortcuts.self) private var shortcuts
+    @AppStorage(EditorSettings.Key.zoom) private var zoom = 0
 
     let source: any GridSource
     var follow: ((Page.Column, String) -> Void)?
@@ -26,7 +27,6 @@ struct Grid: NSViewRepresentable {
     func makeNSView(context: Context) -> NSScrollView {
         let table = GridTable()
         table.style = .fullWidth
-        table.rowHeight = 30
         table.intercellSpacing = .zero
         table.usesAlternatingRowBackgroundColors = true
         table.allowsMultipleSelection = true
@@ -54,6 +54,7 @@ struct Grid: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         context.coordinator.follow = follow
         context.coordinator.shortcuts = shortcuts
+        context.coordinator.zoom(zoom, in: scroll)
         context.coordinator.show(source, in: scroll)
     }
 
@@ -63,9 +64,12 @@ struct Grid: NSViewRepresentable {
         }
 
         private static let number = NSUserInterfaceItemIdentifier("#")
-        private static let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
-        private static let nullFont = NSFont(descriptor: font.fontDescriptor.withSymbolicTraits(.italic), size: 12) ?? font
-        private static let characterWidth = "0".size(withAttributes: [.font: font]).width
+        private static let size: CGFloat = 12
+
+        private var font = NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+        private var nullFont = NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+        private var characterWidth: CGFloat = 0
+        private var zoom: Int?
 
         private var source: (any GridSource)?
         private var columns: [Page.Column] = []
@@ -80,6 +84,20 @@ struct Grid: NSViewRepresentable {
 
         var tab: BrowseTab? {
             source as? BrowseTab
+        }
+
+        func zoom(_ zoom: Int, in scroll: NSScrollView) {
+            guard zoom != self.zoom, let table = scroll.documentView as? NSTableView else { return }
+            let isFirst = self.zoom == nil
+            self.zoom = zoom
+            let size = Self.size + CGFloat(zoom)
+            font = .monospacedSystemFont(ofSize: size, weight: .regular)
+            nullFont = NSFont(descriptor: font.fontDescriptor.withSymbolicTraits(.italic), size: size) ?? font
+            characterWidth = "0".size(withAttributes: [.font: font]).width
+            table.rowHeight = (size * 2.5).rounded()
+            guard !isFirst else { return }
+            rebuild(table)
+            table.tableColumns.first?.width = width(String(offset + rows.count).count)
         }
 
         func show(_ source: any GridSource, in scroll: NSScrollView) {
@@ -151,14 +169,14 @@ struct Grid: NSViewRepresentable {
 
             if tableColumn.identifier == Self.number {
                 field.stringValue = String(offset + row + 1)
-                field.font = Self.font
+                field.font = font
                 field.textColor = .secondaryLabelColor
                 field.alignment = .right
             } else if let index = Int(tableColumn.identifier.rawValue) {
                 let edit = tab?.edit(row, index) ?? .value(rows[row][index])
                 let placeholder = edit == .default ? "DEFAULT" : edit.text == nil ? "NULL" : nil
                 field.stringValue = placeholder ?? edit.text?.components(separatedBy: .newlines).joined(separator: " ") ?? ""
-                field.font = placeholder == nil ? Self.font : Self.nullFont
+                field.font = placeholder == nil ? font : nullFont
                 field.textColor = placeholder == nil ? .labelColor : .tertiaryLabelColor
                 field.alignment = [.integer, .float, .decimal].contains(columns[index].kind) ? .right : .left
                 if status == nil, changes.edits[row]?[index] != nil { cell.tint = .controlAccentColor }
@@ -170,7 +188,7 @@ struct Grid: NSViewRepresentable {
                     let paragraph = NSMutableParagraphStyle()
                     paragraph.alignment = field.alignment
                     field.attributedStringValue = NSAttributedString(string: field.stringValue, attributes: [
-                        .font: field.font ?? Self.font,
+                        .font: field.font ?? font,
                         .foregroundColor: NSColor.secondaryLabelColor,
                         .strikethroughStyle: NSUnderlineStyle.single.rawValue,
                         .paragraphStyle: paragraph,
@@ -341,7 +359,7 @@ struct Grid: NSViewRepresentable {
             field.isEditable = true
             field.drawsBackground = true
             field.backgroundColor = .textBackgroundColor
-            field.font = Self.font
+            field.font = font
             field.textColor = .labelColor
             field.stringValue = tab.edit(row, index).text ?? ""
             field.delegate = self
@@ -394,7 +412,7 @@ struct Grid: NSViewRepresentable {
             for (index, column) in columns.enumerated() {
                 let header = NSMutableAttributedString(string: column.name, attributes: [.foregroundColor: NSColor.labelColor])
                 header.append(NSAttributedString(string: "  \(column.type)", attributes: [.foregroundColor: NSColor.secondaryLabelColor]))
-                header.addAttribute(.font, value: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize), range: NSRange(location: 0, length: header.length))
+                header.addAttribute(.font, value: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize + CGFloat(zoom ?? 0)), range: NSRange(location: 0, length: header.length))
 
                 let tableColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(String(index)))
                 tableColumn.headerCell.attributedStringValue = header
@@ -409,7 +427,7 @@ struct Grid: NSViewRepresentable {
         }
 
         private func width(_ characters: Int) -> CGFloat {
-            CGFloat(characters) * Self.characterWidth + 24
+            CGFloat(characters) * characterWidth + 24
         }
     }
 }

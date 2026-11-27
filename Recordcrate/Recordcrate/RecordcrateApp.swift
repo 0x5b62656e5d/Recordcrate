@@ -89,7 +89,7 @@ import Truss
     }
 
     private func item(_ command: AppCommand) -> some View {
-        Button(command.title) { delegate.workspace.perform(command) }
+        Button(delegate.workspace.title(for: command)) { delegate.workspace.perform(command) }
             .keyboardShortcut(delegate.shortcuts[command]?.keyboardShortcut)
             .disabled(!delegate.workspace.canPerform(command))
     }

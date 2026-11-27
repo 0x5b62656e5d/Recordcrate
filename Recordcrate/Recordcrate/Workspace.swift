@@ -81,6 +81,7 @@ struct Editing: Equatable {
     var dropping: Node?
     var queries = 0
     var showsInspector = false
+    var textZoom = EditorSettings(.standard).zoom
     var importing: Import?
     var exporting: Export?
     var palette: Palette.Mode?

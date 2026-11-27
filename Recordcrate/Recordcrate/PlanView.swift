@@ -10,6 +10,7 @@ struct PlanView: View {
     let plan: Plan
 
     @State private var mode = Mode.tree
+    @AppStorage(EditorSettings.Key.zoom) private var zoom = 0
     @State private var expanded: Set<Int> = []
 
     var body: some View {
@@ -44,7 +45,7 @@ struct PlanView: View {
     private var text: some View {
         ScrollView([.horizontal, .vertical]) {
             Text(plan.text)
-                .font(.system(size: 12, design: .monospaced))
+                .font(.system(size: 12 + CGFloat(zoom), design: .monospaced))
                 .textSelection(.enabled)
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -113,8 +114,9 @@ struct PlanView: View {
                 }
             }
             .monospacedDigit()
+            .font(.system(size: 13 + CGFloat(zoom)))
             .padding(.horizontal, 14)
-            .frame(height: 28)
+            .frame(height: 28 + 2 * CGFloat(zoom))
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
@@ -147,7 +149,7 @@ struct PlanView: View {
                         .foregroundStyle(.secondary)
                         .frame(width: 140, alignment: .trailing)
                     Text(detail.value)
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(.system(size: 11 + CGFloat(zoom), design: .monospaced))
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }

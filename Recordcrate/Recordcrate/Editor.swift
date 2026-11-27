@@ -84,7 +84,7 @@ final class Editor: NSObject, NSTextViewDelegate {
         var settings = settings
         settings.wraps = wraps ?? settings.wraps
         self.settings = settings
-        font = NSFont(name: settings.font, size: settings.fontSize) ?? .monospacedSystemFont(ofSize: settings.fontSize, weight: .regular)
+        font = NSFont(name: settings.font, size: settings.editorFontSize) ?? .monospacedSystemFont(ofSize: settings.editorFontSize, weight: .regular)
         let text = textView
         text.font = font
         text.typingAttributes = [.font: font, .foregroundColor: NSColor.textColor, .paragraphStyle: paragraph]

@@ -23,7 +23,9 @@ extension Workspace {
         case .export: canExport
         case .createTable: target.map { isOpen($0.connection) && has($0.connection, .alter) && connection($0.connection)?.safeMode != .readOnly } == true
         case .showRelationships: target.map { isOpen($0.connection) && has($0.connection, .graph) } == true
-        case .zoomIn, .zoomOut, .zoomToFit: activeGraph != nil
+        case .zoomIn: activeGraph != nil || textZoom < EditorSettings.zooms.upperBound
+        case .zoomOut: activeGraph != nil || textZoom > EditorSettings.zooms.lowerBound
+        case .zoomToFit: activeGraph != nil || textZoom != 0
         }
     }
 
@@ -57,15 +59,25 @@ extension Workspace {
         case .export: export()
         case .createTable: if let target { createTable(in: .database(target.connection, target.database)) }
         case .showRelationships: if let target { showGraph(.database(target.connection, target.database)) }
-        case .zoomIn: activeGraph?.view?.zoom(by: 1.25)
-        case .zoomOut: activeGraph?.view?.zoom(by: 0.8)
-        case .zoomToFit: activeGraph?.view?.fit()
+        case .zoomIn: if let activeGraph { activeGraph.view?.zoom(by: 1.25) } else { zoomText(to: textZoom + 1) }
+        case .zoomOut: if let activeGraph { activeGraph.view?.zoom(by: 0.8) } else { zoomText(to: textZoom - 1) }
+        case .zoomToFit: if let activeGraph { activeGraph.view?.fit() } else { zoomText(to: 0) }
         }
     }
 
     private var canImport: Bool {
         guard let target, isOpen(target.connection), connection(target.connection)?.safeMode != .readOnly else { return false }
         return has(target.connection, .import) || has(target.connection, .execute) && !has(target.connection, .keys)
+    }
+
+    func title(for command: AppCommand) -> String {
+        command == .zoomToFit && activeGraph != nil ? "Zoom to Fit" : command.title
+    }
+
+    // Every editor and grid reads the zoom from the defaults; the copy here keeps the menu current.
+    private func zoomText(to zoom: Int) {
+        textZoom = min(max(zoom, EditorSettings.zooms.lowerBound), EditorSettings.zooms.upperBound)
+        if textZoom == 0 { UserDefaults.standard.removeObject(forKey: EditorSettings.Key.zoom) } else { UserDefaults.standard.set(textZoom, forKey: EditorSettings.Key.zoom) }
     }
 
     private var hasPendingChanges: Bool {

@@ -6,6 +6,8 @@ struct JSONView: NSViewRepresentable {
     let columns: [Page.Column]
     let rows: [[String?]]
 
+    @AppStorage(EditorSettings.Key.zoom) private var zoom = 0
+
     private static let encoder = {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
@@ -50,6 +52,7 @@ struct JSONView: NSViewRepresentable {
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let text = scroll.documentView as? NSTextView else { return }
+        text.font = .monospacedSystemFont(ofSize: 12 + CGFloat(zoom), weight: .regular)
         let json = Self.json(columns: columns, rows: rows)
         if text.string != json { text.string = json }
     }

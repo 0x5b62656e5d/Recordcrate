@@ -28,9 +28,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // ⌃⇥ and ⌃⇧⇥ cycle tabs as in Safari and Xcode, alongside the configurable shortcuts.
+        // ⌃⇥ and ⌃⇧⇥ cycle tabs as in Safari and Xcode, and ⌘+ zooms like ⌘=, alongside the configurable shortcuts.
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             let modifiers = event.modifierFlags.intersection([.control, .shift, .option, .command])
+            if let self, modifiers == [.command, .shift], event.charactersIgnoringModifiers == "+" || event.keyCode == 24, shortcuts[.zoomIn] == AppCommand.zoomIn.shortcut {
+                if workspace.canPerform(.zoomIn) { workspace.perform(.zoomIn) }
+                return nil
+            }
             guard let self, event.keyCode == 48, modifiers == .control || modifiers == [.control, .shift], event.window?.attachedSheet == nil else { return event }
             workspace.selectTab(offset: modifiers.contains(.shift) ? -1 : 1)
             return nil
