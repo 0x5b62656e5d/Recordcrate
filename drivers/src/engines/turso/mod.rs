@@ -15,8 +15,9 @@ use crate::engines::turso::hrana::{
 };
 use crate::engines::{
     Applied, Column, Connected, Named, Object, Outcome, Page, READ_ONLY, keyword, required,
+    unrenderable,
 };
-use crate::params::{Alter, Apply, Browse, Connect, Execute, Explain, Import, Structure};
+use crate::params::{Alter, Apply, Browse, Connect, Execute, Explain, Import, Source, Structure};
 use reqwest::Url;
 use rusqlite::Connection;
 use rusqlite::types::Value;
@@ -209,6 +210,15 @@ impl Session {
             affected: Some(affected),
             statements,
         })
+    }
+
+    pub async fn definition(&self, params: &Source) -> Result<String, Error> {
+        self.named(&params.database)?;
+        if params.kind != "view" {
+            return Err(unrenderable("Turso", &params.kind));
+        }
+
+        sqlite::definition(&self.mirror().await?, "Turso", &params.kind, &params.object)
     }
 
     pub async fn structure(&self, params: Structure) -> Result<Definition, Error> {

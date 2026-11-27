@@ -266,10 +266,31 @@ async fn clean(server: &Server, scratch: &Scratch) {
         if !name.starts_with(&scratch.prefix) {
             continue;
         }
-        let what: &str = if kind == "VIEW" { "VIEW" } else { "TABLE" };
+        let what: &str = match kind.as_str() {
+            "VIEW" => "VIEW",
+            "SEQUENCE" => "SEQUENCE",
+            _ => "TABLE",
+        };
         conn.query_drop(format!("DROP {} `{}`", what, name.replace('`', "``")))
             .await
             .expect("drop scratch table");
+    }
+    let routines: Vec<Row> = conn
+        .exec(
+            "SELECT ROUTINE_NAME, ROUTINE_TYPE FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ?",
+            (&scratch.database,),
+        )
+        .await
+        .expect("list scratch routines");
+    for row in routines {
+        let name: String = row.get(0).expect("name");
+        let kind: String = row.get(1).expect("kind");
+        if !name.starts_with(&scratch.prefix) {
+            continue;
+        }
+        conn.query_drop(format!("DROP {} `{}`", kind, name.replace('`', "``")))
+            .await
+            .expect("drop scratch routine");
     }
 }
 
@@ -551,9 +572,9 @@ async fn catalog_and_browse(server: Server) {
             ours,
             vec![
                 json!({ "name": scratch.name("items"), "kind": "table" }),
-                json!({ "name": scratch.name("items_view"), "kind": "view" }),
                 json!({ "name": scratch.name("types"), "kind": "table" }),
                 json!({ "name": scratch.name("weird `name`"), "kind": "table" }),
+                json!({ "name": scratch.name("items_view"), "kind": "view" }),
             ]
         );
 
@@ -2848,6 +2869,232 @@ async fn import_transactions(server: Server) {
         .await
         .unwrap();
         assert_eq!(count().await, 1020);
+    })
+    .await;
+}
+
+const SOURCE_SQL: &str = r#"
+CREATE TABLE {p}src (
+    id int AUTO_INCREMENT PRIMARY KEY,
+    name varchar(20) NOT NULL DEFAULT 'x',
+    n int NOT NULL DEFAULT 1,
+    twice int GENERATED ALWAYS AS (n * 2) STORED,
+    KEY {p}src_name (name)
+);
+INSERT INTO {p}src (name, n) VALUES ('a', 1), ('b', 2);
+"#;
+
+const OBJECTS_SQL: &str = r#"
+CREATE VIEW {p}src_view AS SELECT id, name FROM {p}src WHERE id > 0;
+CREATE FUNCTION {p}plus(a int, b int) RETURNS int DETERMINISTIC RETURN a + b;
+CREATE PROCEDURE {p}touch(IN n int, OUT m int) BEGIN SET m = n; END;
+"#;
+
+async fn definition(
+    state: &State,
+    scratch: &Scratch,
+    object: &str,
+    kind: &str,
+) -> Result<String, String> {
+    let result: Value = call(
+        state,
+        "definition",
+        json!({
+            "database": scratch.database,
+            "schema": null,
+            "object": scratch.name(object),
+            "kind": kind,
+            "signature": null,
+        }),
+    )
+    .await?;
+
+    Ok(result["ddl"].as_str().expect("ddl").to_string())
+}
+
+both!(objects_and_definitions);
+async fn objects_and_definitions(server: Server) {
+    let sql: String = if server.engine == "mariadb" {
+        format!(
+            "{SOURCE_SQL}{OBJECTS_SQL}CREATE SEQUENCE {{p}}counter START WITH 5 INCREMENT BY 2;"
+        )
+    } else {
+        format!("{SOURCE_SQL}{OBJECTS_SQL}")
+    };
+    with_scratch(server, &sql, |server, scratch| async move {
+        let state: State = connected(&server, &scratch).await;
+        let db: &str = &scratch.database;
+        let mariadb: bool = server.engine == "mariadb";
+
+        let objects: Value = call(&state, "objects", json!({ "database": db, "schema": null }))
+            .await
+            .unwrap();
+        let ours: Vec<Value> = objects
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|object| object["name"].as_str().unwrap().starts_with(&scratch.prefix))
+            .cloned()
+            .collect();
+        let int: &str = int(&server);
+        let mut expected: Vec<Value> = vec![
+            json!({ "name": scratch.name("src"), "kind": "table" }),
+            json!({ "name": scratch.name("src_view"), "kind": "view" }),
+            json!({ "name": scratch.name("plus"), "kind": "function", "signature": format!("{int}, {int}") }),
+            json!({ "name": scratch.name("touch"), "kind": "procedure", "signature": format!("{int}, OUT {int}") }),
+        ];
+        if mariadb {
+            expected.push(json!({ "name": scratch.name("counter"), "kind": "sequence" }));
+        }
+        assert_eq!(ours, expected);
+
+        let view: String = definition(&state, &scratch, "src_view", "view").await.unwrap();
+        assert!(view.starts_with("CREATE OR REPLACE "), "{view}");
+        assert!(view.contains(&format!("VIEW `{}`", scratch.name("src_view"))), "{view}");
+        execute(&state, db, None, &view, 10).await.unwrap();
+        assert_eq!(definition(&state, &scratch, "src_view", "view").await.unwrap(), view);
+
+        let mut recreated: Vec<(&str, &str, &str)> = vec![("plus", "function", "FUNCTION"), ("touch", "procedure", "PROCEDURE")];
+        if mariadb {
+            recreated.push(("counter", "sequence", "SEQUENCE"));
+        }
+        for (object, kind, noun) in recreated {
+            let ddl: String = definition(&state, &scratch, object, kind).await.unwrap();
+            let replaces: bool = mariadb && kind != "sequence";
+            assert_eq!(ddl.starts_with("CREATE OR REPLACE "), replaces, "{ddl}");
+            assert!(ddl.contains(&format!("{noun} `{}`", scratch.name(object))), "{ddl}");
+            if !replaces {
+                execute(&state, db, None, &format!("DROP {noun} `{}`", scratch.name(object)), 10)
+                    .await
+                    .unwrap();
+            }
+            execute(&state, db, None, &ddl, 10).await.unwrap();
+            assert_eq!(definition(&state, &scratch, object, kind).await.unwrap(), ddl);
+        }
+
+        let table: String = definition(&state, &scratch, "src", "table").await.unwrap();
+        assert!(table.starts_with("CREATE TABLE "), "{table}");
+        let product: &str = if mariadb { "MariaDB" } else { "MySQL" };
+        let err: String = definition(&state, &scratch, "src", "materialized_view").await.unwrap_err();
+        assert_eq!(err, format!("{product} has no materialized view to show"));
+        if !mariadb {
+            let err: String = definition(&state, &scratch, "src", "sequence").await.unwrap_err();
+            assert_eq!(err, "MySQL has no sequence to show");
+        }
+    })
+    .await;
+}
+
+both!(alter_rename_and_copy);
+async fn alter_rename_and_copy(server: Server) {
+    with_scratch(server, SOURCE_SQL, |server, scratch| async move {
+        let state: State = connected(&server, &scratch).await;
+        let db: &str = &scratch.database;
+        let table = |name: &str| format!("`{}`.`{}`", db, scratch.name(name));
+        let rename: Value = json!([{ "op": "rename_table", "name": scratch.name("moved") }]);
+
+        let preview: Value = alter(&state, &scratch, "src", rename.clone(), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            preview["statements"],
+            json!([format!(
+                "RENAME TABLE {} TO {}",
+                table("src"),
+                table("moved")
+            )])
+        );
+        structure(&state, &scratch, "src").await;
+        alter(&state, &scratch, "src", rename, false).await.unwrap();
+        let original: Value = structure(&state, &scratch, "moved").await;
+
+        let empty: Value = alter(
+            &state,
+            &scratch,
+            "moved",
+            json!([{ "op": "copy_table", "name": scratch.name("empty"), "data": false }]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            empty["statements"],
+            json!([format!(
+                "CREATE TABLE {} LIKE {}",
+                table("empty"),
+                table("moved")
+            )])
+        );
+        let copy: Value = structure(&state, &scratch, "empty").await;
+        assert_eq!(copy["columns"], original["columns"]);
+        assert_eq!(names(&copy["indexes"]), names(&original["indexes"]));
+        assert_eq!(
+            rows(&state, &scratch, "empty", "id").await["rows"],
+            json!([])
+        );
+
+        let full: Value = alter(
+            &state,
+            &scratch,
+            "moved",
+            json!([{ "op": "copy_table", "name": scratch.name("full"), "data": true }]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            full["statements"],
+            json!([
+                format!("CREATE TABLE {} LIKE {}", table("full"), table("moved")),
+                format!(
+                    "INSERT INTO {} (`id`, `name`, `n`) SELECT `id`, `name`, `n` FROM {}",
+                    table("full"),
+                    table("moved")
+                ),
+            ])
+        );
+        assert_eq!(
+            rows(&state, &scratch, "full", "id").await["rows"],
+            json!([["1", "a", "1", "2"], ["2", "b", "2", "4"]])
+        );
+        execute(
+            &state,
+            db,
+            None,
+            &format!("INSERT INTO {} (name, n) VALUES ('c', 3)", table("full")),
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rows(&state, &scratch, "full", "id").await["rows"][2],
+            json!(["3", "c", "3", "6"])
+        );
+
+        let read_only: State = State::default();
+        let mut params: Value = connect_params(&server, db, "prefer");
+        params["read_only"] = json!(true);
+        call(&read_only, "connect", params).await.expect("connect");
+        let copy: Value =
+            json!([{ "op": "copy_table", "name": scratch.name("other"), "data": true }]);
+        let err: String = alter(&read_only, &scratch, "moved", copy.clone(), false)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "This connection is read-only");
+        let preview: Value = alter(&read_only, &scratch, "moved", copy, true)
+            .await
+            .unwrap();
+        assert_eq!(preview["statements"].as_array().unwrap().len(), 2);
+        let err: String = alter(
+            &read_only,
+            &scratch,
+            "moved",
+            json!([{ "op": "rename_table", "name": scratch.name("x") }]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "This connection is read-only");
     })
     .await;
 }

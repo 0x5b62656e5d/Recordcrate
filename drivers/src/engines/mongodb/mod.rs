@@ -16,7 +16,7 @@ use crate::engines::{
     offset, required, tls_mode,
 };
 use crate::params::{
-    Alter, Apply, Browse, Connect, Execute, Explain, Import, Sort, Structure, Tls,
+    Alter, Apply, Browse, Connect, Execute, Explain, Import, Sort, Source, Structure, Tls,
 };
 use bson::{Bson, Document, doc};
 use futures_util::TryStreamExt;
@@ -177,6 +177,7 @@ impl Session {
             objects.push(Object {
                 kind: kind.to_string(),
                 name: collection.name,
+                signature: None,
             });
         }
         objects.sort_by(|left, right| left.name.cmp(&right.name));
@@ -249,6 +250,10 @@ impl Session {
         }
 
         apply::apply(self, &params).await
+    }
+
+    pub async fn definition(&self, params: &Source) -> Result<String, Error> {
+        structure::definition(self, params).await
     }
 
     pub async fn structure(&self, params: Structure) -> Result<Definition, Error> {

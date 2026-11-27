@@ -23,10 +23,19 @@ use crate::engines::plan::Explanation;
 use crate::engines::structure::{Altered, Definition};
 use crate::params::{
     Alter, Apply, Browse, Cancel, Connect, EndSession, Execute, Explain, Graph, Import, Objects,
-    Schemas, Sort, Structure, Tls,
+    Schemas, Sort, Source, Structure, Tls,
 };
 use serde::Serialize;
 
+pub const KINDS: [&str; 7] = [
+    "table",
+    "view",
+    "materialized_view",
+    "function",
+    "procedure",
+    "sequence",
+    "type",
+];
 pub const MAX_LIMIT: u32 = 10_000;
 pub const READ_ONLY: &str = "This connection is read-only";
 
@@ -68,6 +77,13 @@ pub struct Named {
 pub struct Object {
     pub kind: String,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct Script {
+    pub ddl: String,
 }
 
 #[derive(Serialize)]
@@ -215,7 +231,7 @@ impl Session {
     }
 
     pub async fn objects(&self, params: Objects) -> Result<Vec<Object>, Error> {
-        match self {
+        let mut objects: Vec<Object> = match self {
             Session::Clickhouse(session) => session.objects(params).await,
             Session::D1(session) => session.objects(&params.database).await,
             Session::Dynamodb(session) => session.objects().await,
@@ -229,7 +245,10 @@ impl Session {
             Session::Redis(_) => Ok(Vec::new()),
             Session::Sqlite(session) => session.objects().await,
             Session::Turso(session) => session.objects(&params.database).await,
-        }
+        }?;
+        objects.sort_by_key(|object| rank(&object.kind));
+
+        Ok(objects)
     }
 
     pub async fn browse(&self, params: Browse) -> Result<Page, Error> {
@@ -294,6 +313,37 @@ impl Session {
             Session::Sqlite(session) => session.alter(params).await,
             Session::Turso(session) => session.alter(params).await,
         }
+    }
+
+    pub async fn definition(&self, params: Source) -> Result<Script, Error> {
+        if !KINDS.contains(&params.kind.as_str()) {
+            return Err(format!("Unknown kind: {}", params.kind).into());
+        }
+        if params.kind == "table" {
+            let structure: Structure = Structure {
+                database: params.database,
+                object: Some(params.object),
+                schema: params.schema,
+            };
+            let ddl: String = self.structure(structure).await?.ddl;
+
+            return Ok(Script { ddl });
+        }
+
+        let ddl: String = match self {
+            Session::Clickhouse(session) => session.definition(&params).await,
+            Session::D1(session) => session.definition(&params).await,
+            Session::Dynamodb(_) => Err(unrenderable("Amazon DynamoDB", &params.kind)),
+            Session::Mongodb(session) => session.definition(&params).await.map_err(mongodb::clean),
+            Session::Mssql(session) => session.definition(&params).await,
+            Session::Mysql(session) => session.definition(&params).await,
+            Session::Postgres(session) => session.definition(&params).await,
+            Session::Redis(_) => Err(unrenderable("Redis", &params.kind)),
+            Session::Sqlite(session) => session.definition(&params).await,
+            Session::Turso(session) => session.definition(&params).await,
+        }?;
+
+        Ok(Script { ddl })
     }
 
     pub async fn graph(&self, params: Graph) -> Result<Diagram, Error> {
@@ -415,6 +465,17 @@ impl Session {
             | Session::Sqlite(_) => {}
         }
     }
+}
+
+pub fn rank(kind: &str) -> usize {
+    KINDS
+        .iter()
+        .position(|known| *known == kind)
+        .unwrap_or(KINDS.len())
+}
+
+pub fn unrenderable(engine: &str, kind: &str) -> Error {
+    format!("{} has no {} to show", engine, kind.replace('_', " ")).into()
 }
 
 pub fn tls_mode(tls: &Option<Tls>) -> Result<TlsMode, Error> {

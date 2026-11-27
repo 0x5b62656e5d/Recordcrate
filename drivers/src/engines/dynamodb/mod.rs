@@ -157,6 +157,7 @@ impl Session {
             .map(|name| Object {
                 kind: "table".to_string(),
                 name,
+                signature: None,
             })
             .collect())
     }

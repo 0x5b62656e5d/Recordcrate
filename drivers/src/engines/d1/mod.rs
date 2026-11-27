@@ -13,8 +13,9 @@ use crate::engines::sqlite::{self, COUNTED_COMMANDS, Listing, graph, structure};
 use crate::engines::structure::{Altered, Definition, Token, tokens};
 use crate::engines::{
     Applied, Column, Connected, Named, Object, Outcome, Page, READ_ONLY, keyword, required,
+    unrenderable,
 };
-use crate::params::{Alter, Apply, Browse, Connect, Execute, Explain, Import, Structure};
+use crate::params::{Alter, Apply, Browse, Connect, Execute, Explain, Import, Source, Structure};
 use rusqlite::Connection;
 use rusqlite::types::Value;
 use std::collections::HashMap;
@@ -154,6 +155,20 @@ impl Session {
             affected: Some(affected),
             statements,
         })
+    }
+
+    pub async fn definition(&self, params: &Source) -> Result<String, Error> {
+        if params.kind != "view" {
+            return Err(unrenderable(SERVER, &params.kind));
+        }
+        let uuid: String = self.uuid(&params.database).await?;
+
+        sqlite::definition(
+            &self.mirror(&uuid).await?,
+            SERVER,
+            &params.kind,
+            &params.object,
+        )
     }
 
     pub async fn structure(&self, params: Structure) -> Result<Definition, Error> {

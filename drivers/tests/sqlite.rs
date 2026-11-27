@@ -184,9 +184,9 @@ async fn catalog() {
         objects,
         json!([
             { "name": "items", "kind": "table" },
-            { "name": "items_view", "kind": "view" },
             { "name": "types", "kind": "table" },
             { "name": "weird \"name\"", "kind": "table" },
+            { "name": "items_view", "kind": "view" },
         ])
     );
 }
@@ -2064,4 +2064,140 @@ async fn import_transactions() {
     .unwrap();
     load(json!([]), "lost", json!("commit")).await.unwrap();
     assert_eq!(count().await, 4011);
+}
+
+const SOURCE_SQL: &str = r#"
+CREATE TABLE src (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL DEFAULT 'x' CHECK (name <> ''),
+    n INTEGER,
+    twice INTEGER GENERATED ALWAYS AS (n * 2) STORED
+);
+CREATE INDEX src_name ON src (name);
+CREATE INDEX other_n ON src (n) WHERE n > 0;
+INSERT INTO src (name, n) VALUES ('a', 1), ('b', 2);
+CREATE VIEW src_view AS SELECT id, name FROM src;
+"#;
+
+async fn definition(state: &State, object: &str, kind: &str) -> Result<String, String> {
+    let result: Value = call(
+        state,
+        "definition",
+        json!({ "database": "main", "schema": null, "object": object, "kind": kind, "signature": null }),
+    )
+    .await?;
+
+    Ok(result["ddl"].as_str().expect("ddl").to_string())
+}
+
+#[tokio::test]
+async fn definitions_and_copies() {
+    let scratch: Scratch = scratch();
+    Connection::open(&scratch.path)
+        .expect("open scratch file")
+        .execute_batch(SOURCE_SQL)
+        .expect("setup source");
+    let state: State = connected(&scratch).await;
+
+    let view: String = definition(&state, "src_view", "view").await.unwrap();
+    assert_eq!(view, "CREATE VIEW src_view AS SELECT id, name FROM src");
+    execute(&state, "a", "DROP VIEW src_view", 10)
+        .await
+        .unwrap();
+    execute(&state, "b", &view, 10).await.unwrap();
+    assert_eq!(definition(&state, "src_view", "view").await.unwrap(), view);
+    let table: String = definition(&state, "src", "table").await.unwrap();
+    assert!(table.starts_with("CREATE TABLE src ("), "{table}");
+    let err: String = definition(&state, "src", "function").await.unwrap_err();
+    assert_eq!(err, "SQLite has no function to show");
+    let err: String = definition(&state, "nothing", "view").await.unwrap_err();
+    assert_eq!(err, "No such view: nothing");
+
+    let empty: Value = alter(
+        &state,
+        "src",
+        json!([{ "op": "copy_table", "name": "empty", "data": false }]),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        empty["statements"],
+        json!([
+            "CREATE TABLE \"empty\" (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n    name TEXT NOT NULL DEFAULT 'x' CHECK (name <> ''),\n    n INTEGER,\n    twice INTEGER GENERATED ALWAYS AS (n * 2) STORED\n)",
+            "CREATE INDEX \"empty_other_n\" ON \"empty\" (n) WHERE n > 0",
+            "CREATE INDEX \"empty_name\" ON \"empty\" (name)",
+        ])
+    );
+    let original: Value = structure(&state, "src").await;
+    let copy: Value = structure(&state, "empty").await;
+    assert_eq!(copy["columns"], original["columns"]);
+    assert_eq!(copy["checks"], original["checks"]);
+    assert_eq!(names(&copy["indexes"]), ["empty_name", "empty_other_n"]);
+    assert_eq!(rows(&state, "empty", "id").await["rows"], json!([]));
+
+    let full: Value = alter(
+        &state,
+        "src",
+        json!([{ "op": "copy_table", "name": "full", "data": true }]),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        full["statements"][3],
+        "INSERT INTO \"full\" (\"id\", \"name\", \"n\") SELECT \"id\", \"name\", \"n\" FROM \"src\""
+    );
+    assert_eq!(
+        rows(&state, "full", "id").await["rows"],
+        json!([["1", "a", "1", "2"], ["2", "b", "2", "4"]])
+    );
+    execute(
+        &state,
+        "c",
+        "INSERT INTO \"full\" (name, n) VALUES ('c', 3)",
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rows(&state, "full", "id").await["rows"][2],
+        json!(["3", "c", "3", "6"])
+    );
+
+    let rename: Value = json!([{ "op": "rename_table", "name": "moved" }]);
+    let preview: Value = alter(&state, "src", rename.clone(), true).await.unwrap();
+    assert_eq!(
+        preview["statements"],
+        json!(["ALTER TABLE \"src\" RENAME TO \"moved\""])
+    );
+    structure(&state, "src").await;
+    alter(&state, "src", rename, false).await.unwrap();
+    assert_eq!(
+        rows(&state, "moved", "id").await["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        definition(&state, "src_view", "view").await.unwrap(),
+        "CREATE VIEW src_view AS SELECT id, name FROM \"moved\""
+    );
+
+    let read_only: State = State::default();
+    call(
+        &read_only,
+        "connect",
+        json!({ "engine": "sqlite", "path": scratch.path.to_str().unwrap(), "read_only": true }),
+    )
+    .await
+    .expect("connect");
+    let copy: Value = json!([{ "op": "copy_table", "name": "other", "data": true }]);
+    let err: String = alter(&read_only, "moved", copy.clone(), false)
+        .await
+        .unwrap_err();
+    assert_eq!(err, "This connection is read-only");
+    let preview: Value = alter(&read_only, "moved", copy, true).await.unwrap();
+    assert_eq!(preview["statements"].as_array().unwrap().len(), 4);
 }

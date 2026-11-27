@@ -126,6 +126,8 @@ const METHODS_SQL: &str = "SELECT \
 pub struct Inspected {
     pub constraints: Vec<(String, String)>,
     pub definition: Definition,
+    pub generated: Vec<String>,
+    pub identities: Vec<String>,
 }
 
 pub async fn inspect(
@@ -156,6 +158,8 @@ pub async fn inspect(
 
     let rows: Vec<Row> = query(client, &flavor.sql(FIELDS_SQL), oid).await?;
     let mut extras: Vec<String> = Vec::new();
+    let mut generated: Vec<String> = Vec::new();
+    let mut identities: Vec<String> = Vec::new();
     let mut columns: Vec<Field> = Vec::new();
     for row in &rows {
         let name: String = row.get(0);
@@ -176,6 +180,12 @@ pub async fn inspect(
             _ => String::new(),
         };
         extras.push(extra);
+        if !generation.is_empty() {
+            generated.push(name.clone());
+        }
+        if !identity.is_empty() {
+            identities.push(name.clone());
+        }
         columns.push(Field {
             comment: row.get(4),
             default: if generation.is_empty() { default } else { None },
@@ -364,6 +374,8 @@ pub async fn inspect(
             size,
             triggers,
         },
+        generated,
+        identities,
     })
 }
 

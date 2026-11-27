@@ -1,5 +1,6 @@
 pub mod alter;
 pub mod apply;
+pub mod definition;
 pub mod execute;
 pub mod explain;
 pub mod graph;
@@ -18,7 +19,8 @@ use crate::engines::{
     TlsMode, Total, offset, order_by, required, tls_mode, where_clause,
 };
 use crate::params::{
-    Alter, Apply, Browse, Connect, Execute, Explain, Finish, Graph, Import, Objects, Structure, Tls,
+    Alter, Apply, Browse, Connect, Execute, Explain, Finish, Graph, Import, Objects, Source,
+    Structure, Tls,
 };
 use futures_util::StreamExt;
 use std::collections::HashMap;
@@ -73,9 +75,23 @@ const SCHEMAS_SQL: &str = "SELECT name FROM sys.schemas \
     WHERE schema_id < 16384 AND name NOT IN (N'sys', N'INFORMATION_SCHEMA', N'guest') \
     ORDER BY name";
 
-const OBJECTS_SQL: &str = "SELECT name, CASE type WHEN 'V' THEN 'view' ELSE 'table' END \
-    FROM sys.objects WHERE schema_id = SCHEMA_ID(@P1) AND type IN ('U', 'V') \
-    AND is_ms_shipped = 0 ORDER BY name";
+const OBJECTS_SQL: &str = "SELECT name, CASE type WHEN 'U' THEN 'table' WHEN 'V' THEN 'view' \
+        WHEN 'P' THEN 'procedure' WHEN 'SO' THEN 'sequence' ELSE 'function' END \
+    FROM sys.objects WHERE schema_id = SCHEMA_ID(@P1) \
+    AND type IN ('U', 'V', 'FN', 'IF', 'TF', 'P', 'SO') AND is_ms_shipped = 0 \
+    UNION ALL \
+    SELECT name, 'type' FROM sys.types WHERE schema_id = SCHEMA_ID(@P1) AND is_user_defined = 1 \
+    ORDER BY name";
+
+const PARAMETERS_SQL: &str = "SELECT o.name, t.name, b.name, CAST(p.max_length AS int), \
+    CAST(p.precision AS int), CAST(p.scale AS int), p.is_output, \
+    CAST(t.is_user_defined AS bit), SCHEMA_NAME(t.schema_id) \
+    FROM sys.parameters p \
+    JOIN sys.objects o ON o.object_id = p.object_id \
+    JOIN sys.types t ON t.user_type_id = p.user_type_id \
+    LEFT JOIN sys.types b ON b.user_type_id = p.system_type_id \
+    WHERE o.schema_id = SCHEMA_ID(@P1) AND o.type IN ('FN', 'IF', 'TF', 'P') \
+    AND p.parameter_id > 0 ORDER BY o.name, p.parameter_id";
 
 const RELATION_SQL: &str = "SELECT object_id, CAST(CASE type WHEN 'V' THEN 1 ELSE 0 END AS bit) \
     FROM sys.objects WHERE schema_id = SCHEMA_ID(@P1) AND name = @P2 AND type IN ('U', 'V')";
@@ -232,12 +248,43 @@ impl Session {
         let rows: Vec<Row> = self
             .fetch(&params.database, OBJECTS_SQL, &[&schema])
             .await?;
+        let parameters: Vec<Row> = self
+            .fetch(&params.database, PARAMETERS_SQL, &[&schema])
+            .await?;
+        let mut signatures: HashMap<String, Vec<String>> = HashMap::new();
+        for row in &parameters {
+            let (_, _, display): (String, String, String) = declared_type(row);
+            let output: &str = if integer(row, 6) == Some(1) {
+                " OUTPUT"
+            } else {
+                ""
+            };
+            signatures
+                .entry(text(row, 0).unwrap_or_default())
+                .or_default()
+                .push(format!("{}{}", display, output));
+        }
 
         Ok(rows
             .iter()
-            .map(|row| Object {
-                kind: text(row, 1).unwrap_or_default(),
-                name: text(row, 0).unwrap_or_default(),
+            .map(|row| {
+                let kind: String = text(row, 1).unwrap_or_default();
+                let name: String = text(row, 0).unwrap_or_default();
+                let signature: Option<String> = match kind.as_str() {
+                    "function" | "procedure" => Some(
+                        signatures
+                            .get(&name)
+                            .map(|parts| parts.join(", "))
+                            .unwrap_or_default(),
+                    ),
+                    _ => None,
+                };
+
+                Object {
+                    kind,
+                    name,
+                    signature,
+                }
             })
             .collect())
     }
@@ -266,6 +313,15 @@ impl Session {
         let mut client: MutexGuard<'_, Connection> = link.client.lock().await;
         let outcome: Result<Applied, Error> =
             apply::apply(&mut client, schema, object, &params).await;
+
+        link.settle(outcome)
+    }
+
+    pub async fn definition(&self, params: &Source) -> Result<String, Error> {
+        let schema: &str = required(&params.schema, "schema")?;
+        let link: Arc<Link> = self.link(&params.database, None).await?;
+        let mut client: MutexGuard<'_, Connection> = link.client.lock().await;
+        let outcome: Result<String, Error> = definition::render(&mut client, schema, params).await;
 
         link.settle(outcome)
     }

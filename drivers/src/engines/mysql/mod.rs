@@ -11,13 +11,15 @@ use crate::engines::graph::Diagram;
 use crate::engines::import::{ENDED, Imported, Transactions};
 use crate::engines::plan::Explanation;
 use crate::engines::queries::{CANCELLED, Queries};
-use crate::engines::structure::{Altered, Definition};
+use crate::engines::structure::{Altered, Definition, replacing};
 use crate::engines::{
     Applied, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, Reference,
-    TlsMode, Total, hex, keyword, offset, order_by, required, tls_mode, unhex, where_clause,
+    TlsMode, Total, hex, keyword, offset, order_by, required, tls_mode, unhex, unrenderable,
+    where_clause,
 };
 use crate::params::{
-    Alter, Apply, Browse, Connect, Execute, Explain, Finish, Graph, Import, Objects, Structure,
+    Alter, Apply, Browse, Connect, Execute, Explain, Finish, Graph, Import, Objects, Source,
+    Structure,
 };
 use mysql_async::consts::{ColumnFlags, ColumnType, StatusFlags};
 use mysql_async::prelude::Queryable;
@@ -60,8 +62,18 @@ const SYSTEM_DATABASES: [&str; 4] = ["information_schema", "mysql", "performance
 const VERSION_SQL: &str = "SELECT VERSION(), DATABASE()";
 
 const OBJECTS_SQL: &str = "SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES \
-    WHERE TABLE_SCHEMA = ? AND TABLE_TYPE IN ('BASE TABLE', 'VIEW', 'SYSTEM VERSIONED') \
+    WHERE TABLE_SCHEMA = ? AND TABLE_TYPE IN ('BASE TABLE', 'VIEW', 'SYSTEM VERSIONED', 'SEQUENCE') \
     ORDER BY TABLE_NAME";
+
+const ROUTINES_SQL: &str = "SELECT r.ROUTINE_NAME, r.ROUTINE_TYPE, \
+    coalesce((SELECT GROUP_CONCAT( \
+        IF(p.PARAMETER_MODE IN ('OUT', 'INOUT'), CONCAT(p.PARAMETER_MODE, ' ', p.DTD_IDENTIFIER), \
+            p.DTD_IDENTIFIER) \
+        ORDER BY p.ORDINAL_POSITION SEPARATOR ', ') \
+    FROM information_schema.PARAMETERS p \
+    WHERE p.SPECIFIC_SCHEMA = r.ROUTINE_SCHEMA AND p.SPECIFIC_NAME = r.SPECIFIC_NAME \
+    AND p.ROUTINE_TYPE = r.ROUTINE_TYPE AND p.ORDINAL_POSITION > 0), '') \
+    FROM information_schema.ROUTINES r WHERE r.ROUTINE_SCHEMA = ? ORDER BY r.ROUTINE_NAME";
 
 const RELATION_SQL: &str = "SELECT TABLE_TYPE, TABLE_ROWS FROM information_schema.TABLES \
     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
@@ -218,13 +230,23 @@ impl Session {
             .exec(OBJECTS_SQL, (&params.database,))
             .await
             .map_err(db_error)?;
+        let routines: Vec<Row> = conn
+            .exec(ROUTINES_SQL, (&params.database,))
+            .await
+            .map_err(db_error)?;
 
         Ok(rows
             .iter()
             .map(|row| Object {
                 kind: object_kind(&string(row, 1)).to_string(),
                 name: string(row, 0),
+                signature: None,
             })
+            .chain(routines.iter().map(|row| Object {
+                kind: object_kind(&string(row, 1)).to_string(),
+                name: string(row, 0),
+                signature: Some(string(row, 2)),
+            }))
             .collect())
     }
 
@@ -342,6 +364,46 @@ impl Session {
             affected: Some(affected),
             statements,
         })
+    }
+
+    pub async fn definition(&self, params: &Source) -> Result<String, Error> {
+        let product: &str = if self.mariadb { "MariaDB" } else { "MySQL" };
+        let (noun, column): (&str, usize) = match params.kind.as_str() {
+            "view" => ("VIEW", 1),
+            "function" => ("FUNCTION", 2),
+            "procedure" => ("PROCEDURE", 2),
+            "sequence" if self.mariadb => ("SEQUENCE", 1),
+            kind => return Err(unrenderable(product, kind)),
+        };
+        let link: Arc<Link> = self.link(&params.database, None).await?;
+        let mut conn: MutexGuard<'_, Conn> = link.conn.lock().await;
+        let sql: String = format!(
+            "SHOW CREATE {} {}.{}",
+            noun,
+            quote(&params.database),
+            quote(&params.object)
+        );
+        let rows: Vec<Row> = conn.query(sql).await.map_err(db_error)?;
+        let ddl: String = rows
+            .first()
+            .and_then(|row| text(row, column))
+            .map(|ddl| ddl.trim_end().trim_end_matches(';').to_string())
+            .ok_or_else(|| {
+                format!(
+                    "{} won't show the definition of {} to this user",
+                    product, params.object
+                )
+            })?;
+        let replaceable: bool = match params.kind.as_str() {
+            "view" => true,
+            "function" | "procedure" => self.mariadb,
+            _ => false,
+        };
+        if !replaceable {
+            return Ok(ddl);
+        }
+
+        Ok(replacing(&ddl, "OR REPLACE"))
     }
 
     pub async fn structure(&self, params: Structure) -> Result<Definition, Error> {
@@ -872,6 +934,9 @@ async fn single(conn: &mut Conn, sql: &str) -> Result<(), Error> {
 fn object_kind(table_type: &str) -> &'static str {
     match table_type {
         "VIEW" => "view",
+        "SEQUENCE" => "sequence",
+        "FUNCTION" => "function",
+        "PROCEDURE" => "procedure",
         _ => "table",
     }
 }

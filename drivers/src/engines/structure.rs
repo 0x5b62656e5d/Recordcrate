@@ -5,7 +5,13 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const WHOLE_TABLE_OPS: [&str; 3] = ["create_table", "drop_table", "truncate_table"];
+pub const WHOLE_TABLE_OPS: [&str; 5] = [
+    "create_table",
+    "drop_table",
+    "truncate_table",
+    "rename_table",
+    "copy_table",
+];
 pub const ACTIONS: [&str; 5] = [
     "no action",
     "restrict",
@@ -279,6 +285,24 @@ pub fn unused(names: &[String], name: &str, what: &str) -> Result<(), Error> {
     }
 
     Ok(())
+}
+
+pub fn replacing(sql: &str, clause: &str) -> String {
+    let tokens: Vec<Token> = tokens(sql);
+    let create: &Token = match tokens.first() {
+        Some(token) if token.is(sql, "CREATE") => token,
+        _ => return sql.to_string(),
+    };
+    if tokens.get(1).is_some_and(|token| token.is(sql, "OR")) {
+        return sql.to_string();
+    }
+
+    format!(
+        "{} {} {}",
+        &sql[..create.end],
+        clause,
+        sql[create.end..].trim_start()
+    )
 }
 
 pub fn tokens(sql: &str) -> Vec<Token> {

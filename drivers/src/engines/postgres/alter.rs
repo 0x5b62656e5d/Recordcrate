@@ -17,7 +17,9 @@ pub struct Step {
 struct Model {
     checks: Vec<String>,
     columns: Vec<String>,
+    copied: Vec<String>,
     foreign_keys: Vec<String>,
+    identities: Vec<String>,
     indexes: Vec<(String, Option<String>)>,
     methods: Vec<String>,
     primary: Option<String>,
@@ -44,7 +46,9 @@ pub fn plan(
         None => Model {
             checks: Vec::new(),
             columns: Vec::new(),
+            copied: Vec::new(),
             foreign_keys: Vec::new(),
+            identities: Vec::new(),
             indexes: Vec::new(),
             methods: Vec::new(),
             primary: None,
@@ -138,11 +142,18 @@ fn model(current: &Inspected) -> Model {
             .iter()
             .map(|column| column.name.clone())
             .collect(),
+        copied: definition
+            .columns
+            .iter()
+            .filter(|column| !current.generated.contains(&column.name))
+            .map(|column| column.name.clone())
+            .collect(),
         foreign_keys: definition
             .foreign_keys
             .iter()
             .map(|key| key.name.clone())
             .collect(),
+        identities: current.identities.clone(),
         indexes: definition
             .indexes
             .iter()
@@ -405,6 +416,36 @@ fn step(model: &mut Model, names: &Names, change: &Edit) -> Result<Vec<String>, 
             for column in &fields {
                 if let Some(comment) = filled(&column.comment) {
                     sql.push(comment_on_column(table, &column.name, Some(comment)));
+                }
+            }
+        }
+        "rename_table" => {
+            let name: &str = named(&change.name, "name")?;
+            sql.push(format!("ALTER TABLE {} RENAME TO {}", table, quote(name)));
+        }
+        "copy_table" => {
+            let name: &str = named(&change.name, "name")?;
+            let copy: String = format!("{}.{}", quote(names.schema), quote(name));
+            sql.push(format!(
+                "CREATE TABLE {} (LIKE {} INCLUDING ALL)",
+                copy, table
+            ));
+            if change.data {
+                let copied: String = columns(&model.copied);
+                sql.push(format!(
+                    "INSERT INTO {} ({}) OVERRIDING SYSTEM VALUE SELECT {} FROM {}",
+                    copy, copied, copied, table
+                ));
+                if names.flavor == Flavor::Postgres {
+                    for identity in &model.identities {
+                        sql.push(format!(
+                            "SELECT setval(pg_get_serial_sequence({}, {}), max({})) FROM {}",
+                            string_literal(&copy),
+                            string_literal(identity),
+                            quote(identity),
+                            copy
+                        ));
+                    }
                 }
             }
         }

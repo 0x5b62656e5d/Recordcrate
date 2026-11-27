@@ -377,6 +377,36 @@ fn step(
                 lines.join(",\n")
             )));
         }
+        "rename_table" => {
+            let name: &str = named(&change.name, "name")?;
+            planned.push(Planned::Whole(format!(
+                "RENAME TABLE {} TO {}.{}",
+                table,
+                quote(database),
+                quote(name)
+            )));
+        }
+        "copy_table" => {
+            let name: &str = named(&change.name, "name")?;
+            let copy: String = format!("{}.{}", quote(database), quote(name));
+            planned.push(Planned::Whole(format!(
+                "CREATE TABLE {} LIKE {}",
+                copy, table
+            )));
+            if change.data {
+                let copied: Vec<String> = model
+                    .columns
+                    .iter()
+                    .filter(|(_, attributes)| attributes.generated.is_none())
+                    .map(|(column, _)| column.name.clone())
+                    .collect();
+                let copied: String = listed(&copied);
+                planned.push(Planned::Whole(format!(
+                    "INSERT INTO {} ({}) SELECT {} FROM {}",
+                    copy, copied, copied, table
+                )));
+            }
+        }
         "drop_table" => planned.push(Planned::Whole(format!("DROP TABLE {}", table))),
         "truncate_table" => planned.push(Planned::Whole(format!("TRUNCATE TABLE {}", table))),
         op => return Err(format!("Unknown op: {}", op).into()),

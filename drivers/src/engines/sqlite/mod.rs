@@ -13,12 +13,16 @@ use crate::engines::queries::Queries;
 use crate::engines::structure::{Altered, Definition};
 use crate::engines::{
     Applied, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, Reference, Total,
-    hex, keyword, offset, order_by, quote, required, string_literal, unhex, where_clause,
+    hex, keyword, offset, order_by, quote, required, string_literal, unhex, unrenderable,
+    where_clause,
 };
-use crate::params::{Alter, Apply, Browse, Connect, Execute, Explain, Finish, Import, Structure};
+use crate::params::{
+    Alter, Apply, Browse, Connect, Execute, Explain, Finish, Import, Source, Structure,
+};
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::{
-    Connection, InterruptHandle, OpenFlags, Rows, Statement, Transaction, params_from_iter,
+    Connection, InterruptHandle, OpenFlags, OptionalExtension, Rows, Statement, Transaction,
+    params_from_iter,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -32,6 +36,8 @@ const IMPORT_SQL: &str = "PRAGMA cache_spill = OFF; BEGIN IMMEDIATE";
 const OBJECTS_SQL: &str = r"SELECT name, type FROM sqlite_schema
     WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite\_%' ESCAPE '\'
     ORDER BY name";
+
+const VIEW_SQL: &str = "SELECT sql FROM sqlite_schema WHERE type = 'view' AND name = ?1";
 
 const EXISTS_SQL: &str =
     "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type IN ('table', 'view') AND name = ?1)";
@@ -130,6 +136,14 @@ impl Session {
         }
 
         self.run(move |connection| apply(connection, params)).await
+    }
+
+    pub async fn definition(&self, params: &Source) -> Result<String, Error> {
+        let kind: String = params.kind.clone();
+        let object: String = params.object.clone();
+
+        self.run(move |connection| definition(connection, "SQLite", &kind, &object))
+            .await
     }
 
     pub async fn structure(&self, params: Structure) -> Result<Definition, Error> {
@@ -312,11 +326,31 @@ pub fn objects(connection: &Connection) -> Result<Vec<Object>, Error> {
             Ok(Object {
                 kind: row.get(1)?,
                 name: row.get(0)?,
+                signature: None,
             })
         })?
         .collect::<Result<Vec<Object>, rusqlite::Error>>()?;
 
     Ok(objects)
+}
+
+pub fn definition(
+    connection: &Connection,
+    product: &str,
+    kind: &str,
+    object: &str,
+) -> Result<String, Error> {
+    if kind != "view" {
+        return Err(unrenderable(product, kind));
+    }
+    let sql: Option<Option<String>> = connection
+        .query_row(VIEW_SQL, [object], |row| row.get(0))
+        .optional()?;
+
+    match sql.flatten() {
+        Some(sql) => Ok(sql.trim_end().trim_end_matches(';').to_string()),
+        None => Err(format!("No such view: {}", object).into()),
+    }
 }
 
 fn table(connection: &Connection, object: &str) -> Result<Table, Error> {

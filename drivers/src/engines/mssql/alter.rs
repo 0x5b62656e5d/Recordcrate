@@ -37,6 +37,7 @@ struct Spot {
 }
 
 struct Names<'a> {
+    current: Option<&'a Inspected>,
     object: &'a str,
     schema: &'a str,
     table: String,
@@ -63,6 +64,7 @@ pub fn plan(
         },
     };
     let names: Names = Names {
+        current,
         object,
         schema,
         table: format!("{}.{}", quote(schema), quote(object)),
@@ -502,6 +504,70 @@ fn step(model: &mut Model, names: &Names, change: &Edit) -> Result<Vec<String>, 
                         false,
                     ));
                 }
+            }
+        }
+        "rename_table" => {
+            let name: &str = named(&change.name, "name")?;
+            sql.push(format!(
+                "EXEC sp_rename {}, {}",
+                unicode_literal(table),
+                unicode_literal(name)
+            ));
+        }
+        "copy_table" => {
+            let name: &str = named(&change.name, "name")?;
+            let definition: &Definition = &names.current.ok_or("Nothing to copy")?.definition;
+            let copy: String = format!("{}.{}", quote(names.schema), quote(name));
+            let rows: &str = if change.data { "" } else { " WHERE 1 = 0" };
+            sql.push(format!("SELECT * INTO {} FROM {}{}", copy, table, rows));
+            for index in &definition.indexes {
+                let method: String = match index.method.as_deref() {
+                    Some(method @ ("clustered" | "nonclustered")) => {
+                        format!("{} ", method.to_uppercase())
+                    }
+                    Some("columnstore") => continue,
+                    _ => String::new(),
+                };
+                if index.primary {
+                    sql.push(format!(
+                        "ALTER TABLE {} ADD PRIMARY KEY {}({})",
+                        copy,
+                        method,
+                        listed(&index.columns)
+                    ));
+
+                    continue;
+                }
+                let mut create: String = format!(
+                    "CREATE {}{}INDEX {} ON {} ({})",
+                    if index.unique { "UNIQUE " } else { "" },
+                    method,
+                    quote(&index.name),
+                    copy,
+                    listed(&index.columns)
+                );
+                if let Some(condition) = filled(&index.condition) {
+                    create.push_str(&format!(" WHERE {}", condition));
+                }
+                sql.push(create);
+            }
+            for column in &definition.columns {
+                let default: Option<&str> =
+                    filled(&column.default).filter(|default| !default.starts_with("IDENTITY("));
+                if let Some(default) = default {
+                    sql.push(format!(
+                        "ALTER TABLE {} ADD DEFAULT ({}) FOR {}",
+                        copy,
+                        default,
+                        quote(&column.name)
+                    ));
+                }
+            }
+            for check in &definition.checks {
+                sql.push(format!(
+                    "ALTER TABLE {} ADD CHECK ({})",
+                    copy, check.expression
+                ));
             }
         }
         "drop_table" => sql.push(format!("DROP TABLE {}", table)),

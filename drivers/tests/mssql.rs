@@ -296,9 +296,9 @@ async fn catalog_and_browse() {
             objects,
             json!([
                 { "name": "items", "kind": "table" },
-                { "name": "items_view", "kind": "view" },
                 { "name": "types", "kind": "table" },
                 { "name": "weird ]name", "kind": "table" },
+                { "name": "items_view", "kind": "view" },
             ])
         );
 
@@ -2744,6 +2744,225 @@ async fn import_transactions() {
             .await
             .unwrap();
         assert_eq!(count().await, 1020);
+    })
+    .await;
+}
+
+const SOURCE: &str = "CREATE TABLE dbo.src (id int IDENTITY(1,1) PRIMARY KEY, \
+    name nvarchar(20) NOT NULL DEFAULT N'x', n int NOT NULL DEFAULT 1, twice AS (n * 2), \
+    CONSTRAINT src_name_check CHECK (name <> N'')); \
+    CREATE INDEX src_name ON dbo.src (name); \
+    INSERT INTO dbo.src (name, n) VALUES (N'a', 1), (N'b', 2)";
+
+const OBJECTS: [&str; 8] = [
+    SOURCE,
+    "CREATE VIEW dbo.src_view AS SELECT id, name FROM dbo.src WHERE id > 0",
+    "CREATE FUNCTION dbo.plus(@a int, @b decimal(10,2)) RETURNS int AS BEGIN RETURN @a + @b END",
+    "CREATE FUNCTION dbo.listing(@n int) RETURNS TABLE AS RETURN SELECT id FROM dbo.src WHERE id > @n",
+    "CREATE PROCEDURE dbo.touch @n int, @m int OUTPUT AS SET @m = @n",
+    "CREATE SEQUENCE dbo.counter AS bigint START WITH 5 INCREMENT BY 2",
+    "CREATE TYPE dbo.code FROM nvarchar(10) NOT NULL",
+    "CREATE TYPE dbo.pairs AS TABLE (x int NOT NULL PRIMARY KEY, y nvarchar(5) NULL)",
+];
+
+async fn definition(
+    state: &State,
+    database: &str,
+    object: &str,
+    kind: &str,
+) -> Result<String, String> {
+    let result: Value = call(
+        state,
+        "definition",
+        json!({ "database": database, "schema": "dbo", "object": object, "kind": kind, "signature": null }),
+    )
+    .await?;
+
+    Ok(result["ddl"].as_str().expect("ddl").to_string())
+}
+
+#[tokio::test]
+async fn objects_and_definitions() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+    with_scratch(server, &OBJECTS, |server, db| async move {
+        let state: State = connected(&server, &db).await;
+        let objects: Value = call(&state, "objects", json!({ "database": db, "schema": "dbo" }))
+            .await
+            .unwrap();
+        assert_eq!(
+            objects,
+            json!([
+                { "name": "src", "kind": "table" },
+                { "name": "src_view", "kind": "view" },
+                { "name": "listing", "kind": "function", "signature": "int" },
+                { "name": "plus", "kind": "function", "signature": "int, decimal(10,2)" },
+                { "name": "touch", "kind": "procedure", "signature": "int, int OUTPUT" },
+                { "name": "counter", "kind": "sequence" },
+                { "name": "code", "kind": "type" },
+                { "name": "pairs", "kind": "type" },
+            ])
+        );
+
+        for (object, kind, noun) in [
+            ("src_view", "view", "VIEW"),
+            ("plus", "function", "FUNCTION"),
+            ("listing", "function", "FUNCTION"),
+            ("touch", "procedure", "PROCEDURE"),
+        ] {
+            let ddl: String = definition(&state, &db, object, kind).await.unwrap();
+            assert!(ddl.starts_with(&format!("CREATE OR ALTER {noun} dbo.{object}")), "{ddl}");
+            execute(&state, &db, None, &ddl, 10).await.unwrap();
+            assert_eq!(definition(&state, &db, object, kind).await.unwrap(), ddl);
+        }
+
+        let expected: [(&str, &str, String); 3] = [
+            (
+                "counter",
+                "sequence",
+                "CREATE SEQUENCE [dbo].[counter] AS bigint START WITH 5 INCREMENT BY 2 \
+                 MINVALUE -9223372036854775808 MAXVALUE 9223372036854775807 NO CYCLE"
+                    .to_string(),
+            ),
+            ("code", "type", "CREATE TYPE [dbo].[code] FROM nvarchar(10) NOT NULL".to_string()),
+            (
+                "pairs",
+                "type",
+                "CREATE TYPE [dbo].[pairs] AS TABLE (\n    [x] int NOT NULL,\n    [y] nvarchar(5) NULL,\n    PRIMARY KEY ([x])\n)"
+                    .to_string(),
+            ),
+        ];
+        for (object, kind, ddl) in expected {
+            assert_eq!(definition(&state, &db, object, kind).await.unwrap(), ddl);
+            let noun: &str = if kind == "type" { "TYPE" } else { "SEQUENCE" };
+            execute(&state, &db, None, &format!("DROP {noun} dbo.{object}"), 10)
+                .await
+                .unwrap();
+            execute(&state, &db, None, &ddl, 10).await.unwrap();
+            assert_eq!(definition(&state, &db, object, kind).await.unwrap(), ddl);
+        }
+
+        let table: String = definition(&state, &db, "src", "table").await.unwrap();
+        assert!(table.starts_with("CREATE TABLE [dbo].[src]"), "{table}");
+        let err: String = definition(&state, &db, "src", "materialized_view").await.unwrap_err();
+        assert_eq!(err, "Microsoft SQL Server has no materialized view to show");
+        let err: String = definition(&state, &db, "nothing", "procedure").await.unwrap_err();
+        assert_eq!(err, "No such procedure: dbo.nothing");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn alter_rename_and_copy() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+    with_scratch(server, &[SOURCE], |server, db| async move {
+        let state: State = connected(&server, &db).await;
+        let rename: Value = json!([{ "op": "rename_table", "name": "moved" }]);
+
+        let preview: Value = alter(&state, &db, "src", rename.clone(), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            preview["statements"],
+            json!(["EXEC sp_rename N'[dbo].[src]', N'moved'"])
+        );
+        structure(&state, &db, "dbo", "src").await;
+        alter(&state, &db, "src", rename, false).await.unwrap();
+        let original: Value = structure(&state, &db, "dbo", "moved").await;
+
+        let empty: Value = alter(
+            &state,
+            &db,
+            "moved",
+            json!([{ "op": "copy_table", "name": "empty", "data": false }]),
+            false,
+        )
+        .await
+        .unwrap();
+        let statements: &Vec<Value> = empty["statements"].as_array().unwrap();
+        assert_eq!(
+            statements[0],
+            "SELECT * INTO [dbo].[empty] FROM [dbo].[moved] WHERE 1 = 0"
+        );
+        assert_eq!(
+            statements[1],
+            "ALTER TABLE [dbo].[empty] ADD PRIMARY KEY CLUSTERED ([id])"
+        );
+        assert!(statements.contains(&json!(
+            "CREATE NONCLUSTERED INDEX [src_name] ON [dbo].[empty] ([name])"
+        )));
+        assert!(statements.contains(&json!(
+            "ALTER TABLE [dbo].[empty] ADD DEFAULT (N'x') FOR [name]"
+        )));
+        let copy: Value = structure(&state, &db, "dbo", "empty").await;
+        assert_eq!(names(&copy["columns"]), names(&original["columns"]));
+        assert_eq!(copy["primary_key"], json!(["id"]));
+        assert_eq!(copy["indexes"].as_array().unwrap().len(), 2);
+        assert_eq!(copy["checks"].as_array().unwrap().len(), 1);
+        assert_eq!(copy["columns"][0]["default"], "IDENTITY(1,1)");
+        assert_eq!(copy["columns"][1]["default"], "N'x'");
+        assert_eq!(rows(&state, &db, "empty", "id").await["rows"], json!([]));
+
+        let full: Value = alter(
+            &state,
+            &db,
+            "moved",
+            json!([{ "op": "copy_table", "name": "full", "data": true }]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            full["statements"][0],
+            "SELECT * INTO [dbo].[full] FROM [dbo].[moved]"
+        );
+        assert_eq!(
+            rows(&state, &db, "full", "id").await["rows"],
+            json!([["1", "a", "1", "2"], ["2", "b", "2", "4"]])
+        );
+        execute(
+            &state,
+            &db,
+            None,
+            "INSERT INTO dbo.[full] (name, n) VALUES (N'c', 3)",
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rows(&state, &db, "full", "id").await["rows"][2],
+            json!(["3", "c", "3", null])
+        );
+
+        let read_only: State = State::default();
+        let mut params: Value = connect_params(&server, &db, "require");
+        params["read_only"] = json!(true);
+        call(&read_only, "connect", params).await.expect("connect");
+        let copy: Value = json!([{ "op": "copy_table", "name": "other", "data": true }]);
+        let err: String = alter(&read_only, &db, "moved", copy.clone(), false)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "This connection is read-only");
+        let preview: Value = alter(&read_only, &db, "moved", copy, true).await.unwrap();
+        assert_eq!(
+            preview["statements"][0],
+            "SELECT * INTO [dbo].[other] FROM [dbo].[moved]"
+        );
+        let err: String = alter(
+            &read_only,
+            &db,
+            "moved",
+            json!([{ "op": "rename_table", "name": "x" }]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "This connection is read-only");
     })
     .await;
 }

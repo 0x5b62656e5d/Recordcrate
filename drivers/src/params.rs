@@ -42,6 +42,15 @@ pub struct Objects {
 }
 
 #[derive(Deserialize)]
+pub struct Source {
+    pub database: String,
+    pub kind: String,
+    pub object: String,
+    pub schema: Option<String>,
+    pub signature: Option<String>,
+}
+
+#[derive(Deserialize)]
 pub struct Browse {
     pub database: String,
     pub filter: Option<String>,
@@ -154,6 +163,8 @@ pub struct Edit {
     pub column: Option<Field>,
     pub columns: Option<Value>,
     pub comment: Option<String>,
+    #[serde(default)]
+    pub data: bool,
     pub default: Option<String>,
     pub foreign_key: Option<ForeignKey>,
     pub index: Option<Index>,

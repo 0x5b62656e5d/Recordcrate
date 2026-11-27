@@ -46,9 +46,10 @@ pub struct Inspected {
     pub autoincrement: bool,
     pub check_names: Vec<Option<String>>,
     pub definition: Definition,
-    pub generated: bool,
+    pub generated: Vec<String>,
     pub indexes: Vec<Saved>,
     pub options: String,
+    pub sql: String,
 }
 
 pub struct Saved {
@@ -65,7 +66,7 @@ pub fn inspect(connection: &Connection, object: &str) -> Result<Inspected, Error
         None => return Err(format!("No such table: {}", object).into()),
     };
 
-    let mut generated: bool = false;
+    let mut generated: Vec<String> = Vec::new();
     let mut keys: Vec<(i64, String)> = Vec::new();
     let mut columns: Vec<Field> = Vec::new();
     let mut statement: Statement = connection.prepare(FIELDS_SQL)?;
@@ -76,7 +77,7 @@ pub fn inspect(connection: &Connection, object: &str) -> Result<Inspected, Error
         let position: i64 = row.get(4)?;
         let hidden: i64 = row.get(5)?;
         if hidden > 1 {
-            generated = true;
+            generated.push(name.clone());
         }
         if position > 0 {
             keys.push((position, name.clone()));
@@ -205,6 +206,7 @@ pub fn inspect(connection: &Connection, object: &str) -> Result<Inspected, Error
         generated,
         indexes: saved,
         options: table_options(&sql),
+        sql,
     })
 }
 

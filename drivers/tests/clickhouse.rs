@@ -478,7 +478,7 @@ async fn catalog_and_browse() {
         for (name, kind) in [
             ("items", "table"),
             ("items_view", "view"),
-            ("items_mv", "view"),
+            ("items_mv", "materialized_view"),
             ("weird `name`", "table"),
             ("loose", "table"),
         ] {
@@ -1987,6 +1987,242 @@ async fn import_rows() {
         )
         .await
         .unwrap();
+    })
+    .await;
+}
+
+const SOURCE_SQL: &[&str] = &[
+    "CREATE TABLE {db}.src (id UInt32, name String, INDEX src_name name TYPE bloom_filter GRANULARITY 1) \
+     ENGINE = MergeTree ORDER BY id",
+    "INSERT INTO {db}.src VALUES (1, 'a'), (2, 'b')",
+    "CREATE VIEW {db}.src_view AS SELECT id, name FROM {db}.src WHERE id > 0",
+    "CREATE MATERIALIZED VIEW {db}.src_mv ENGINE = MergeTree ORDER BY id AS SELECT id FROM {db}.src",
+];
+
+async fn definition(
+    state: &State,
+    scratch: &Scratch,
+    object: &str,
+    kind: &str,
+) -> Result<String, String> {
+    let result: Value = call(
+        state,
+        "definition",
+        json!({ "database": scratch.database, "schema": null, "object": object, "kind": kind, "signature": null }),
+    )
+    .await?;
+
+    Ok(result["ddl"].as_str().expect("ddl").to_string())
+}
+
+fn listed(objects: &Value, name: &str) -> Option<Value> {
+    objects
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|object| object["name"] == name)
+        .cloned()
+}
+
+#[tokio::test]
+async fn objects_and_definitions() {
+    with_scratch(SOURCE_SQL, |server, scratch| async move {
+        let function: String = format!("rc_{}_plus", &random()[..12]);
+        admin(
+            &server,
+            &format!("CREATE FUNCTION {function} AS (a, b) -> a + b"),
+        )
+        .await
+        .expect("create function");
+        let body = {
+            let server: Arc<Server> = Arc::clone(&server);
+            let scratch: Arc<Scratch> = Arc::clone(&scratch);
+            let function: String = function.clone();
+            tokio::spawn(async move {
+                let state: State = connected(&server, &scratch).await;
+                let db: &str = &scratch.database;
+                let objects: Value =
+                    call(&state, "objects", json!({ "database": db, "schema": null }))
+                        .await
+                        .unwrap();
+                let ours: Vec<Value> = objects
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|object| {
+                        object["kind"] != "function"
+                            && !object["name"].as_str().unwrap().starts_with(".inner")
+                    })
+                    .cloned()
+                    .collect();
+                assert_eq!(
+                    ours,
+                    vec![
+                        json!({ "name": "src", "kind": "table" }),
+                        json!({ "name": "src_view", "kind": "view" }),
+                        json!({ "name": "src_mv", "kind": "materialized_view" }),
+                    ]
+                );
+                assert_eq!(
+                    listed(&objects, &function),
+                    Some(json!({ "name": function, "kind": "function", "signature": "a, b" }))
+                );
+
+                let view: String = definition(&state, &scratch, "src_view", "view")
+                    .await
+                    .unwrap();
+                assert!(
+                    view.starts_with(&format!("CREATE OR REPLACE VIEW {db}.src_view")),
+                    "{view}"
+                );
+                execute(&state, db, None, &view, 10).await.unwrap();
+                assert_eq!(
+                    definition(&state, &scratch, "src_view", "view")
+                        .await
+                        .unwrap(),
+                    view
+                );
+
+                let udf: String = definition(&state, &scratch, &function, "function")
+                    .await
+                    .unwrap();
+                assert!(
+                    udf.starts_with(&format!("CREATE OR REPLACE FUNCTION {function} AS")),
+                    "{udf}"
+                );
+                execute(&state, db, None, &udf, 10).await.unwrap();
+                assert_eq!(
+                    definition(&state, &scratch, &function, "function")
+                        .await
+                        .unwrap(),
+                    udf
+                );
+
+                let mv: String = definition(&state, &scratch, "src_mv", "materialized_view")
+                    .await
+                    .unwrap();
+                assert!(
+                    mv.starts_with(&format!("CREATE MATERIALIZED VIEW {db}.src_mv")),
+                    "{mv}"
+                );
+                execute(&state, db, None, &format!("DROP VIEW {db}.src_mv SYNC"), 10)
+                    .await
+                    .unwrap();
+                execute(&state, db, None, &mv, 10).await.unwrap();
+                assert_eq!(
+                    definition(&state, &scratch, "src_mv", "materialized_view")
+                        .await
+                        .unwrap(),
+                    mv
+                );
+
+                let err: String = definition(&state, &scratch, "src", "view")
+                    .await
+                    .unwrap_err();
+                assert_eq!(err, format!("No such view: {db}.src"));
+                let err: String = definition(&state, &scratch, "src", "sequence")
+                    .await
+                    .unwrap_err();
+                assert_eq!(err, "ClickHouse has no sequence to show");
+                let table: String = definition(&state, &scratch, "src", "table").await.unwrap();
+                assert!(
+                    table.starts_with(&format!("CREATE TABLE {db}.src")),
+                    "{table}"
+                );
+            })
+            .await
+        };
+        admin(&server, &format!("DROP FUNCTION IF EXISTS {function}"))
+            .await
+            .expect("drop function");
+        if let Err(err) = body {
+            std::panic::resume_unwind(err.into_panic());
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn alter_rename_and_copy() {
+    with_scratch(&SOURCE_SQL[..2], |server, scratch| async move {
+        let state: State = connected(&server, &scratch).await;
+        let db: String = format!("`{}`", scratch.database);
+        let rename: Value = json!([{ "op": "rename_table", "name": "moved" }]);
+
+        let preview: Value = alter(&state, &scratch, "src", true, rename.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            preview["statements"],
+            json!([format!("RENAME TABLE {db}.`src` TO {db}.`moved`")])
+        );
+        structure(&state, &scratch, "src").await;
+        alter(&state, &scratch, "src", false, rename).await.unwrap();
+        let original: Value = structure(&state, &scratch, "moved").await;
+
+        let empty: Value = alter(
+            &state,
+            &scratch,
+            "moved",
+            false,
+            json!([{ "op": "copy_table", "name": "empty", "data": false }]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            empty["statements"],
+            json!([format!("CREATE TABLE {db}.`empty` AS {db}.`moved`")])
+        );
+        let copy: Value = structure(&state, &scratch, "empty").await;
+        assert_eq!(copy["columns"], original["columns"]);
+        assert_eq!(copy["indexes"], original["indexes"]);
+        let page: Value = call(&state, "browse", browse(&scratch, "empty", json!({})))
+            .await
+            .unwrap();
+        assert_eq!(page["rows"], json!([]));
+
+        let full: Value = alter(
+            &state,
+            &scratch,
+            "moved",
+            false,
+            json!([{ "op": "copy_table", "name": "full", "data": true }]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            full["statements"],
+            json!([
+                format!("CREATE TABLE {db}.`full` AS {db}.`moved`"),
+                format!("INSERT INTO {db}.`full` SELECT * FROM {db}.`moved`"),
+            ])
+        );
+        let page: Value = call(
+            &state,
+            "browse",
+            browse(
+                &scratch,
+                "full",
+                json!({ "sort": [{ "column": "id", "descending": false }] }),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page["rows"], json!([["1", "a"], ["2", "b"]]));
+
+        let read_only: State = State::default();
+        let mut params: Value = connect_params(&server, &scratch.database, mode(&server));
+        params["read_only"] = json!(true);
+        call(&read_only, "connect", params).await.expect("connect");
+        let copy: Value = json!([{ "op": "copy_table", "name": "other", "data": true }]);
+        let err: String = alter(&read_only, &scratch, "moved", false, copy.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err, "This connection is read-only");
+        let preview: Value = alter(&read_only, &scratch, "moved", true, copy)
+            .await
+            .unwrap();
+        assert_eq!(preview["statements"].as_array().unwrap().len(), 2);
     })
     .await;
 }

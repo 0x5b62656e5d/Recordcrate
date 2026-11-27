@@ -41,7 +41,7 @@ What the driver can connect to.
       "schemas": true,
       "dialect": "postgres",
       "types": ["bigint", "boolean", "text", "…"],
-      "features": ["browse", "sort", "execute", "cancel", "sessions", "apply", "structure", "alter", "comments", "graph", "explain", "analyze", "import", "import_transaction", "script_transaction"]
+      "features": ["browse", "sort", "execute", "cancel", "sessions", "apply", "structure", "alter", "rename_table", "copy_table", "definition", "comments", "graph", "explain", "analyze", "import", "import_transaction", "script_transaction"]
     }
   ]
 }
@@ -73,6 +73,9 @@ What the driver can connect to.
 | `apply` | Rows can be edited and saved |
 | `structure` | The Structure tab can show a table |
 | `alter` | The Structure tab can change a table |
+| `rename_table` | `alter` takes `rename_table` |
+| `copy_table` | `alter` takes `copy_table` |
+| `definition` | `definition` can show an object's DDL |
 | `comments` | Tables and columns take comments |
 | `graph` | The relationship graph is available |
 | `explain` | A statement's plan can be shown without running it |
@@ -179,10 +182,35 @@ System schemas are left out.
 Params `{ "database": "omnivault", "schema": "public" }`; `schema` is null for engines without schemas.
 
 ```json
-[{ "name": "account", "kind": "table" }, { "name": "active_sessions", "kind": "view" }]
+[
+  { "name": "account", "kind": "table" },
+  { "name": "active_sessions", "kind": "view" },
+  { "name": "daily_totals", "kind": "materialized_view" },
+  { "name": "add", "kind": "function", "signature": "integer, integer" },
+  { "name": "add", "kind": "function", "signature": "integer, text" },
+  { "name": "archive", "kind": "procedure", "signature": "integer" },
+  { "name": "invoice_number", "kind": "sequence" },
+  { "name": "mood", "kind": "type" }
+]
 ```
 
-`kind` is `"table"` or `"view"`. Key-value engines return an empty list and are browsed at the database level.
+- `kind` is `"table"`, `"view"`, `"materialized_view"`, `"function"`, `"procedure"`, `"sequence"` or `"type"`. Only tables, views and materialized views can be browsed; every kind can be passed to `definition`.
+- `signature` is present on functions and procedures: their argument list as the engine prints it, `""` for none. Overloads share a name, so the name and signature together pick one. Other kinds leave it out.
+- Objects come as tables, views and materialized views, then functions, procedures, sequences and types, each group by name.
+- Key-value engines return an empty list and are browsed at the database level.
+
+What each engine lists besides tables and views:
+
+| Engine | Materialized views | Functions and procedures | Sequences | Types |
+|---|---|---|---|---|
+| PostgreSQL | yes | `pg_proc` functions and procedures, without aggregates, window functions or anything an extension owns; `signature` is `oidvectortypes`, e.g. `integer, text` | yes, without those an identity column owns; a `serial` column's sequence is listed | enums, domains and composite types that don't back a table, without extension types |
+| CockroachDB | yes | as PostgreSQL, with CockroachDB's type names, e.g. `int4, string` | as PostgreSQL | enums and composite types |
+| MySQL | – | `information_schema.ROUTINES`; `signature` lists each parameter's type, with `OUT` or `INOUT` before those that aren't `IN`, e.g. `int, OUT int` | – | – |
+| MariaDB | – | as MySQL, e.g. `int(11), OUT int(11)` | yes | – |
+| Microsoft SQL Server | – | scalar, inline and table-valued functions and procedures; `signature` lists each parameter's type, with `OUTPUT` after output parameters, e.g. `int, decimal(10,2) OUTPUT` | yes | alias and table types |
+| ClickHouse | yes | SQL user-defined functions, with the lambda's parameters as `signature`, e.g. `a, b`. They belong to the server rather than a database, so every database lists them | – | – |
+
+Dictionaries in ClickHouse stay `table`, since they are read like tables. SQLite, Cloudflare D1, Turso, MongoDB, Redis and Amazon DynamoDB list nothing new.
 
 ### `browse`
 
@@ -552,10 +580,20 @@ Changes a table's structure in one go, in the order given. With `"preview": true
 
 - In `alter_column`, a null field means "leave as is". To drop a default, send `"default": ""`; to clear a comment, send `"comment": ""`.
 - `set_primary_key` with an empty list drops the primary key.
-- Three more ops act on the whole table and must be the only change in their request:
+- Five more ops act on the whole table and must be the only change in their request:
   - `{ "op": "create_table", "columns": [ … ], "primary_key": ["id"] }` creates `object`.
   - `{ "op": "drop_table" }`
   - `{ "op": "truncate_table" }`
+  - `{ "op": "rename_table", "name": "new_name" }` renames `object` within its schema or database. Engines with the `rename_table` feature take it.
+  - `{ "op": "copy_table", "name": "new_name", "data": true }` creates `new_name` beside `object` with its columns and, where the engine allows, its defaults, keys, indexes and checks, then copies the rows when `data` is true. Foreign keys and triggers are never copied. Engines with the `copy_table` feature take it.
+- How each engine copies a table:
+  - PostgreSQL and CockroachDB run `CREATE TABLE … (LIKE … INCLUDING ALL)`, then `INSERT … OVERRIDING SYSTEM VALUE SELECT` over every column that isn't generated. PostgreSQL then moves each identity column's new sequence past the copied rows with `setval`. A `serial` column's default still draws from the original table's sequence.
+  - MySQL and MariaDB run `CREATE TABLE … LIKE …`, then `INSERT … SELECT` over every column that isn't generated.
+  - Microsoft SQL Server runs `SELECT * INTO`, with `WHERE 1 = 0` when `data` is false, which keeps identity columns but turns computed columns into plain ones. It then adds the primary key, indexes other than columnstore, defaults and checks, letting the server name the constraints, since constraint names are unique per schema. Unique constraints come back as unique indexes.
+  - SQLite, Cloudflare D1 and Turso run the table's own `CREATE TABLE` under the new name, then each of its explicit indexes, renamed by swapping a leading table name for the new one or else prefixing the new name, e.g. `items_label` becomes `copy_label` and `by_label` becomes `copy_by_label`, then `INSERT … SELECT` over every column that isn't generated. A foreign key that references the table itself still references the original.
+  - ClickHouse runs `CREATE TABLE … AS …`, which copies the engine, ordering key and indexes, then `INSERT … SELECT *`.
+  - MongoDB creates the collection with the original's options, such as its validator, creates each index but `_id_`, then copies the documents with `aggregate([{ $out: … }])`. Views can't be copied.
+- How each engine renames a table: `ALTER TABLE … RENAME TO …` on PostgreSQL, CockroachDB, SQLite, Cloudflare D1 and Turso, `RENAME TABLE … TO …` on MySQL, MariaDB and ClickHouse, `EXEC sp_rename` on Microsoft SQL Server, and `renameCollection` on MongoDB. CockroachDB refuses to rename a table a view depends on.
 - Identifiers are always quoted. Types, defaults, check expressions and index conditions are SQL the user wrote and go in as written. Types are checked against a plain pattern (words, digits, spaces, dots, quotes, brackets, parentheses and commas) so a type can't smuggle in another statement.
 - Postgres runs everything in one transaction. Engines whose `ALTER TABLE` can't make a change directly (SQLite, for most changes) rebuild the table: create a new one, copy the rows, swap it in, and recreate indexes and triggers, all in one transaction with foreign keys checked at the end.
 - MySQL and MariaDB can't roll back DDL, so they put every change except trigger drops into one `ALTER TABLE` statement, which InnoDB applies as a whole. Trigger drops run after it, and if one fails the error also says what already applied, e.g. `"Change 3: … (changes 1, 2 already applied)"`.
@@ -564,12 +602,45 @@ Changes a table's structure in one go, in the order given. With `"preview": true
 - Cloudflare D1 shares SQLite's plan but can't run `BEGIN` or turn foreign keys off, so it sends every statement as one batch, which D1 runs as a transaction. A rebuild starts with `PRAGMA defer_foreign_keys = ON` instead of turning foreign keys off, and D1 checks them when the batch ends. Dropping the old table would still fire the foreign keys that reference it, deleting or nulling rows through `ON DELETE` actions, so D1 refuses to rebuild a table any foreign key references, its own included. Errors can't name the change, and a rebuild's error names the table. `structure` reports no `size`.
 - Turso builds the same statements as Cloudflare D1, with the same limits, and runs them as one Hrana batch between `BEGIN IMMEDIATE` and `COMMIT`. libsql-server refuses `PRAGMA legacy_alter_table`, so a rebuild leaves it out, and rebuilding a table that a view or another table's trigger names fails and rolls back. `structure` reports no `size`.
 - Microsoft SQL Server runs everything in one transaction. Defaults are named constraints: changing or dropping one drops the existing constraint by its real name, and new ones are named `DF_<table>_<column>`. A new nullable column with a default fills existing rows. An identity column reports its default as `IDENTITY(seed,increment)`; it can be given when a column is created but not added to or removed from an existing one. Comments are `MS_Description` extended properties.
-- MongoDB takes `add_index`, whose `condition` is passed on as index options, `drop_index` and the three whole-table ops: `create_table` makes an empty collection and ignores its columns, and `truncate_table` deletes every document. `statements` are mongosh calls. Index changes can't be rolled back, so they run in order and an error says what already applied, as for MySQL.
-- Amazon DynamoDB takes only `create_table` and `drop_table`. `create_table` makes a table keyed on `primary_key`, a partition key and an optional sort key, whose columns' types must be `S`, `N` or `B`; other columns are ignored, billing is `PAY_PER_REQUEST`, and it waits up to 30 seconds for the table to become active. `truncate_table` is refused. `statements` are the API request as JSON after its name, `CreateTable {…}` or `DeleteTable {…}`.
+- MongoDB takes `add_index`, whose `condition` is passed on as index options, `drop_index` and the five whole-table ops: `create_table` makes an empty collection and ignores its columns, and `truncate_table` deletes every document. `statements` are mongosh calls. Index changes can't be rolled back, so they run in order and an error says what already applied, as for MySQL.
+- Amazon DynamoDB takes only `create_table` and `drop_table`, and refuses `rename_table` and `copy_table`. `create_table` makes a table keyed on `primary_key`, a partition key and an optional sort key, whose columns' types must be `S`, `N` or `B`; other columns are ignored, billing is `PAY_PER_REQUEST`, and it waits up to 30 seconds for the table to become active. `truncate_table` is refused. `statements` are the API request as JSON after its name, `CreateTable {…}` or `DeleteTable {…}`.
 - An error rolls everything back and names the change, e.g. `"Change 2: column \"url\" contains null values"`.
 - A rebuild that fails as a whole, such as on the final foreign key check, names the table instead, e.g. `"Rebuilding file_urls: foreign key check failed: …"`.
 
 Result: `{ "statements": ["ALTER TABLE …", "…"] }`, the SQL that ran, or would run when previewing.
+
+### `definition`
+
+The DDL of one object, for showing and editing it.
+
+```json
+{ "database": "omnivault", "schema": "public", "object": "add", "kind": "function", "signature": "integer, text" }
+```
+
+- `kind` is one of the `objects` kinds. `schema` is null for engines without schemas.
+- `signature` picks one overload of a function or procedure, as `objects` reported it. It may be null when only one routine has the name; with several, null is an error.
+- Engines with the `definition` feature take it.
+
+Result:
+
+```json
+{ "ddl": "CREATE OR REPLACE FUNCTION public.add(a integer, b text)\n RETURNS text\n …" }
+```
+
+`ddl` is one runnable statement, in the form that replaces the object in place where the engine has one: `CREATE OR REPLACE` or `CREATE OR ALTER`. Where it has none, it is the plain `CREATE`, which runs only once the object is gone; the driver never adds a `DROP`. Sequences always get the plain `CREATE`, since replacing one restarts it. A table's `ddl` is the `ddl` from `structure`. Asking for a kind the engine doesn't have, such as a sequence on MySQL, is an error like `"MySQL has no sequence to show"`; a missing object is `"No such view: public.active_sessions"`.
+
+| Engine | View | Materialized view | Function and procedure | Sequence | Type |
+|---|---|---|---|---|---|
+| PostgreSQL | `CREATE OR REPLACE VIEW`, with its options | `CREATE MATERIALIZED VIEW`, with `WITH NO DATA` when it isn't populated | `pg_get_functiondef`, which is `CREATE OR REPLACE` | `CREATE SEQUENCE` with its type, increment, bounds, start, cache and cycle | `CREATE TYPE … AS ENUM`, `CREATE DOMAIN` with its default, `NOT NULL` and checks, or `CREATE TYPE … AS (…)` |
+| CockroachDB | as PostgreSQL | as PostgreSQL | `pg_get_functiondef`, made `CREATE OR REPLACE` | as PostgreSQL | enums and composite types as PostgreSQL |
+| MySQL | `SHOW CREATE VIEW`, made `CREATE OR REPLACE` | – | `SHOW CREATE`, plain `CREATE`, since MySQL can't replace a routine | – | – |
+| MariaDB | as MySQL | – | `SHOW CREATE`, made `CREATE OR REPLACE` | `SHOW CREATE SEQUENCE` | – |
+| Microsoft SQL Server | the module's own text, made `CREATE OR ALTER` | – | the module's own text, made `CREATE OR ALTER` | `CREATE SEQUENCE` with its type, start, increment, bounds, cycle and cache | `CREATE TYPE … FROM` for an alias type, `CREATE TYPE … AS TABLE` with its columns and primary key for a table type |
+| ClickHouse | `SHOW CREATE TABLE`, made `CREATE OR REPLACE` | `SHOW CREATE TABLE` | `CREATE OR REPLACE FUNCTION` | – | – |
+| SQLite, Cloudflare D1, Turso | the view's own `CREATE VIEW` | – | – | – | – |
+| MongoDB | `db.runCommand({ collMod: …, viewOn: …, pipeline: […] })`, which `execute` runs to change the view in place | – | – | – | – |
+
+MySQL, MariaDB and Microsoft SQL Server show a routine's definer and other clauses as the server stores them. A routine the user may not read on MySQL or MariaDB, or an encrypted module on Microsoft SQL Server, is an error. A trailing `;` is left off. Microsoft SQL Server forgets `OR ALTER` once a module is created, so a module made with it reads back the same. CLR types on Microsoft SQL Server can't be shown. Redis and Amazon DynamoDB have no `definition`.
 
 ### `graph`
 

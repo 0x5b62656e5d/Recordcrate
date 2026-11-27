@@ -16,12 +16,14 @@ struct Model {
     autoincrement: bool,
     checks: Vec<Constraint>,
     columns: Vec<Column>,
+    copied: Vec<String>,
     foreign_keys: Vec<ForeignKey>,
     indexes: Vec<Kept>,
     notes: Vec<String>,
     options: String,
     primary: Option<String>,
     primary_key: Vec<String>,
+    sql: String,
     triggers: Vec<(String, String)>,
     uniques: Vec<Index>,
 }
@@ -246,12 +248,14 @@ fn plan(
             autoincrement: false,
             checks: Vec::new(),
             columns: Vec::new(),
+            copied: Vec::new(),
             foreign_keys: Vec::new(),
             indexes: Vec::new(),
             notes: Vec::new(),
             options: String::new(),
             primary: None,
             primary_key: Vec::new(),
+            sql: String::new(),
             triggers: Vec::new(),
             uniques: Vec::new(),
         },
@@ -276,7 +280,7 @@ fn plan(
     }
 
     let current: &Inspected = current.ok_or("Nothing to rebuild")?;
-    if current.generated {
+    if !current.generated.is_empty() {
         return Err("Tables with generated columns can't be rebuilt yet".into());
     }
     let original: Vec<String> = current
@@ -365,12 +369,19 @@ fn model(current: &Inspected) -> Model {
                 r#type: column.r#type.clone(),
             })
             .collect(),
+        copied: definition
+            .columns
+            .iter()
+            .filter(|column| !current.generated.contains(&column.name))
+            .map(|column| column.name.clone())
+            .collect(),
         foreign_keys: definition.foreign_keys.clone(),
         indexes,
         notes: Vec::new(),
         options: current.options.clone(),
         primary,
         primary_key: definition.primary_key.clone(),
+        sql: current.sql.clone(),
         triggers: definition
             .triggers
             .iter()
@@ -643,7 +654,72 @@ fn step(model: &mut Model, object: &str, change: &Edit) -> Result<Option<Vec<Str
         }
         "drop_table" => Ok(Some(vec![format!("DROP TABLE {}", table)])),
         "truncate_table" => Ok(Some(vec![format!("DELETE FROM {}", table)])),
+        "rename_table" => {
+            let name: &str = named(&change.name, "name")?;
+
+            Ok(Some(vec![format!(
+                "ALTER TABLE {} RENAME TO {}",
+                table,
+                quote(name)
+            )]))
+        }
+        "copy_table" => {
+            let name: &str = named(&change.name, "name")?;
+            let copy: String = quote(name);
+            let mut statements: Vec<String> = vec![renamed(&model.sql, "TABLE", &copy)];
+            for kept in &model.indexes {
+                if let Some(sql) = &kept.sql {
+                    let index: String = match kept.index.name.strip_prefix(object) {
+                        Some(rest) => format!("{}{}", name, rest),
+                        None => format!("{}_{}", name, kept.index.name),
+                    };
+                    let created: String = renamed(sql, "INDEX", &quote(&index));
+                    statements.push(retargeted(&created, &copy));
+                }
+            }
+            if change.data {
+                let copied: String = columns(&model.copied);
+                statements.push(format!(
+                    "INSERT INTO {} ({}) SELECT {} FROM {}",
+                    copy, copied, copied, table
+                ));
+            }
+
+            Ok(Some(statements))
+        }
         op => Err(format!("Unknown op: {}", op).into()),
+    }
+}
+
+fn renamed(sql: &str, keyword: &str, name: &str) -> String {
+    let tokens: Vec<Token> = structure::tokens(sql);
+    let position: Option<usize> = name_position(sql, &tokens, keyword);
+    match position {
+        Some(position) => {
+            let start: usize = match position {
+                2.. if tokens[position - 1].symbol(sql, '.') => tokens[position - 2].start,
+                _ => tokens[position].start,
+            };
+
+            format!("{}{}{}", &sql[..start], name, &sql[tokens[position].end..])
+        }
+        None => sql.to_string(),
+    }
+}
+
+fn retargeted(sql: &str, table: &str) -> String {
+    let tokens: Vec<Token> = structure::tokens(sql);
+    let on: Option<usize> = tokens
+        .iter()
+        .position(|token| token.is(sql, "ON"))
+        .filter(|on| *on + 1 < tokens.len());
+    match on {
+        Some(on) => {
+            let target: Token = tokens[on + 1];
+
+            format!("{}{}{}", &sql[..target.start], table, &sql[target.end..])
+        }
+        None => sql.to_string(),
     }
 }
 

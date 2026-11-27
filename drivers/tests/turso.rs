@@ -406,8 +406,8 @@ async fn browse_and_structure() {
         json!([
             { "name": "authors", "kind": "table" },
             { "name": "books", "kind": "table" },
-            { "name": "cheap_books", "kind": "view" },
             { "name": "items", "kind": "table" },
+            { "name": "cheap_books", "kind": "view" },
         ])
     );
 
@@ -839,6 +839,7 @@ struct Live {
 
 fn live() -> Option<Live> {
     dotenv::from_path(concat!(env!("CARGO_MANIFEST_DIR"), "/../.env")).ok();
+    dotenv::dotenv().ok();
     let read = |name: &str| -> Option<String> {
         std::env::var(name)
             .ok()
@@ -1103,5 +1104,121 @@ async fn live_round_trip() {
     .await;
     run(format!("DROP TABLE {}", table), None).await.unwrap();
     run(format!("DROP TABLE {}", parent), None).await.unwrap();
+    outcome.unwrap();
+}
+
+#[tokio::test]
+async fn live_definitions_and_copies() {
+    let live: Live = match live() {
+        Some(live) => live,
+        None => return,
+    };
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(2);
+    let prefix: String = format!("recordcrate_test_{:08x}", hasher.finish() as u32);
+    let table: String = format!("{}_src", prefix);
+    let view: String = format!("{}_view", prefix);
+    let copy: String = format!("{}_copy", prefix);
+    let moved: String = format!("{}_moved", prefix);
+
+    let state: State = State::default();
+    let connected: Value = call(
+        &state,
+        "connect",
+        json!({ "engine": "turso", "fields": { "url": live.url, "auth_token": live.token } }),
+    )
+    .await
+    .unwrap();
+    let database: String = connected["database"].as_str().unwrap().to_string();
+    let run = |statement: String| {
+        let state: State = Arc::clone(&state);
+        let database: String = database.clone();
+        async move {
+            call(
+                &state,
+                "execute",
+                json!({ "database": database, "session": null, "query_id": "q", "statement": statement, "limit": 100 }),
+            )
+            .await
+        }
+    };
+    let alter = |object: &str, changes: Value| {
+        let state: State = Arc::clone(&state);
+        let params: Value = json!({ "database": database, "object": object, "changes": changes });
+        async move { call(&state, "alter", params).await }
+    };
+
+    run(format!(
+        "CREATE TABLE {} (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+        table
+    ))
+    .await
+    .unwrap();
+    let outcome: Result<(), String> = async {
+        run(format!("CREATE INDEX {}_name ON {} (name)", table, table)).await?;
+        run(format!("INSERT INTO {} VALUES (1, 'a'), (2, 'b')", table)).await?;
+        run(format!(
+            "CREATE VIEW {} AS SELECT name FROM {}",
+            view, table
+        ))
+        .await?;
+
+        let defined: Value = call(
+            &state,
+            "definition",
+            json!({ "database": database, "object": view, "kind": "view" }),
+        )
+        .await?;
+        assert_eq!(
+            defined["ddl"],
+            format!("CREATE VIEW {} AS SELECT name FROM {}", view, table)
+        );
+        let err: String = call(
+            &state,
+            "definition",
+            json!({ "database": database, "object": table, "kind": "function" }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Turso has no function to show");
+
+        let copied: Value = alter(
+            &table,
+            json!([{ "op": "copy_table", "name": copy, "data": true }]),
+        )
+        .await?;
+        assert_eq!(
+            copied["statements"][1],
+            format!("CREATE INDEX \"{}_name\" ON \"{}\" (name)", copy, copy)
+        );
+        let count: Value = run(format!("SELECT count(*) FROM \"{}\"", copy)).await?;
+        assert_eq!(count["rows"], json!([["2"]]));
+        let structure: Value = call(
+            &state,
+            "structure",
+            json!({ "database": database, "object": copy }),
+        )
+        .await?;
+        assert_eq!(structure["indexes"][0]["name"], format!("{}_name", copy));
+
+        let renamed: Value = alter(&copy, json!([{ "op": "rename_table", "name": moved }])).await?;
+        assert_eq!(
+            renamed["statements"],
+            json!([format!("ALTER TABLE \"{}\" RENAME TO \"{}\"", copy, moved)])
+        );
+        let count: Value = run(format!("SELECT count(*) FROM \"{}\"", moved)).await?;
+        assert_eq!(count["rows"], json!([["2"]]));
+
+        Ok(())
+    }
+    .await;
+    for statement in [
+        format!("DROP VIEW IF EXISTS {}", view),
+        format!("DROP TABLE IF EXISTS {}", moved),
+        format!("DROP TABLE IF EXISTS {}", copy),
+        format!("DROP TABLE IF EXISTS {}", table),
+    ] {
+        run(statement).await.unwrap();
+    }
     outcome.unwrap();
 }

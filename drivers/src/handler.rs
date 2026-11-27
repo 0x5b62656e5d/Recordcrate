@@ -4,7 +4,7 @@ use crate::engines::{
 };
 use crate::params::{
     self, Alter, Apply, Browse, Cancel, Connect, EndSession, Execute, Explain, Graph, Import,
-    Objects, Schemas, Structure,
+    Objects, Schemas, Source, Structure,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -30,6 +30,7 @@ pub async fn handle(
         "apply" => apply(&state, params).await,
         "structure" => structure(&state, params).await,
         "alter" => alter(&state, params).await,
+        "definition" => definition(&state, params).await,
         "graph" => graph(&state, params).await,
         "execute" => execute(&state, params).await,
         "explain" => explain(&state, params).await,
@@ -71,6 +72,9 @@ fn describe() -> Value {
                     "apply",
                     "structure",
                     "alter",
+                    "rename_table",
+                    "copy_table",
+                    "definition",
                     "comments",
                     "graph",
                     "explain",
@@ -98,6 +102,9 @@ fn describe() -> Value {
                     "apply",
                     "structure",
                     "alter",
+                    "rename_table",
+                    "copy_table",
+                    "definition",
                     "comments",
                     "graph",
                     "explain",
@@ -124,6 +131,9 @@ fn describe() -> Value {
                     "apply",
                     "structure",
                     "alter",
+                    "rename_table",
+                    "copy_table",
+                    "definition",
                     "comments",
                     "graph",
                     "explain",
@@ -150,6 +160,9 @@ fn describe() -> Value {
                     "apply",
                     "structure",
                     "alter",
+                    "rename_table",
+                    "copy_table",
+                    "definition",
                     "comments",
                     "graph",
                     "explain",
@@ -175,6 +188,9 @@ fn describe() -> Value {
                     "apply",
                     "structure",
                     "alter",
+                    "rename_table",
+                    "copy_table",
+                    "definition",
                     "graph",
                     "explain",
                     "import",
@@ -224,6 +240,9 @@ fn describe() -> Value {
                     "apply",
                     "structure",
                     "alter",
+                    "rename_table",
+                    "copy_table",
+                    "definition",
                     "graph",
                     "explain",
                     "import",
@@ -264,6 +283,9 @@ fn describe() -> Value {
                     "apply",
                     "structure",
                     "alter",
+                    "rename_table",
+                    "copy_table",
+                    "definition",
                     "graph",
                     "explain",
                     "import",
@@ -297,6 +319,9 @@ fn describe() -> Value {
                     "sessions",
                     "structure",
                     "alter",
+                    "rename_table",
+                    "copy_table",
+                    "definition",
                     "comments",
                     "explain",
                     "import",
@@ -320,6 +345,9 @@ fn describe() -> Value {
                     "apply",
                     "structure",
                     "alter",
+                    "rename_table",
+                    "copy_table",
+                    "definition",
                     "comments",
                     "graph",
                     "explain",
@@ -346,6 +374,9 @@ fn describe() -> Value {
                     "apply",
                     "structure",
                     "alter",
+                    "rename_table",
+                    "copy_table",
+                    "definition",
                     "explain",
                     "analyze",
                     "import",
@@ -470,6 +501,13 @@ async fn alter(state: &State, params: Option<Value>) -> Result<Value, Error> {
     let params: Alter = params::parse(params)?;
 
     Ok(serde_json::to_value(session.alter(params).await?)?)
+}
+
+async fn definition(state: &State, params: Option<Value>) -> Result<Value, Error> {
+    let session: Arc<Session> = current(state).await?;
+    let params: Source = params::parse(params)?;
+
+    Ok(serde_json::to_value(session.definition(params).await?)?)
 }
 
 async fn graph(state: &State, params: Option<Value>) -> Result<Value, Error> {

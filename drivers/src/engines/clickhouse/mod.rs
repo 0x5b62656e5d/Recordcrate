@@ -9,12 +9,14 @@ use crate::engines::clickhouse::http::{FORMAT, Header, Reader};
 use crate::engines::import::Imported;
 use crate::engines::plan::Explanation;
 use crate::engines::queries::{CANCELLED, Queries};
-use crate::engines::structure::{Altered, Definition, Field, Token, closing, split, tokens};
+use crate::engines::structure::{
+    Altered, Definition, Field, Token, closing, parenthesized, replacing, split, tokens,
+};
 use crate::engines::{
     Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, TlsMode, Total, keyword,
-    offset, order_by, required, tls, tls_mode, transport, where_clause,
+    offset, order_by, required, tls, tls_mode, transport, unrenderable, where_clause,
 };
-use crate::params::{Alter, Browse, Connect, Execute, Explain, Import, Objects, Structure};
+use crate::params::{Alter, Browse, Connect, Execute, Explain, Import, Objects, Source, Structure};
 use reqwest::{Client, ClientBuilder, Response, Url};
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
@@ -73,6 +75,12 @@ const VERSION_SQL: &str = "SELECT version(), currentDatabase()";
 
 const OBJECTS_SQL: &str = "SELECT name, engine FROM system.tables \
     WHERE database = {database:String} AND NOT is_temporary ORDER BY name";
+
+const FUNCTIONS_SQL: &str = "SELECT name, create_query FROM system.functions \
+    WHERE origin = 'SQLUserDefined' ORDER BY name";
+
+const FUNCTION_SQL: &str = "SELECT create_query FROM system.functions \
+    WHERE origin = 'SQLUserDefined' AND name = {name:String}";
 
 const TABLE_SQL: &str = "SELECT engine, total_rows, primary_key, comment FROM system.tables \
     WHERE database = {database:String} AND name = {table:String}";
@@ -200,12 +208,29 @@ impl Session {
             )
             .await?;
 
+        let functions: Vec<Vec<Option<String>>> =
+            self.rows(&params.database, FUNCTIONS_SQL, &[]).await?;
+
         Ok(rows
             .iter()
-            .map(|row| Object {
-                kind: object_kind(&cell(row, 1)).to_string(),
-                name: cell(row, 0),
+            .map(|row| {
+                let engine: String = cell(row, 1);
+                let kind: &str = match engine.as_str() {
+                    "MaterializedView" => "materialized_view",
+                    engine => object_kind(engine),
+                };
+
+                Object {
+                    kind: kind.to_string(),
+                    name: cell(row, 0),
+                    signature: None,
+                }
             })
+            .chain(functions.iter().map(|row| Object {
+                kind: "function".to_string(),
+                name: cell(row, 0),
+                signature: Some(parameters(&cell(row, 1))),
+            }))
             .collect())
     }
 
@@ -291,6 +316,54 @@ impl Session {
             rows,
             total,
         })
+    }
+
+    pub async fn definition(&self, params: &Source) -> Result<String, Error> {
+        let database: &str = &params.database;
+        let object: &str = &params.object;
+        let missing: String = format!(
+            "No such {}: {}.{}",
+            params.kind.replace('_', " "),
+            database,
+            object
+        );
+        let engine: &str = match params.kind.as_str() {
+            "view" => "View",
+            "materialized_view" => "MaterializedView",
+            "function" => {
+                let rows: Vec<Vec<Option<String>>> = self
+                    .rows(database, FUNCTION_SQL, &[("name", object)])
+                    .await?;
+                let ddl: String = rows.first().map(|row| cell(row, 0)).ok_or(missing)?;
+
+                return Ok(replacing(&ddl, "OR REPLACE"));
+            }
+            kind => return Err(unrenderable("ClickHouse", kind)),
+        };
+
+        let rows: Vec<Vec<Option<String>>> = self
+            .rows(
+                database,
+                TABLE_SQL,
+                &[("database", database), ("table", object)],
+            )
+            .await?;
+        if rows.first().map(|row| cell(row, 0)).as_deref() != Some(engine) {
+            return Err(missing.into());
+        }
+        let created: Vec<Vec<Option<String>>> = self
+            .rows(
+                database,
+                &format!("SHOW CREATE TABLE {}.{}", quote(database), quote(object)),
+                &[],
+            )
+            .await?;
+        let ddl: String = created.first().map(|row| cell(row, 0)).unwrap_or_default();
+        if params.kind == "view" {
+            return Ok(replacing(&ddl, "OR REPLACE"));
+        }
+
+        Ok(ddl)
     }
 
     pub async fn structure(&self, params: Structure) -> Result<Definition, Error> {
@@ -667,6 +740,20 @@ pub fn object_kind(engine: &str) -> &'static str {
     }
 
     "table"
+}
+
+pub fn parameters(create: &str) -> String {
+    let tokens: Vec<Token> = tokens(create);
+    let Some(start) = tokens.iter().position(|token| token.is(create, "AS")) else {
+        return String::new();
+    };
+    match tokens.get(start + 1) {
+        Some(token) if token.symbol(create, '(') => parenthesized(create, &tokens, start + 1)
+            .map(|(inside, _)| inside.to_string())
+            .unwrap_or_default(),
+        Some(token) => token.text(create).to_string(),
+        None => String::new(),
+    }
 }
 
 pub fn key_columns(key: &str) -> Vec<String> {

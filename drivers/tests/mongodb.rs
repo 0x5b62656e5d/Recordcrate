@@ -246,9 +246,9 @@ async fn catalog_and_browse() {
         assert_eq!(
             objects,
             json!([
-                { "name": "adults", "kind": "view" },
                 { "name": "items", "kind": "table" },
                 { "name": "people", "kind": "table" },
+                { "name": "adults", "kind": "view" },
             ])
         );
 
@@ -1505,6 +1505,108 @@ async fn import_rows() {
             .await
             .unwrap_err();
         assert_eq!(err, "This connection is read-only");
+    })
+    .await;
+}
+
+async fn definition(
+    state: &State,
+    database: &str,
+    object: &str,
+    kind: &str,
+) -> Result<String, String> {
+    let result: Value = call(
+        state,
+        "definition",
+        json!({ "database": database, "schema": null, "object": object, "kind": kind, "signature": null }),
+    )
+    .await?;
+
+    Ok(result["ddl"].as_str().expect("ddl").to_string())
+}
+
+#[tokio::test]
+async fn definitions_and_copies() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+
+    with_scratch(server, |server, name| async move {
+        let state: State = connected(&server, &name).await;
+
+        let view: String = definition(&state, &name, "adults", "view").await.unwrap();
+        assert_eq!(
+            view,
+            "db.runCommand({ collMod: \"adults\", viewOn: \"people\", pipeline: [{ $match: { age: { $gte: 40 } } }] })"
+        );
+        execute(&state, &name, &view).await.unwrap();
+        assert_eq!(definition(&state, &name, "adults", "view").await.unwrap(), view);
+        let err: String = definition(&state, &name, "people", "view").await.unwrap_err();
+        assert_eq!(err, "No such view: people");
+        let err: String = definition(&state, &name, "people", "function").await.unwrap_err();
+        assert_eq!(err, "MongoDB has no function to show");
+        let collection: String = definition(&state, &name, "people", "table").await.unwrap();
+        assert!(collection.starts_with("db.createCollection(\"people\")"), "{collection}");
+
+        alter(
+            &state,
+            &name,
+            "people",
+            false,
+            json!([{ "op": "add_index", "index": { "name": "by_name", "columns": ["name"], "unique": false, "method": null, "condition": null } }]),
+        )
+        .await
+        .expect("index");
+
+        let empty: Value = alter(&state, &name, "people", false, json!([{ "op": "copy_table", "name": "people_empty", "data": false }]))
+            .await
+            .expect("copy");
+        assert_eq!(
+            empty["statements"],
+            json!([
+                "db.createCollection(\"people_empty\")",
+                "db.people_empty.createIndex({ name: 1 }, { name: \"by_name\" })",
+            ])
+        );
+        let page: Value = call(&state, "browse", browse(&name, "people_empty", json!({}))).await.unwrap();
+        assert_eq!(page["rows"], json!([]));
+        assert!(index_named(&structure(&state, &name, "people_empty").await, "by_name").is_some());
+
+        let full: Value = alter(&state, &name, "people", false, json!([{ "op": "copy_table", "name": "people_full", "data": true }]))
+            .await
+            .expect("copy");
+        assert_eq!(full["statements"][2], "db.people.aggregate([{ $out: \"people_full\" }])");
+        let original: Value = call(&state, "browse", browse(&name, "people", json!({}))).await.unwrap();
+        let copy: Value = call(&state, "browse", browse(&name, "people_full", json!({}))).await.unwrap();
+        assert_eq!(copy["rows"], original["rows"]);
+        assert!(index_named(&structure(&state, &name, "people_full").await, "by_name").is_some());
+
+        let renamed: Value = alter(&state, &name, "people_full", false, json!([{ "op": "rename_table", "name": "people_moved" }]))
+            .await
+            .expect("rename");
+        assert_eq!(renamed["statements"], json!(["db.people_full.renameCollection(\"people_moved\")"]));
+        let objects: Value = call(&state, "objects", json!({ "database": name, "schema": null })).await.unwrap();
+        assert!(objects.as_array().unwrap().contains(&json!({ "name": "people_moved", "kind": "table" })));
+        assert!(!objects.as_array().unwrap().contains(&json!({ "name": "people_full", "kind": "table" })));
+
+        let err: String = alter(&state, &name, "adults", true, json!([{ "op": "copy_table", "name": "x", "data": true }]))
+            .await
+            .unwrap_err();
+        assert_eq!(err, "Views can't be copied");
+
+        let reader: State = State::default();
+        let mut params: Value = connect_params(&server, &name, "disable");
+        params["read_only"] = json!(true);
+        call(&reader, "connect", params).await.expect("connect");
+        let refused: String = alter(&reader, &name, "people", false, json!([{ "op": "rename_table", "name": "x" }]))
+            .await
+            .unwrap_err();
+        assert_eq!(refused, "This connection is read-only");
+        let preview: Value = alter(&reader, &name, "people", true, json!([{ "op": "copy_table", "name": "x", "data": true }]))
+            .await
+            .unwrap();
+        assert_eq!(preview["statements"].as_array().unwrap().len(), 3);
     })
     .await;
 }

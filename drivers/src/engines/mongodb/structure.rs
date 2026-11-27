@@ -2,11 +2,11 @@ use super::apply::target;
 use super::execute::create_index;
 use super::{ID, Session, TYPES, info, is_view, literal, sample, values};
 use crate::Error;
-use crate::engines::required;
 use crate::engines::structure::{
     Altered, Definition, Field, Index, Options, Size, alone, label, named, need,
 };
-use crate::params::{Alter, Edit, Structure};
+use crate::engines::{required, unrenderable};
+use crate::params::{Alter, Edit, Source, Structure};
 use bson::{Bson, Document, doc};
 use futures_util::TryStreamExt;
 use mongodb::{Collection, Database};
@@ -30,11 +30,35 @@ pub struct Step {
 }
 
 pub enum Action {
+    Copy(String),
     Create,
-    CreateIndex(Document, Document),
+    CreateIndex(String, Document, Document),
+    CreateLike(String, Document),
     Drop,
     DropIndex(String),
+    Rename(String),
     Truncate,
+}
+
+struct Original {
+    indexes: Vec<Document>,
+    options: Document,
+}
+
+pub async fn definition(session: &Session, params: &Source) -> Result<String, Error> {
+    if params.kind != "view" {
+        return Err(unrenderable("MongoDB", &params.kind));
+    }
+    let database: Database = session.client.database(&params.database);
+    let info: Document = info(&database, &params.object).await?;
+    if !is_view(&info) {
+        return Err(format!("No such view: {}", params.object).into());
+    }
+    let options: Document = info.get_document("options").cloned().unwrap_or_default();
+    let mut command: Document = doc! { "collMod": params.object.as_str() };
+    command.extend(options);
+
+    Ok(format!("db.runCommand({})", values::object(&command)))
 }
 
 pub async fn structure(session: &Session, params: &Structure) -> Result<Definition, Error> {
@@ -81,24 +105,40 @@ pub async fn structure(session: &Session, params: &Structure) -> Result<Definiti
 pub async fn alter(session: &Session, params: &Alter) -> Result<Altered, Error> {
     let object: &str = required(&params.object, "object")?;
     alone(&params.changes)?;
-    let steps: Vec<Step> = params
+    let database: Database = session.client.database(&params.database);
+    let copying: bool = params
         .changes
         .iter()
-        .enumerate()
-        .map(|(index, change)| {
-            plan(object, change, index + 1)
-                .map_err(|err| format!("Change {}: {}", index + 1, err).into())
-        })
-        .collect::<Result<Vec<Step>, Error>>()?;
+        .any(|change| change.op == "copy_table");
+    let original: Option<Original> = match copying {
+        true => {
+            let info: Document = info(&database, object).await?;
+            if is_view(&info) {
+                return Err("Views can't be copied".into());
+            }
+
+            Some(Original {
+                indexes: raw_indexes(&database, object).await?,
+                options: info.get_document("options").cloned().unwrap_or_default(),
+            })
+        }
+        false => None,
+    };
+    let mut steps: Vec<Step> = Vec::new();
+    for (index, change) in params.changes.iter().enumerate() {
+        let planned: Vec<Step> = plan(object, change, index + 1, original.as_ref())
+            .map_err(|err| -> Error { format!("Change {}: {}", index + 1, err).into() })?;
+        steps.extend(planned);
+    }
     let statements: Vec<String> = steps.iter().map(|step| step.shell.clone()).collect();
     if params.preview {
         return Ok(Altered { statements });
     }
 
-    let database: Database = session.client.database(&params.database);
+    let admin: Database = session.client.database("admin");
     let mut applied: Vec<usize> = Vec::new();
     for step in &steps {
-        if let Err(err) = run(&database, object, &step.edit).await {
+        if let Err(err) = run(&database, &admin, object, &step.edit).await {
             let message: String = format!("Change {}: {}", step.change, super::clean(err));
             if applied.is_empty() {
                 return Err(message.into());
@@ -111,15 +151,27 @@ pub async fn alter(session: &Session, params: &Alter) -> Result<Altered, Error> 
             )
             .into());
         }
-        applied.push(step.change);
+        if !applied.contains(&step.change) {
+            applied.push(step.change);
+        }
     }
     log::info!("Altered {} with {} changes", object, steps.len());
 
     Ok(Altered { statements })
 }
 
-fn plan(object: &str, change: &Edit, number: usize) -> Result<Step, Error> {
+fn plan(
+    object: &str,
+    change: &Edit,
+    number: usize,
+    original: Option<&Original>,
+) -> Result<Vec<Step>, Error> {
     let collection: String = target(object);
+    let step = |edit: Action, shell: String| Step {
+        change: number,
+        edit,
+        shell,
+    };
     let (edit, shell): (Action, String) = match change.op.as_str() {
         "add_index" => {
             let index: &Index = need(&change.index, "index")?;
@@ -131,7 +183,10 @@ fn plan(object: &str, change: &Edit, number: usize) -> Result<Step, Error> {
                 values::object(&options)
             );
 
-            (Action::CreateIndex(keys, options), shell)
+            (
+                Action::CreateIndex(object.to_string(), keys, options),
+                shell,
+            )
         }
         "drop_index" => {
             let name: &str = named(&change.name, "name")?;
@@ -145,6 +200,59 @@ fn plan(object: &str, change: &Edit, number: usize) -> Result<Step, Error> {
         ),
         "drop_table" => (Action::Drop, format!("{}.drop()", collection)),
         "truncate_table" => (Action::Truncate, format!("{}.deleteMany({{}})", collection)),
+        "rename_table" => {
+            let name: &str = named(&change.name, "name")?;
+            let shell: String =
+                format!("{}.renameCollection({})", collection, values::string(name));
+
+            (Action::Rename(name.to_string()), shell)
+        }
+        "copy_table" => {
+            let name: &str = named(&change.name, "name")?;
+            let original: &Original = original.ok_or("Nothing to copy")?;
+            let shell: String = match original.options.is_empty() {
+                true => format!("db.createCollection({})", values::string(name)),
+                false => format!(
+                    "db.createCollection({}, {})",
+                    values::string(name),
+                    values::object(&original.options)
+                ),
+            };
+            let mut steps: Vec<Step> = vec![step(
+                Action::CreateLike(name.to_string(), original.options.clone()),
+                shell,
+            )];
+            for raw in &original.indexes {
+                if raw.get_str("name").ok() == Some(ID_INDEX) {
+                    continue;
+                }
+                let keys: Document = raw.get_document("key").cloned().unwrap_or_default();
+                let mut options: Document = raw.clone();
+                for key in ["v", "key", "ns"] {
+                    options.remove(key);
+                }
+                let shell: String = format!(
+                    "{}.createIndex({}, {})",
+                    target(name),
+                    values::object(&keys),
+                    values::object(&options)
+                );
+                steps.push(step(
+                    Action::CreateIndex(name.to_string(), keys, options),
+                    shell,
+                ));
+            }
+            if change.data {
+                let shell: String = format!(
+                    "{}.aggregate([{{ $out: {} }}])",
+                    collection,
+                    values::string(name)
+                );
+                steps.push(step(Action::Copy(name.to_string()), shell));
+            }
+
+            return Ok(steps);
+        }
         "add_column" | "alter_column" | "drop_column" => {
             return Err(
                 "MongoDB fields come from the documents, so they can't be changed here".into(),
@@ -153,23 +261,42 @@ fn plan(object: &str, change: &Edit, number: usize) -> Result<Step, Error> {
         op => return Err(format!("MongoDB collections don't support {}", op).into()),
     };
 
-    Ok(Step {
-        change: number,
-        edit,
-        shell,
-    })
+    Ok(vec![step(edit, shell)])
 }
 
-async fn run(database: &Database, object: &str, edit: &Action) -> Result<(), Error> {
+async fn run(
+    database: &Database,
+    admin: &Database,
+    object: &str,
+    edit: &Action,
+) -> Result<(), Error> {
     match edit {
+        Action::Copy(name) => {
+            database
+                .collection::<Document>(object)
+                .aggregate([doc! { "$out": name.as_str() }])
+                .await?;
+        }
         Action::Create => database.create_collection(object).await?,
-        Action::CreateIndex(keys, options) => {
-            create_index(database, object, keys.clone(), options.clone()).await?;
+        Action::CreateIndex(collection, keys, options) => {
+            create_index(database, collection, keys.clone(), options.clone()).await?;
+        }
+        Action::CreateLike(name, options) => {
+            let mut command: Document = doc! { "create": name.as_str() };
+            command.extend(options.clone());
+            database.run_command(command).await?;
         }
         Action::Drop => database.collection::<Document>(object).drop().await?,
         Action::DropIndex(name) => {
             database
                 .run_command(doc! { "dropIndexes": object, "index": name.as_str() })
+                .await?;
+        }
+        Action::Rename(name) => {
+            let from: String = format!("{}.{}", database.name(), object);
+            let to: String = format!("{}.{}", database.name(), name);
+            admin
+                .run_command(doc! { "renameCollection": from, "to": to })
                 .await?;
         }
         Action::Truncate => {

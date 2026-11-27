@@ -63,7 +63,7 @@ pub fn plan(
     let mut clauses: Vec<(usize, String)> = Vec::new();
     for (index, change) in changes.iter().enumerate() {
         let number: usize = index + 1;
-        for planned in numbered(number, step(&mut model, &table, change))? {
+        for planned in numbered(number, step(&mut model, database, &table, change))? {
             match planned {
                 Planned::Clause(sql) => clauses.push((number, sql)),
                 Planned::Alone(sql) => {
@@ -126,7 +126,12 @@ fn flush(steps: &mut Vec<Step>, clauses: &mut Vec<(usize, String)>, table: &str)
     clauses.clear();
 }
 
-fn step(model: &mut Model, table: &str, change: &Edit) -> Result<Vec<Planned>, Error> {
+fn step(
+    model: &mut Model,
+    database: &str,
+    table: &str,
+    change: &Edit,
+) -> Result<Vec<Planned>, Error> {
     let names: Vec<String> = model
         .columns
         .iter()
@@ -307,6 +312,29 @@ fn step(model: &mut Model, table: &str, change: &Edit) -> Result<Vec<Planned>, E
                 lines.join(",\n"),
                 order
             )));
+        }
+        "rename_table" => {
+            let name: &str = named(&change.name, "name")?;
+            planned.push(Planned::Whole(format!(
+                "RENAME TABLE {} TO {}.{}",
+                table,
+                quote(database),
+                quote(name)
+            )));
+        }
+        "copy_table" => {
+            let name: &str = named(&change.name, "name")?;
+            let copy: String = format!("{}.{}", quote(database), quote(name));
+            planned.push(Planned::Whole(format!(
+                "CREATE TABLE {} AS {}",
+                copy, table
+            )));
+            if change.data {
+                planned.push(Planned::Whole(format!(
+                    "INSERT INTO {} SELECT * FROM {}",
+                    copy, table
+                )));
+            }
         }
         "drop_table" => planned.push(Planned::Whole(format!("DROP TABLE {}", table))),
         "truncate_table" => planned.push(Planned::Whole(format!("TRUNCATE TABLE {}", table))),

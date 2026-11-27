@@ -247,6 +247,7 @@ async fn scenario(account: &Account, name: &str) {
     altering(&state, name).await;
     graph(&state, name).await;
     read_only(account, name).await;
+    copying(account, &state, name).await;
 }
 
 async fn catalog(account: &Account, state: &State, name: &str) {
@@ -265,8 +266,8 @@ async fn catalog(account: &Account, state: &State, name: &str) {
         json!([
             { "name": "authors", "kind": "table" },
             { "name": "books", "kind": "table" },
-            { "name": "cheap_books", "kind": "view" },
             { "name": "items", "kind": "table" },
+            { "name": "cheap_books", "kind": "view" },
         ])
     );
 
@@ -959,4 +960,81 @@ async fn bad_token() {
     .await
     .unwrap_err();
     assert_eq!(missing, "Missing API Token");
+}
+
+async fn copying(account: &Account, state: &State, name: &str) {
+    let view: Value = call(
+        state,
+        "definition",
+        json!({ "database": name, "schema": null, "object": "cheap_books", "kind": "view", "signature": null }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        view["ddl"],
+        "CREATE VIEW cheap_books AS SELECT title, price FROM books WHERE price < 10"
+    );
+    let err: String = call(
+        state,
+        "definition",
+        json!({ "database": name, "schema": null, "object": "items", "kind": "sequence", "signature": null }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, "Cloudflare D1 has no sequence to show");
+
+    let copied: Value = alter(
+        state,
+        name,
+        "items",
+        false,
+        json!([{ "op": "copy_table", "name": "items_copy", "data": true }]),
+    )
+    .await
+    .unwrap();
+    let statements: &Vec<Value> = copied["statements"].as_array().unwrap();
+    assert!(
+        statements[0]
+            .as_str()
+            .unwrap()
+            .starts_with("CREATE TABLE \"items_copy\" (")
+    );
+    assert_eq!(
+        statements[1],
+        "CREATE INDEX \"items_copy_label\" ON \"items_copy\" (\"label\")"
+    );
+    assert_eq!(
+        statements[2],
+        "INSERT INTO \"items_copy\" (\"n\", \"label\", \"weight\") SELECT \"n\", \"label\", \"weight\" FROM \"items\""
+    );
+    let copy: Value = browse(state, name, "items_copy", json!({})).await;
+    assert_eq!(copy["total"]["count"], 25);
+
+    let renamed: Value = alter(
+        state,
+        name,
+        "items_copy",
+        false,
+        json!([{ "op": "rename_table", "name": "items_moved" }]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        renamed["statements"],
+        json!(["ALTER TABLE \"items_copy\" RENAME TO \"items_moved\""])
+    );
+    let moved: Value = browse(state, name, "items_moved", json!({})).await;
+    assert_eq!(moved["total"]["count"], 25);
+
+    let reader: State = connected(account, name, true).await;
+    let err: String = alter(
+        &reader,
+        name,
+        "items",
+        false,
+        json!([{ "op": "copy_table", "name": "sneaky", "data": false }]),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, "This connection is read-only");
 }

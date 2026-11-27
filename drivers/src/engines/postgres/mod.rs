@@ -1,4 +1,5 @@
 pub mod alter;
+pub mod definition;
 pub mod explain;
 pub mod graph;
 pub mod import;
@@ -17,7 +18,8 @@ use crate::engines::{
     keyword, offset, order_by, quote, required, string_literal, tls_mode, where_clause,
 };
 use crate::params::{
-    Alter, Apply, Browse, Connect, Execute, Explain, Finish, Graph, Import, Objects, Structure,
+    Alter, Apply, Browse, Connect, Execute, Explain, Finish, Graph, Import, Objects, Source,
+    Structure,
 };
 use futures_util::StreamExt;
 use std::collections::HashMap;
@@ -52,12 +54,28 @@ const SCHEMAS_SQL: &str = "SELECT nspname FROM pg_namespace \
     AND nspname NOT IN ('information_schema', 'crdb_internal') \
     ORDER BY nspname";
 
-const OBJECTS_SQL: &str = "SELECT c.relname, \
-    CASE WHEN c.relkind IN ('v', 'm') THEN 'view' ELSE 'table' END \
+const OBJECTS_SQL: &str = "SELECT c.relname, CASE c.relkind WHEN 'v' THEN 'view' \
+        WHEN 'm' THEN 'materialized_view' WHEN 'S' THEN 'sequence' ELSE 'table' END, NULL::text \
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-    WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'f', 'v', 'm') \
+    WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'f', 'v', 'm', 'S') \
     AND NOT coalesce(c.relispartition, false) \
-    ORDER BY c.relname";
+    AND (c.relkind <> 'S' OR NOT EXISTS (SELECT 1 FROM pg_depend d \
+        WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype IN ('i', 'e'))) \
+    UNION ALL \
+    SELECT p.proname, CASE p.prokind WHEN 'p' THEN 'procedure' ELSE 'function' END, \
+        oidvectortypes(p.proargtypes) \
+    FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+    WHERE n.nspname = $1 AND p.prokind IN ('f', 'p') \
+    AND NOT EXISTS (SELECT 1 FROM pg_depend d \
+        WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e') \
+    UNION ALL \
+    SELECT t.typname, 'type', NULL::text \
+    FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \
+    LEFT JOIN pg_class r ON r.oid = t.typrelid \
+    WHERE n.nspname = $1 AND (t.typtype IN ('e', 'd') OR (t.typtype = 'c' AND r.relkind = 'c')) \
+    AND NOT EXISTS (SELECT 1 FROM pg_depend d \
+        WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid AND d.deptype = 'e') \
+    ORDER BY 1, 3";
 
 const RELATION_SQL: &str = "SELECT c.oid, c.relkind = 'v', c.reltuples \
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -276,6 +294,7 @@ impl Session {
             .map(|row| Object {
                 kind: row.get(1),
                 name: row.get(0),
+                signature: row.get(2),
             })
             .collect())
     }
@@ -409,6 +428,14 @@ impl Session {
             affected: Some(affected),
             statements,
         })
+    }
+
+    pub async fn definition(&self, params: &Source) -> Result<String, Error> {
+        let schema: &str = required(&params.schema, "schema")?;
+        let link: Arc<Link> = self.link(&params.database, None).await?;
+        let _turn: MutexGuard<'_, ()> = link.turn.lock().await;
+
+        definition::render(&link.client, schema, params).await
     }
 
     pub async fn structure(&self, params: Structure) -> Result<Definition, Error> {
