@@ -2,7 +2,7 @@ import AppKit
 
 final class GraphContainer: NSView {
     let canvas = GraphCanvas()
-    let scrollView = NSScrollView()
+    let scrollView = GraphScrollView()
     var zoomed: ((CGFloat) -> Void)?
 
     private let minimap = GraphMinimap()
@@ -64,7 +64,7 @@ final class GraphContainer: NSView {
 
     func zoom(to magnification: CGFloat) {
         let visible = canvas.visibleRect
-        scrollView.setMagnification(min(max(magnification, scrollView.minMagnification), scrollView.maxMagnification), centeredAt: NSPoint(x: visible.midX, y: visible.midY))
+        scrollView.setMagnification(magnification, centeredAt: NSPoint(x: visible.midX, y: visible.midY))
     }
 
     func fit() {
@@ -92,6 +92,19 @@ final class GraphContainer: NSView {
         let size = tip.fittingSize
         tip.frame = NSRect(x: min(local.x + 12, bounds.maxX - size.width - 8), y: max(local.y - size.height - 12, 8), width: size.width, height: size.height)
         tip.isHidden = false
+    }
+}
+
+final class GraphScrollView: NSScrollView {
+    // Zooming around a point leaves NSScrollView remembering an origin the centering clip view then moves, so the next scroll jumped back to it. Scrolling through the clip view keeps the two in step.
+    override func setMagnification(_ magnification: CGFloat, centeredAt point: NSPoint) {
+        let clamped = min(max(magnification, minMagnification), maxMagnification)
+        let clip = contentView
+        let offset = NSPoint(x: point.x - clip.bounds.minX, y: point.y - clip.bounds.minY)
+        let ratio = self.magnification / clamped
+        super.setMagnification(clamped, centeredAt: point)
+        clip.scroll(to: clip.constrainBoundsRect(NSRect(origin: NSPoint(x: point.x - offset.x * ratio, y: point.y - offset.y * ratio), size: clip.bounds.size)).origin)
+        reflectScrolledClipView(clip)
     }
 }
 
