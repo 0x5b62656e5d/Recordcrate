@@ -3392,3 +3392,117 @@ async fn execute_limit(server: Server) {
     })
     .await;
 }
+
+const RELEASE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn millions(scratch: &Scratch) -> String {
+    let digits: String = format!("`{}`", scratch.name("digits"));
+
+    format!(
+        "SELECT a.d * 1000000 + b.d * 100000 + c.d * 10000 + e.d * 1000 + f.d * 100 + g.d * 10 \
+         + h.d AS n, MD5(a.d + b.d + c.d + e.d + f.d + g.d + h.d) AS hash \
+         FROM {digits} a, {digits} b, {digits} c, {digits} e, {digits} f, {digits} g, \
+         {digits} h LIMIT 2000000"
+    )
+}
+
+async fn released(state: &State, database: &str, session: &str, statement: &str) -> Value {
+    let started: std::time::Instant = std::time::Instant::now();
+    let result: Value = execute(state, database, Some(session), statement, 10)
+        .await
+        .unwrap();
+    println!("released in {:?}", started.elapsed());
+    assert!(
+        started.elapsed() < RELEASE_LIMIT,
+        "took {:?}",
+        started.elapsed()
+    );
+
+    result
+}
+
+both!(release_kept);
+async fn release_kept(server: Server) {
+    with_scratch(server, DIGITS_SQL, |server, scratch| async move {
+        let state: State = connected(&server, &scratch).await;
+        let db: &str = &scratch.database;
+        let notes: String = format!("`{}`", scratch.name("notes"));
+        let count: String = format!("SELECT COUNT(*) FROM {notes}");
+        let rows: String = millions(&scratch);
+        execute(
+            &state,
+            db,
+            Some("r"),
+            "CREATE TEMPORARY TABLE before_kept (id int)",
+            10,
+        )
+        .await
+        .unwrap();
+        execute(&state, db, Some("r"), "SET @kept = 'released'", 10)
+            .await
+            .unwrap();
+
+        let outside: Value = kept(&state, db, Some("r"), "outside", &rows, 100)
+            .await
+            .unwrap();
+        assert_eq!(outside["more"], true);
+        let next: Value = fetch(&state, "outside", 100).await.unwrap();
+        assert_eq!(next["rows"].as_array().unwrap().len(), 100);
+        let inserted: Value =
+            released(&state, db, "r", &format!("INSERT INTO {notes} VALUES (1)")).await;
+        assert_eq!(inserted["affected"], 1);
+        assert_eq!(fetch(&state, "outside", 100).await.unwrap_err(), CLOSED);
+        let shared: Value = execute(&state, db, None, &count, 10).await.unwrap();
+        assert_eq!(shared["rows"], json!([["1"]]));
+        let variable: Value = execute(&state, db, Some("r"), "SELECT @kept", 10)
+            .await
+            .unwrap();
+        assert_eq!(variable["rows"], json!([["released"]]));
+
+        execute(&state, db, Some("r"), "START TRANSACTION", 10)
+            .await
+            .unwrap();
+        execute(
+            &state,
+            db,
+            Some("r"),
+            &format!("INSERT INTO {notes} VALUES (2)"),
+            10,
+        )
+        .await
+        .unwrap();
+        let inside: Value = kept(&state, db, Some("r"), "inside", &rows, 100)
+            .await
+            .unwrap();
+        assert_eq!(inside["more"], true);
+        let seen: Value = released(&state, db, "r", &count).await;
+        assert_eq!(seen["rows"], json!([["2"]]));
+        assert_eq!(fetch(&state, "inside", 100).await.unwrap_err(), CLOSED);
+        execute(
+            &state,
+            db,
+            Some("r"),
+            "INSERT INTO before_kept VALUES (1)",
+            10,
+        )
+        .await
+        .unwrap();
+        execute(&state, db, Some("r"), "ROLLBACK", 10)
+            .await
+            .unwrap();
+
+        let after: Value = execute(&state, db, Some("r"), &count, 10).await.unwrap();
+        assert_eq!(after["rows"], json!([["1"]]));
+        let temp: Value = execute(
+            &state,
+            db,
+            Some("r"),
+            "SELECT COUNT(*) FROM before_kept",
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(temp["rows"], json!([["0"]]));
+    })
+    .await;
+}

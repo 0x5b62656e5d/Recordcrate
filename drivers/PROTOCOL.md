@@ -426,9 +426,15 @@ The driver releases a kept result, closing its server cursor or stream and freei
 - after 10 minutes without a `fetch`;
 - whenever the engine can hold only one result per connection and something else needs it, as noted below.
 
-PostgreSQL and CockroachDB keep the statement's row stream open on the session's connection, and the server waits with the rest of the rows until they are fetched. Only a statement with a `session` is kept, since the connection without one also serves `browse`. Releasing it works like a result cut off at `limit`: inside a transaction the rest is read to the end so the transaction survives, which takes as long as the rest takes to arrive; otherwise the statement is cancelled. When a string holds several statements, the kept rows end with the statement that was cut off.
+PostgreSQL and CockroachDB keep a result only for a statement with a `session`, since the connection without one also serves `browse`, and keep it on the session's connection. On PostgreSQL, with `keep`, a single statement starting with `SELECT`, `VALUES`, `TABLE` or `WITH` runs through a cursor (`DECLARE`, `FETCH FORWARD`), so the server makes rows only as they are fetched and releasing the result takes one round trip:
 
-MySQL and MariaDB keep the result on the session's connection the same way, again only with a `session`, and release it like a result cut off at `limit`: read to the end inside a transaction, otherwise stopped with `KILL QUERY`. The server drops a client that stops reading for `net_write_timeout`, so the first `keep` on a connection raises the session's `net_write_timeout` to at least 630 seconds, and it stays raised for that connection.
+- Outside a transaction the driver opens one for the cursor, with `idle_in_transaction_session_timeout` and `transaction_timeout` off inside it, and commits it on release. Nothing else runs on the session in between, since the session's next request releases the result first. An error while fetching rolls it back.
+- Inside the user's transaction the cursor is declared under a savepoint and released with `CLOSE`, leaving the transaction as it was. An error while fetching aborts the transaction, as any failed statement does.
+- A statement a cursor can't hold, such as one with a data-modifying `WITH`, runs as below instead, with the transaction left as it was.
+
+CockroachDB never uses a cursor here: it ignores both cancel requests and `CANCEL QUERY` while a cursor is fetching, so a kept result there couldn't be stopped. Any other statement, and every kept statement on CockroachDB, keeps its row stream open, and the server waits with the rest of the rows until they are fetched. Releasing a stream works like a result cut off at `limit`: inside a transaction the rest is read to the end so the transaction survives, which takes as long as the rest takes to arrive; otherwise the statement is cancelled. When a string holds several statements, the kept rows end with the statement that was cut off.
+
+MySQL and MariaDB keep the result on the session's connection the same way, again only with a `session`, and release it like a result cut off at `limit`: stopped with `KILL QUERY`, which inside a transaction ends only the statement, not the transaction. Rows already on their way are read and discarded. Inside a transaction, a statement that isn't a single `SELECT`, `SHOW`, `TABLE`, `VALUES` or `WITH` is read to the end instead, since stopping it would undo what it changed. The server drops a client that stops reading for `net_write_timeout`, so the first `keep` on a connection raises the session's `net_write_timeout` to at least 630 seconds, and it stays raised for that connection.
 
 SQLite keeps the statement on its one connection, so any other request, from any tab, releases it first: `browse`, `structure`, another `execute` and the rest. A kept statement holds its read transaction until it is released, which stops other processes from writing to a file in rollback journal mode.
 
@@ -567,6 +573,8 @@ Amazon DynamoDB inserts each row as `apply` does, 100 to a transaction, so a row
 ### `cancel`
 
 Params `{ "query_id": "9F2D…" }`, result `{}`. Stops that `execute` or `explain` if it is still running; its response is then the error `"Query cancelled"`. A result kept for `fetch` under that id is released. Cancelling something that already finished does nothing. Engines that can't cancel return an error.
+
+PostgreSQL and CockroachDB cancel with the protocol's cancel request, sent on a new connection that waits up to 5 seconds for the server to close it, since a TCP proxy such as Railway's drops a request whose client hangs up before the proxy has reached the server.
 
 MongoDB tags each statement with the comment `recordcrate:<query_id>`. Cancelling abandons the request and kills the server operation carrying that comment with `killOp`.
 

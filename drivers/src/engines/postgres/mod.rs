@@ -31,9 +31,14 @@ use std::error::Error as _;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
 use tokio::sync::{Mutex, MutexGuard};
+use tokio_postgres::config::Host;
 use tokio_postgres::error::{DbError, ErrorPosition, SqlState};
+use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{
     CancelToken, Client, Config, Row, SimpleColumn, SimpleQueryMessage, SimpleQueryRow,
@@ -41,14 +46,17 @@ use tokio_postgres::{
 };
 
 const APPLICATION_NAME: &str = "Recordcrate";
+const CANCEL_WAIT: Duration = Duration::from_secs(5);
 const COCKROACH: &str = "CockroachDB";
 pub const COCKROACH_PORT: u16 = 26257;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const COUNTED_COMMANDS: [&str; 6] = ["COPY", "DELETE", "INSERT", "MERGE", "UPDATE", "WITH"];
+const CURSOR: &str = "recordcrate_kept";
 pub const DEFAULT_PORT: u16 = 5432;
 const DEFAULT_SCHEMA: &str = "public";
 const DRAIN_GRACE: Duration = Duration::from_millis(100);
 const EXACT_COUNT_LIMIT: i64 = 1_000_000;
+const PAGED_COMMANDS: [&str; 4] = ["SELECT", "TABLE", "VALUES", "WITH"];
 const UNKNOWN_TYPE: &str = "unknown";
 
 const DATABASES_SQL: &str =
@@ -169,23 +177,31 @@ pub struct Link {
 
 pub struct Tail {
     columns: Vec<Column>,
+    config: Config,
     connector: tls::Connector,
+    feed: Feed,
     in_block: bool,
     link: Arc<Link>,
     next: Option<Vec<Option<String>>>,
-    stream: Pin<Box<SimpleQueryStream>>,
+}
+
+enum Feed {
+    Cursor,
+    Stream(Pin<Box<SimpleQueryStream>>),
 }
 
 struct Described {
     columns: Vec<Column>,
-    in_block: bool,
+    in_block: Option<bool>,
 }
 
 struct Unread {
+    feed: Feed,
     in_block: bool,
     next: Vec<Option<String>>,
-    stream: Pin<Box<SimpleQueryStream>>,
 }
+
+struct Lingering(TcpStream);
 
 impl Flavor {
     // CockroachDB makes readers of a table wait for its writers, unless the writer's priority is low.
@@ -542,11 +558,12 @@ impl Session {
             Ok((outcome, Some(unread))) => {
                 let tail: Tail = Tail {
                     columns: outcome.columns.iter().map(plain).collect(),
+                    config: self.config.clone(),
                     connector: self.connector.clone(),
+                    feed: unread.feed,
                     in_block: unread.in_block,
                     link: Arc::clone(&link),
                     next: Some(unread.next),
-                    stream: unread.stream,
                 };
                 self.results
                     .keep(&params.query_id, params.session.as_deref(), tail);
@@ -611,10 +628,7 @@ impl Session {
             Some(token) => token,
             None => return Ok(()),
         };
-        token
-            .cancel_query(self.connector.clone())
-            .await
-            .map_err(db_error)?;
+        interrupt(&self.config, &self.connector, &token).await?;
         log::info!("Cancelled query {}", query_id);
 
         Ok(())
@@ -652,7 +666,20 @@ impl Session {
         self.queries
             .start(&params.query_id, client.cancel_token())?;
 
-        let failure: tokio_postgres::Error = match self.stream(client, params, &described).await {
+        let paged: Result<Option<(Outcome, Option<Unread>)>, tokio_postgres::Error> =
+            match &described {
+                // CockroachDB ignores both cancel requests and CANCEL QUERY while a cursor is fetching, so its kept results stream instead.
+                Some(described) if self.flavor == Flavor::Postgres && pages(params, described) => {
+                    self.page(client, params, described).await
+                }
+                _ => Ok(None),
+            };
+        let streamed: Result<(Outcome, Option<Unread>), tokio_postgres::Error> = match paged {
+            Ok(Some(paged)) => Ok(paged),
+            Ok(None) => self.stream(client, params, described.as_ref()).await,
+            Err(err) => Err(err),
+        };
+        let failure: tokio_postgres::Error = match streamed {
             Ok(streamed) => return Ok(streamed),
             Err(err) if err.code() == Some(&SqlState::IN_FAILED_SQL_TRANSACTION) => {
                 match prepared {
@@ -710,18 +737,100 @@ impl Session {
         explain::read(self.flavor, lines.join("\n"))
     }
 
+    // A cursor makes the server produce rows only as they are fetched, so releasing one is quick.
+    async fn page(
+        &self,
+        client: &Client,
+        params: &Execute,
+        described: &Described,
+    ) -> Result<Option<(Outcome, Option<Unread>)>, tokio_postgres::Error> {
+        let limit: usize = params.limit as usize;
+        let in_block: bool = described.in_block == Some(true);
+        let opening: String = if in_block {
+            format!(
+                "SAVEPOINT {CURSOR}; DECLARE {CURSOR} NO SCROLL CURSOR FOR {}\n; \
+                RELEASE SAVEPOINT {CURSOR}",
+                params.statement
+            )
+        } else {
+            format!(
+                "BEGIN; SET LOCAL idle_in_transaction_session_timeout = 0; \
+                DO $$ BEGIN IF current_setting('transaction_timeout', true) IS NOT NULL THEN \
+                SET LOCAL transaction_timeout = 0; END IF; END $$; \
+                DECLARE {CURSOR} NO SCROLL CURSOR FOR {}\n",
+                params.statement
+            )
+        };
+        let sql: String = format!("{}; FETCH FORWARD {} FROM {CURSOR}", opening, limit + 1);
+        let mut stream: Pin<Box<SimpleQueryStream>> =
+            Box::pin(client.simple_query_raw(&sql).await?);
+        let mut columns: Option<Vec<Column>> = None;
+        let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+
+        while let Some(message) = stream.next().await {
+            match message {
+                Ok(SimpleQueryMessage::RowDescription(names)) => {
+                    columns = Some(typed(&names, Some(described)));
+                }
+                Ok(SimpleQueryMessage::Row(row)) => {
+                    rows.push(cells(&row, columns.as_deref().unwrap_or_default()));
+                }
+                Ok(_) => {}
+                Err(err)
+                    if columns.is_none()
+                        && err.as_db_error().is_some()
+                        && !self.queries.cancelled(&params.query_id) =>
+                {
+                    log::debug!("Running without a cursor: {}", err);
+                    drain(stream.as_mut()).await;
+                    undo(client, in_block).await;
+
+                    return Ok(None);
+                }
+                Err(err) => {
+                    if !in_block {
+                        undo(client, false).await;
+                    }
+
+                    return Err(err);
+                }
+            }
+        }
+
+        let truncated: bool = rows.len() > limit;
+        let next: Option<Vec<Option<String>>> = if truncated { rows.pop() } else { None };
+        let unread: Option<Unread> = match next {
+            Some(next) => Some(Unread {
+                feed: Feed::Cursor,
+                in_block,
+                next,
+            }),
+            None => {
+                close(client, in_block).await;
+
+                None
+            }
+        };
+        let outcome: Outcome = Outcome {
+            affected: None,
+            columns: columns.unwrap_or_else(|| described.columns.iter().map(plain).collect()),
+            rows,
+            truncated,
+        };
+
+        Ok(Some((outcome, unread)))
+    }
+
     async fn stream(
         &self,
         client: &Client,
         params: &Execute,
-        described: &Option<Described>,
+        described: Option<&Described>,
     ) -> Result<(Outcome, Option<Unread>), tokio_postgres::Error> {
         let limit: usize = params.limit as usize;
         let keep: bool = params.keep && params.session.is_some();
         let counted: bool = COUNTED_COMMANDS.contains(&keyword(&params.statement).as_str());
-        let in_block: bool = described
-            .as_ref()
-            .is_some_and(|described| described.in_block);
+        let in_block: bool = described.is_some_and(|described| described.in_block == Some(true));
         let mut stream: Pin<Box<SimpleQueryStream>> =
             Box::pin(client.simple_query_raw(&params.statement).await?);
         let mut columns: Option<Vec<Column>> = None;
@@ -749,12 +858,19 @@ impl Session {
                     truncated = true;
                     if keep {
                         unread = Some(Unread {
+                            feed: Feed::Stream(stream),
                             in_block,
                             next: cells,
-                            stream,
                         });
                     } else {
-                        stop(client, &self.connector, stream.as_mut(), in_block).await;
+                        stop(
+                            client,
+                            &self.config,
+                            &self.connector,
+                            stream.as_mut(),
+                            in_block,
+                        )
+                        .await;
                     }
 
                     break;
@@ -875,7 +991,32 @@ impl Rest for Tail {
     async fn fetch(&mut self, limit: usize) -> Result<Batch, Error> {
         let _turn: MutexGuard<'_, ()> = self.link.turn.lock().await;
         let mut rows: Vec<Vec<Option<String>>> = self.next.take().into_iter().collect();
-        while let Some(message) = self.stream.next().await {
+        let stream: &mut Pin<Box<SimpleQueryStream>> = match &mut self.feed {
+            Feed::Cursor => {
+                let sql: String = format!("FETCH FORWARD {} FROM {CURSOR}", limit + 1 - rows.len());
+                let messages: Vec<SimpleQueryMessage> = self
+                    .link
+                    .client
+                    .simple_query(&sql)
+                    .await
+                    .map_err(statement_error)?;
+                rows.extend(messages.iter().filter_map(|message| match message {
+                    SimpleQueryMessage::Row(row) => Some(cells(row, &self.columns)),
+                    _ => None,
+                }));
+                if rows.len() > limit {
+                    self.next = rows.pop();
+                }
+
+                return Ok(Batch {
+                    more: self.next.is_some(),
+                    rows,
+                });
+            }
+            Feed::Stream(stream) => stream,
+        };
+
+        while let Some(message) = stream.next().await {
             match message.map_err(statement_error)? {
                 SimpleQueryMessage::Row(row) if rows.len() == limit => {
                     self.next = Some(cells(&row, &self.columns));
@@ -896,18 +1037,121 @@ impl Rest for Tail {
 
     async fn release(mut self) {
         let _turn: MutexGuard<'_, ()> = self.link.turn.lock().await;
-        stop(
-            &self.link.client,
-            &self.connector,
-            self.stream.as_mut(),
-            self.in_block,
-        )
-        .await;
+        match &mut self.feed {
+            Feed::Cursor => close(&self.link.client, self.in_block).await,
+            Feed::Stream(stream) => {
+                stop(
+                    &self.link.client,
+                    &self.config,
+                    &self.connector,
+                    stream.as_mut(),
+                    self.in_block,
+                )
+                .await;
+            }
+        }
+    }
+}
+
+impl AsyncRead for Lingering {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(context, buf)
+    }
+}
+
+impl AsyncWrite for Lingering {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(context, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(context)
+    }
+
+    // A TCP proxy can drop a request whose client hangs up before the proxy has reached the
+    // server, as Railway's does, so this waits for the server to hang up first.
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut scratch: [u8; 64] = [0; 64];
+        loop {
+            let mut buf: ReadBuf<'_> = ReadBuf::new(&mut scratch);
+            match ready!(Pin::new(&mut self.0).poll_read(context, &mut buf)) {
+                Ok(()) if buf.filled().is_empty() => return Poll::Ready(Ok(())),
+                Ok(()) => {}
+                Err(_) => return Poll::Ready(Ok(())),
+            }
+        }
+    }
+}
+
+async fn interrupt(
+    config: &Config,
+    connector: &tls::Connector,
+    token: &CancelToken,
+) -> Result<(), Error> {
+    let (Some(Host::Tcp(host)), Some(port)) =
+        (config.get_hosts().first(), config.get_ports().first())
+    else {
+        return token
+            .cancel_query(connector.clone())
+            .await
+            .map_err(db_error);
+    };
+    let tls: <tls::Connector as MakeTlsConnect<Lingering>>::TlsConnect =
+        MakeTlsConnect::<Lingering>::make_tls_connect(&mut connector.clone(), host)?;
+    let socket: TcpStream =
+        match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), *port)))
+            .await
+        {
+            Ok(socket) => socket?,
+            Err(_) => return Err("Timed out connecting to cancel the query".into()),
+        };
+
+    match tokio::time::timeout(CANCEL_WAIT, token.cancel_query_raw(Lingering(socket), tls)).await {
+        Ok(sent) => sent.map_err(db_error),
+        Err(_) => {
+            log::debug!("The server didn't close the connection that cancelled a query");
+
+            Ok(())
+        }
+    }
+}
+
+async fn close(client: &Client, in_block: bool) {
+    let sql: String = if in_block {
+        format!("CLOSE {CURSOR}")
+    } else {
+        "COMMIT".to_string()
+    };
+    if let Err(err) = client.batch_execute(&sql).await {
+        log::debug!("Could not close the kept cursor: {}", err);
+        if !in_block {
+            undo(client, false).await;
+        }
+    }
+}
+
+async fn undo(client: &Client, in_block: bool) {
+    let sql: String = if in_block {
+        format!("ROLLBACK TO SAVEPOINT {CURSOR}; RELEASE SAVEPOINT {CURSOR}")
+    } else {
+        "ROLLBACK".to_string()
+    };
+    if let Err(err) = client.batch_execute(&sql).await {
+        log::warn!("Could not undo opening the kept cursor: {}", err);
     }
 }
 
 async fn stop(
     client: &Client,
+    config: &Config,
     connector: &tls::Connector,
     mut stream: Pin<&mut SimpleQueryStream>,
     in_block: bool,
@@ -924,7 +1168,7 @@ async fn stop(
         return;
     }
 
-    match client.cancel_token().cancel_query(connector.clone()).await {
+    match interrupt(config, connector, &client.cancel_token()).await {
         Ok(()) => log::debug!("Cancelled the rest of a truncated result"),
         Err(err) => log::warn!("Could not cancel the rest of a truncated result: {}", err),
     }
@@ -1109,7 +1353,7 @@ async fn describe(client: &Client, statement: &Statement) -> Described {
     if columns.is_empty() {
         return Described {
             columns,
-            in_block: false,
+            in_block: None,
         };
     }
 
@@ -1137,18 +1381,18 @@ async fn describe(client: &Client, statement: &Statement) -> Described {
 
             return Described {
                 columns,
-                in_block: false,
+                in_block: None,
             };
         }
     };
 
-    let mut in_block: bool = false;
+    let mut in_block: Option<bool> = None;
     for message in &messages {
         let row: &SimpleQueryRow = match message {
             SimpleQueryMessage::Row(row) => row,
             _ => continue,
         };
-        in_block = text(row, 0) == "t";
+        in_block = Some(text(row, 0) == "t");
         let index: Option<usize> = text(row, 1).parse::<usize>().ok();
         if let Some(column) = index.and_then(|index| columns.get_mut(index)) {
             column.r#type = text(row, 2).to_string();
@@ -1159,7 +1403,7 @@ async fn describe(client: &Client, statement: &Statement) -> Described {
     Described { columns, in_block }
 }
 
-fn typed(names: &[SimpleColumn], described: &Option<Described>) -> Vec<Column> {
+fn typed(names: &[SimpleColumn], described: Option<&Described>) -> Vec<Column> {
     match described {
         Some(described) if described.columns.len() == names.len() => names
             .iter()
@@ -1221,6 +1465,14 @@ async fn drain(mut stream: Pin<&mut SimpleQueryStream>) {
             Ok(_) => {}
         }
     }
+}
+
+fn pages(params: &Execute, described: &Described) -> bool {
+    params.keep
+        && params.session.is_some()
+        && described.in_block.is_some()
+        && !described.columns.is_empty()
+        && PAGED_COMMANDS.contains(&keyword(&params.statement).as_str())
 }
 
 fn copies_to_client(statement: &str) -> bool {

@@ -44,6 +44,7 @@ const COUNTED_COMMANDS: [&str; 5] = ["DELETE", "INSERT", "REPLACE", "UPDATE", "W
 pub const DEFAULT_PORT: u16 = 3306;
 const DRAIN_GRACE: Duration = Duration::from_millis(100);
 const EXACT_COUNT_THRESHOLD: u64 = 1_000_000;
+const INTERRUPTIBLE_COMMANDS: [&str; 5] = ["SELECT", "SHOW", "TABLE", "VALUES", "WITH"];
 const NUMERIC_TYPES: [&str; 13] = [
     "bigint",
     "decimal",
@@ -135,15 +136,15 @@ pub struct Link {
 
 pub struct Tail {
     columns: Vec<Column>,
+    drains: bool,
     id: u32,
-    in_block: bool,
     link: Arc<Link>,
     next: Option<Vec<Option<String>>>,
     opts: Opts,
 }
 
 struct Unread {
-    in_block: bool,
+    drains: bool,
     next: Vec<Option<String>>,
 }
 
@@ -512,8 +513,8 @@ impl Session {
             Ok((outcome, Some(unread))) => {
                 let tail: Tail = Tail {
                     columns: outcome.columns.iter().map(plain).collect(),
+                    drains: unread.drains,
                     id: conn.id(),
-                    in_block: unread.in_block,
                     link: Arc::clone(&link),
                     next: Some(unread.next),
                     opts: self.opts.clone(),
@@ -734,7 +735,7 @@ impl Session {
         self.queries.start(&params.query_id, id)?;
         let limit: usize = params.limit as usize;
         let counted: bool = COUNTED_COMMANDS.contains(&keyword(&params.statement).as_str());
-        let in_block: bool = in_transaction(conn);
+        let drains: bool = in_transaction(conn) && !interruptible(&params.statement);
 
         let mut result: QueryResult<'_, 'static, TextProtocol> = conn
             .query_iter(params.statement.as_str())
@@ -773,9 +774,9 @@ impl Session {
 
         let truncated: bool = next.is_some();
         let unread: Option<Unread> = match next {
-            Some(next) if keep => Some(Unread { in_block, next }),
+            Some(next) if keep => Some(Unread { drains, next }),
             Some(_) => {
-                stop(&self.opts, result, id, in_block).await;
+                stop(&self.opts, result, id, drains).await;
 
                 None
             }
@@ -911,18 +912,13 @@ impl Rest for Tail {
     async fn release(self) {
         let mut conn: MutexGuard<'_, Conn> = self.link.conn.lock().await;
         let result: QueryResult<'_, 'static, TextProtocol> = QueryResult::new(&mut *conn);
-        stop(&self.opts, result, self.id, self.in_block).await;
+        stop(&self.opts, result, self.id, self.drains).await;
     }
 }
 
-async fn stop(
-    opts: &Opts,
-    result: QueryResult<'_, 'static, TextProtocol>,
-    id: u32,
-    in_block: bool,
-) {
+async fn stop(opts: &Opts, result: QueryResult<'_, 'static, TextProtocol>, id: u32, drains: bool) {
     let mut drain: Pin<&mut _> = pin!(result.drop_result());
-    if !in_block {
+    if !drains {
         if tokio::time::timeout(DRAIN_GRACE, drain.as_mut())
             .await
             .is_ok()
@@ -965,6 +961,13 @@ async fn open(opts: &Opts, database: Option<&str>) -> Result<Conn, mysql_async::
         )
         .into()),
     }
+}
+
+// Stopping a statement undoes what it changed, so inside a transaction only reads are stopped.
+fn interruptible(statement: &str) -> bool {
+    let body: &str = statement.trim().trim_end_matches(';');
+
+    INTERRUPTIBLE_COMMANDS.contains(&keyword(statement).as_str()) && !body.contains(';')
 }
 
 fn in_transaction(conn: &Conn) -> bool {

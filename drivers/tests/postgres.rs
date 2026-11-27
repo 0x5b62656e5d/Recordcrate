@@ -1163,7 +1163,13 @@ async fn execute_sessions(server: Server) {
 both!(execute_cancel);
 
 async fn execute_cancel(server: Server) {
-    let state: State = connected(&server, &server.database).await;
+    for keep in [false, true] {
+        cancel_running(&server, keep).await;
+    }
+}
+
+async fn cancel_running(server: &Server, keep: bool) {
+    let state: State = connected(server, &server.database).await;
     let database: String = server.database.clone();
     let running = tokio::spawn({
         let state: State = Arc::clone(&state);
@@ -1177,6 +1183,7 @@ async fn execute_cancel(server: Server) {
                     "query_id": "sleeper",
                     "statement": "SELECT pg_sleep(30)",
                     "limit": 10,
+                    "keep": keep,
                 }),
             )
             .await
@@ -3803,4 +3810,226 @@ async fn execute_limit(server: Server) {
     assert_eq!(err, "limit must be between 1 and 100000");
     let err: String = fetch(&state, "anything", 100_001).await.unwrap_err();
     assert_eq!(err, "limit must be between 1 and 100000");
+}
+
+const KEPT_SQL: &str = "SELECT g, md5(g::text) AS hash FROM generate_series(1, 2000000) g";
+const RELEASE_LIMIT: Duration = Duration::from_secs(5);
+const DRAIN_LIMIT: Duration = Duration::from_secs(60);
+
+async fn released(
+    state: &State,
+    database: &str,
+    session: &str,
+    statement: &str,
+    limit: Duration,
+) -> Value {
+    let started: Instant = Instant::now();
+    let result: Value = execute(state, database, Some(session), statement, 10)
+        .await
+        .unwrap();
+    println!("released in {:?}", started.elapsed());
+    assert!(started.elapsed() < limit, "took {:?}", started.elapsed());
+
+    result
+}
+
+both!(release_kept);
+
+async fn release_kept(server: Server) {
+    with_scratch(server, |server, scratch| async move {
+        let schema: String = scratch.schema.clone();
+        let state: State = connected(&server, &scratch.database).await;
+        let db: &str = &scratch.database;
+        let count: String = format!("SELECT count(*) FROM {schema}.items WHERE id > 25");
+        if server.cockroach() {
+            execute(&state, db, Some("r"), COCKROACH_TEMP_SQL, 10)
+                .await
+                .unwrap();
+        }
+        execute(
+            &state,
+            db,
+            Some("r"),
+            "CREATE TEMP TABLE before_kept (id int)",
+            10,
+        )
+        .await
+        .unwrap();
+        execute(
+            &state,
+            db,
+            Some("r"),
+            "SET application_name = 'released'",
+            10,
+        )
+        .await
+        .unwrap();
+
+        if !server.cockroach() {
+            execute(&state, db, Some("r"), "SET transaction_timeout = '1s'", 10)
+                .await
+                .unwrap();
+            kept(&state, db, Some("r"), "timeout", KEPT_SQL, 100)
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            let next: Value = fetch(&state, "timeout", 100).await.unwrap();
+            assert_eq!(numbers(&next), (101..=200).collect::<Vec<u32>>());
+            execute(&state, db, Some("r"), "RESET transaction_timeout", 10)
+                .await
+                .unwrap();
+        }
+
+        let outside: Value = kept(&state, db, Some("r"), "outside", KEPT_SQL, 100)
+            .await
+            .unwrap();
+        assert_eq!(outside["more"], true);
+        assert_eq!(numbers(&outside), (1..=100).collect::<Vec<u32>>());
+        let next: Value = fetch(&state, "outside", 100).await.unwrap();
+        assert_eq!(numbers(&next), (101..=200).collect::<Vec<u32>>());
+        let inserted: Value = released(
+            &state,
+            db,
+            "r",
+            &format!("INSERT INTO {schema}.items VALUES (101, 'committed')"),
+            RELEASE_LIMIT,
+        )
+        .await;
+        assert_eq!(inserted["affected"], 1);
+        assert_eq!(fetch(&state, "outside", 100).await.unwrap_err(), CLOSED);
+        let shared: Value = execute(&state, db, None, &count, 10).await.unwrap();
+        assert_eq!(shared["rows"], json!([["1"]]));
+        let setting: Value = execute(
+            &state,
+            db,
+            Some("r"),
+            "SELECT current_setting('application_name')",
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(setting["rows"], json!([["released"]]));
+
+        execute(&state, db, Some("r"), "BEGIN", 10).await.unwrap();
+        execute(
+            &state,
+            db,
+            Some("r"),
+            &format!("INSERT INTO {schema}.items VALUES (102, 'pending')"),
+            10,
+        )
+        .await
+        .unwrap();
+        let inside: Value = kept(&state, db, Some("r"), "inside", KEPT_SQL, 100)
+            .await
+            .unwrap();
+        assert_eq!(inside["more"], true);
+        let drained: Duration = if server.cockroach() {
+            DRAIN_LIMIT
+        } else {
+            RELEASE_LIMIT
+        };
+        let seen: Value = released(&state, db, "r", &count, drained).await;
+        assert_eq!(seen["rows"], json!([["2"]]));
+        assert_eq!(fetch(&state, "inside", 100).await.unwrap_err(), CLOSED);
+        execute(
+            &state,
+            db,
+            Some("r"),
+            "INSERT INTO before_kept VALUES (1)",
+            10,
+        )
+        .await
+        .unwrap();
+        execute(&state, db, Some("r"), "ROLLBACK", 10)
+            .await
+            .unwrap();
+
+        let after: Value = execute(&state, db, Some("r"), &count, 10).await.unwrap();
+        assert_eq!(after["rows"], json!([["1"]]));
+        let temp: Value = execute(
+            &state,
+            db,
+            Some("r"),
+            "SELECT count(*) FROM before_kept",
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(temp["rows"], json!([["0"]]));
+    })
+    .await;
+}
+
+both!(fetch_failures);
+
+async fn fetch_failures(server: Server) {
+    with_scratch(server, |server, scratch| async move {
+        let schema: String = scratch.schema.clone();
+        let state: State = connected(&server, &scratch.database).await;
+        let db: &str = &scratch.database;
+        let low: String = format!("SELECT count(*) FROM {schema}.items WHERE id <= 3");
+
+        let first: Value = kept(
+            &state,
+            db,
+            Some("e"),
+            "failing",
+            "SELECT 10 / (50000 - g) AS q FROM generate_series(1, 100000) g",
+            100,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first["more"], true);
+        let err: String = fetch(&state, "failing", 100_000).await.unwrap_err();
+        assert!(err.contains("division by zero"), "{}", err);
+        assert_eq!(fetch(&state, "failing", 10).await.unwrap_err(), CLOSED);
+        execute(
+            &state,
+            db,
+            Some("e"),
+            &format!("DELETE FROM {schema}.items WHERE id = 25"),
+            10,
+        )
+        .await
+        .unwrap();
+        let shared: Value = execute(
+            &state,
+            db,
+            None,
+            &format!("SELECT count(*) FROM {schema}.items"),
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(shared["rows"], json!([["24"]]));
+
+        execute(&state, db, Some("e"), "BEGIN", 10).await.unwrap();
+        let deleted: Value = kept(
+            &state,
+            db,
+            Some("e"),
+            "modifying",
+            &format!(
+                "WITH gone AS (DELETE FROM {schema}.items WHERE id <= 3 RETURNING id) \
+                 SELECT id FROM gone ORDER BY id"
+            ),
+            2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(numbers(&deleted), vec![1, 2]);
+        assert_eq!(deleted["more"], true);
+        let rest: Value = fetch(&state, "modifying", 10).await.unwrap();
+        assert_eq!(numbers(&rest), vec![3]);
+        assert_eq!(rest["more"], false);
+        let inside: Value = execute(&state, db, Some("e"), &low, 10).await.unwrap();
+        assert_eq!(inside["rows"], json!([["0"]]));
+        execute(&state, db, Some("e"), "ROLLBACK", 10)
+            .await
+            .unwrap();
+        let after: Value = execute(&state, db, Some("e"), &low, 10).await.unwrap();
+        assert_eq!(after["rows"], json!([["3"]]));
+    })
+    .await;
 }
