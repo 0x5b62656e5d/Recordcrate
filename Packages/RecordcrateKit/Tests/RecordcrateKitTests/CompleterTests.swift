@@ -79,3 +79,26 @@ struct CompleterTests {
         #expect(complete("GET us|", .redis) == nil)
     }
 }
+
+struct KeywordCaseTests {
+    @Test func casesKeywordsAsChosen() throws {
+        for (keywordCase, expected) in [(EditorSettings.KeywordCase.upper, "SELECT"), (.lower, "select"), (.typed, "select")] {
+            let completer = Completer(lexer: SQLLexer(dialect: .postgres), keywordCase: keywordCase)
+            let context = try #require(completer.context(in: "sel", at: 3))
+            #expect(completer.completions(for: context, in: Catalog()).first?.insertion == expected)
+        }
+    }
+}
+
+struct EditorSettingsTests {
+    @Test func readsWhatWasSaved() throws {
+        let defaults = try #require(UserDefaults(suiteName: "editor-settings-\(UUID().uuidString)"))
+        #expect(EditorSettings(defaults) == .standard)
+        defaults.set(15.0, forKey: EditorSettings.Key.fontSize)
+        defaults.set(false, forKey: EditorSettings.Key.wraps)
+        defaults.set("lower", forKey: EditorSettings.Key.keywordCase)
+        let settings = EditorSettings(defaults)
+        #expect(settings.fontSize == 15 && !settings.wraps && settings.keywordCase == .lower)
+        #expect(settings.formatting.keywordCase == .lower)
+    }
+}

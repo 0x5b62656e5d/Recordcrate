@@ -126,4 +126,13 @@ struct SQLFormatterTests {
         #expect(words(formatted) == words(text))
         #expect(format(formatted, dialect) == formatted)
     }
+
+    @Test func followsTheOptions() {
+        let lower = SQLFormatter(lexer: SQLLexer(dialect: .postgres), options: .init(keywordCase: .lower))
+        #expect(lower.format("SELECT a FROM t WHERE b IS NULL") == "select a\nfrom t\nwhere b is null")
+        let typed = SQLFormatter(lexer: SQLLexer(dialect: .postgres), options: .init(keywordCase: .typed))
+        #expect(typed.format("Select a From t") == "Select a\nFrom t")
+        let narrow = SQLFormatter(lexer: SQLLexer(dialect: .postgres), options: .init(width: 20, indent: 2, tabs: true))
+        #expect(narrow.format("select first_column, second_column from t") == "SELECT\n\tfirst_column,\n\tsecond_column\nFROM t")
+    }
 }

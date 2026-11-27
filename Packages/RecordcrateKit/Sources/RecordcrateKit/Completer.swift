@@ -40,9 +40,11 @@ public nonisolated struct Completer: Sendable {
     }
 
     public let lexer: SQLLexer
+    public let keywordCase: EditorSettings.KeywordCase
 
-    public init(lexer: SQLLexer) {
+    public init(lexer: SQLLexer, keywordCase: EditorSettings.KeywordCase = .typed) {
         self.lexer = lexer
+        self.keywordCase = keywordCase
     }
 
     public func context(in text: String, at location: Int) -> Context? {
@@ -190,7 +192,11 @@ public nonisolated struct Completer: Sendable {
 
     private func cased(_ text: String, like prefix: String) -> String {
         guard lexer.dialect != .clickhouse || Self.keywords.contains(text) else { return text }
-        return prefix == prefix.lowercased() && !prefix.isEmpty ? text.lowercased() : text
+        switch keywordCase {
+        case .upper: return text.uppercased()
+        case .lower: return text.lowercased()
+        case .typed: return prefix == prefix.lowercased() && !prefix.isEmpty ? text.lowercased() : text
+        }
     }
 
     private static let limit = 200

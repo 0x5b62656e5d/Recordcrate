@@ -1,13 +1,26 @@
 import Foundation
 
 public nonisolated struct SQLFormatter: Sendable {
-    static let width = 80
-    static let step = 4
+    public struct Options: Sendable {
+        public var width = 80
+        public var indent = 4
+        public var tabs = false
+        public var keywordCase = EditorSettings.KeywordCase.upper
+
+        public init(width: Int = 80, indent: Int = 4, tabs: Bool = false, keywordCase: EditorSettings.KeywordCase = .upper) {
+            self.width = width
+            self.indent = indent
+            self.tabs = tabs
+            self.keywordCase = keywordCase
+        }
+    }
 
     public let lexer: SQLLexer
+    public let options: Options
 
-    public init(lexer: SQLLexer) {
+    public init(lexer: SQLLexer, options: Options = Options()) {
         self.lexer = lexer
+        self.options = options
     }
 
     public var isAvailable: Bool {
@@ -38,9 +51,18 @@ public nonisolated struct SQLFormatter: Sendable {
         let isView = first == "CREATE" && names.contains("VIEW")
         guard Self.formatted.contains(first) || isTable || isView else { return text }
 
-        var writer = Writer(dialect: lexer.dialect, expandsFirstGroup: isTable && !words.contains { $0.name == "SELECT" })
+        var writer = Writer(dialect: lexer.dialect, options: options, expandsFirstGroup: isTable && !words.contains { $0.name == "SELECT" })
         writer.query(Node.tree(words), indent: 0)
-        return writer.text
+        return options.tabs ? tabbed(writer.text) : writer.text
+    }
+
+    // Each indent level becomes a tab, which keeps the layout as long as a tab is as wide as a level.
+    private func tabbed(_ text: String) -> String {
+        text.components(separatedBy: "\n").map { line in
+            let spaces = line.prefix { $0 == " " }.count
+            return String(repeating: "\t", count: spaces / options.indent) + String(repeating: " ", count: spaces % options.indent) + line.dropFirst(spaces)
+        }
+        .joined(separator: "\n")
     }
 
     private static let formatted: Set = ["SELECT", "WITH", "INSERT", "REPLACE", "UPDATE", "DELETE", "VALUES", "EXPLAIN"]
@@ -142,6 +164,7 @@ private nonisolated struct Clause {
 
 private nonisolated struct Writer {
     let dialect: Dialect
+    let options: SQLFormatter.Options
     let expandsFirstGroup: Bool
     var text = ""
     private var column = 0
@@ -149,8 +172,9 @@ private nonisolated struct Writer {
     private var isAfterBinary = false
     private var previous: Word?
 
-    init(dialect: Dialect, expandsFirstGroup: Bool) {
+    init(dialect: Dialect, options: SQLFormatter.Options, expandsFirstGroup: Bool) {
         self.dialect = dialect
+        self.options = options
         self.expandsFirstGroup = expandsFirstGroup
     }
 
@@ -168,7 +192,7 @@ private nonisolated struct Writer {
 
         let isWith = name.hasPrefix("WITH")
         let isExpanded = isWith && clause.body.contains { if case .group(_, let body, _) = $0 { isQuery(body) } else { false } }
-        if !isExpanded, let line = inline(clause.body), column + 1 + line.count <= SQLFormatter.width, !(expandsFirstGroup && indent == 0) {
+        if !isExpanded, let line = inline(clause.body), column + 1 + line.count <= options.width, !(expandsFirstGroup && indent == 0) {
             return flow(clause.body, indent: indent)
         }
 
@@ -176,16 +200,16 @@ private nonisolated struct Writer {
         case _ where isWith:
             list(clause.body, indent: indent, expandsQueries: true, startsOnNewLine: false)
         case _ where name.hasPrefix("SELECT") || ["GROUP BY", "ORDER BY", "SET", "VALUES", "RETURNING"].contains(name):
-            list(clause.body, indent: indent + SQLFormatter.step)
+            list(clause.body, indent: indent + options.indent)
         case "WHERE", "PREWHERE", "HAVING":
-            newline(indent + SQLFormatter.step)
-            conditions(clause.body, indent: indent + SQLFormatter.step)
+            newline(indent + options.indent)
+            conditions(clause.body, indent: indent + options.indent)
         case "FROM":
-            list(clause.body, indent: indent + SQLFormatter.step, startsOnNewLine: split(clause.body).count > 1)
+            list(clause.body, indent: indent + options.indent, startsOnNewLine: split(clause.body).count > 1)
         default:
             if name.hasSuffix("JOIN"), let on = clause.body.firstIndex(where: { $0.name == "ON" }) {
                 flow(Array(clause.body[...on]), indent: indent)
-                conditions(Array(clause.body[(on + 1)...]), indent: indent + SQLFormatter.step)
+                conditions(Array(clause.body[(on + 1)...]), indent: indent + options.indent)
             } else {
                 flow(clause.body, indent: indent)
             }
@@ -229,14 +253,14 @@ private nonisolated struct Writer {
         let isQuery = isQuery(body)
         let isTable = expandsFirstGroup && indent == 0 && open.text == "(" && !text.contains("(")
         let line = isTable || (isQuery && expandsQueries) ? nil : inline([node])
-        let limit = isQuery ? min(SQLFormatter.width, column + 60) : SQLFormatter.width
+        let limit = isQuery ? min(options.width, column + 60) : options.width
         if body.isEmpty || line.map({ column + 1 + $0.count <= limit }) == true {
             word(open, indent: indent)
             flow(body, indent: indent)
             return word(close, indent: indent)
         }
 
-        let inner = indent + SQLFormatter.step
+        let inner = indent + options.indent
         word(open, indent: indent)
         if open.name == "CASE" {
             for node in body {
@@ -265,7 +289,7 @@ private nonisolated struct Writer {
                 append(" ")
             }
         }
-        append(isHead || isReserved(word) ? word.text.uppercased() : word.text)
+        append(isHead || isReserved(word) ? keyword(word.text) : word.text)
         isAfterBinary = isBinary
         previous = word
     }
@@ -284,7 +308,7 @@ private nonisolated struct Writer {
 
     private func inline(_ nodes: [Node]) -> String? {
         guard !nodes.contains(where: \.hasLineComment) else { return nil }
-        var writer = Writer(dialect: dialect, expandsFirstGroup: false)
+        var writer = Writer(dialect: dialect, options: options, expandsFirstGroup: false)
         func write(_ nodes: [Node], _ writer: inout Writer) {
             for node in nodes {
                 switch node {
@@ -399,6 +423,14 @@ private nonisolated struct Writer {
         if left.kind == .comment || right.kind == .comment || left.text == "," { return true }
         if [",", ";", ")", "."].contains(right.text) || ["(", "."].contains(left.text) { return false }
         return left.end < right.start
+    }
+
+    private func keyword(_ text: String) -> String {
+        switch options.keywordCase {
+        case .upper: text.uppercased()
+        case .lower: text.lowercased()
+        case .typed: text
+        }
     }
 
     // KEY is a common column name, so it only counts as a keyword after the word that makes it one.
