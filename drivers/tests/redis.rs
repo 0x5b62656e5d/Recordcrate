@@ -1,11 +1,15 @@
 use drivers::handler::{self, State};
 use redis::aio::MultiplexedConnection;
-use redis::{AsyncCommands, Client, ConnectionAddr, ConnectionInfo, IntoConnectionInfo};
+use redis::{
+    AsyncCommands, AsyncConnectionConfig, Client, ConnectionAddr, ConnectionInfo,
+    IntoConnectionInfo,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
+use std::time::Duration;
 
 const PAGED_KEYS: usize = 23;
 
@@ -118,8 +122,10 @@ where
         RandomState::new().build_hasher().finish()
     );
     let client: Client = Client::open(server.url.as_str()).expect("client");
+    let config: AsyncConnectionConfig =
+        AsyncConnectionConfig::new().set_connection_timeout(Some(Duration::from_secs(15)));
     let mut connection: MultiplexedConnection = client
-        .get_multiplexed_async_connection()
+        .get_multiplexed_async_connection_with_config(&config)
         .await
         .expect("setup connection");
 
