@@ -263,6 +263,8 @@ struct GraphView: NSViewRepresentable {
     let tab: GraphTab
     let action: (GraphAction, TableKey) -> Void
 
+    @Environment(AppTheme.self) private var theme
+
     func makeNSView(context: Context) -> GraphContainer {
         let view = GraphContainer()
         view.canvas.moved = { [tab] in tab.moved($0, to: $1) }
@@ -273,6 +275,7 @@ struct GraphView: NSViewRepresentable {
 
     func updateNSView(_ view: GraphContainer, context: Context) {
         view.canvas.action = action
+        view.canvas.accent = theme.accent ?? .controlAccentColor
         tab.view = view
         if view.show(tab.diagram, revision: tab.revision, fit: tab.fits) { tab.fits = false }
     }

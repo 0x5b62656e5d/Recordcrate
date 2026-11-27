@@ -31,6 +31,9 @@ final class GraphCanvas: NSView {
         didSet { if selected != oldValue { refresh() } }
     }
     var isExporting = false
+    var accent = NSColor.controlAccentColor {
+        didSet { if accent != oldValue { refresh() } }
+    }
     var moved: ((Int, CGPoint) -> Void)?
     var action: ((GraphAction, TableKey) -> Void)?
     var hover: ((String?, NSPoint) -> Void)?
@@ -69,7 +72,7 @@ final class GraphCanvas: NSView {
         let near = selection.map(diagram.neighbors)
         for (index, link) in diagram.links.enumerated() where link.bounds.insetBy(dx: -10, dy: -10).intersects(dirtyRect) {
             let isSelected = selection.map { link.from == $0 || link.to == $0 } ?? false
-            let color: NSColor = isSelected ? .controlAccentColor : selection != nil ? .quaternaryLabelColor : hovered == index ? .labelColor : .secondaryLabelColor
+            let color: NSColor = isSelected ? accent : selection != nil ? .quaternaryLabelColor : hovered == index ? .labelColor : .secondaryLabelColor
             draw(link, color: color, width: isSelected ? 2 : 1.25, context)
         }
         for (index, card) in diagram.cards.enumerated() where card.frame.insetBy(dx: -16, dy: -16).intersects(dirtyRect) {
@@ -140,7 +143,7 @@ final class GraphCanvas: NSView {
         if card.isStandIn {
             context.addPath(shape)
             context.setLineDash(phase: 0, lengths: [4, 3])
-            context.setStrokeColor((isSelected ? NSColor.controlAccentColor : .secondaryLabelColor).cgColor)
+            context.setStrokeColor((isSelected ? accent : .secondaryLabelColor).cgColor)
             context.setLineWidth(isSelected ? 2 : 1)
             context.strokePath()
             context.setLineDash(phase: 0, lengths: [])
@@ -149,7 +152,7 @@ final class GraphCanvas: NSView {
         }
 
         context.saveGState()
-        if isSelected { context.setShadow(offset: .zero, blur: 14, color: NSColor.controlAccentColor.withAlphaComponent(0.6).cgColor) }
+        if isSelected { context.setShadow(offset: .zero, blur: 14, color: accent.withAlphaComponent(0.6).cgColor) }
         context.addPath(shape)
         context.setFillColor(Self.fill.cgColor)
         context.fillPath()
@@ -165,7 +168,7 @@ final class GraphCanvas: NSView {
         context.restoreGState()
 
         context.addPath(shape)
-        context.setStrokeColor((isSelected ? NSColor.controlAccentColor : .separatorColor).cgColor)
+        context.setStrokeColor((isSelected ? accent : .separatorColor).cgColor)
         context.setLineWidth(isSelected ? 2 : 1)
         context.strokePath()
 
@@ -179,7 +182,7 @@ final class GraphCanvas: NSView {
             let y = frame.minY + GraphCard.header + CGFloat(row) * GraphCard.row + 4
             let isKey = card.isKey(column)
             if column.primaryKey {
-                text("◆", in: CGRect(x: frame.minX + 11, y: y + 1, width: 12, height: 16), font: .systemFont(ofSize: 9), color: .controlAccentColor)
+                text("◆", in: CGRect(x: frame.minX + 11, y: y + 1, width: 12, height: 16), font: .systemFont(ofSize: 9), color: accent)
             } else if card.foreign.contains(column.name) {
                 text("→", in: CGRect(x: frame.minX + 10, y: y, width: 14, height: 16), font: .systemFont(ofSize: 11, weight: .semibold), color: .systemBlue)
             }

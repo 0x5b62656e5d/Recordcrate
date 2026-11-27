@@ -97,7 +97,7 @@ private struct ShortcutField: View {
             .background(Color(nsColor: .controlBackgroundColor), in: .rect(cornerRadius: 5))
             .overlay {
                 RoundedRectangle(cornerRadius: 5)
-                    .strokeBorder(isRecording ? Color.accentColor : Color(nsColor: .separatorColor), lineWidth: isRecording ? 2 : 1)
+                    .strokeBorder(isRecording ? AnyShapeStyle(.tint) : AnyShapeStyle(.separator), lineWidth: isRecording ? 2 : 1)
             }
             .overlay {
                 Recorder(onRecording: { isRecording = $0; held = []; rejection = nil }, onModifiers: { held = $0 }, onKey: record)

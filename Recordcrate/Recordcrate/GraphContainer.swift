@@ -149,14 +149,14 @@ private final class GraphMinimap: NSView {
         }
         let selection = canvas.selectedIndex
         for (index, card) in canvas.diagram.cards.enumerated() {
-            (index == selection ? NSColor.controlAccentColor : NSColor.tertiaryLabelColor).setFill()
+            (index == selection ? canvas.accent : NSColor.tertiaryLabelColor).setFill()
             NSBezierPath(rect: map(card.frame)).fill()
         }
 
         let viewport = NSBezierPath(rect: map(canvas.visibleRect).intersection(bounds.insetBy(dx: 1, dy: 1)))
-        NSColor.controlAccentColor.withAlphaComponent(0.12).setFill()
+        canvas.accent.withAlphaComponent(0.12).setFill()
         viewport.fill()
-        NSColor.controlAccentColor.setStroke()
+        canvas.accent.setStroke()
         viewport.stroke()
     }
 

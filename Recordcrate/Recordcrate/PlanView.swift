@@ -130,7 +130,7 @@ struct PlanView: View {
             ZStack(alignment: .leading) {
                 Capsule().fill(.quaternary)
                 Capsule()
-                    .fill(share >= 0.5 ? .red : share >= 0.2 ? .orange : .accentColor)
+                    .fill((share >= 0.5 ? .red : share >= 0.2 ? .orange : Color.accentColor).themed)
                     .frame(width: 60 * share)
             }
             .frame(width: 60, height: 5)

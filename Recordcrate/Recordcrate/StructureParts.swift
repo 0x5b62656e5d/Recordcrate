@@ -14,11 +14,18 @@ struct Tag: View {
     var body: some View {
         Text(text)
             .font(.caption)
-            .foregroundStyle(tint.map(AnyShapeStyle.init) ?? AnyShapeStyle(.secondary))
+            .foregroundStyle(tint.map(\.themed) ?? AnyShapeStyle(.secondary))
             .lineLimit(1)
             .padding(.horizontal, 5)
             .padding(.vertical, 1)
-            .background(tint.map { AnyShapeStyle($0.opacity(0.15)) } ?? AnyShapeStyle(.quaternary), in: .rect(cornerRadius: 4))
+            .background(tint.map { AnyShapeStyle($0.themed.opacity(0.15)) } ?? AnyShapeStyle(.quaternary), in: .rect(cornerRadius: 4))
+    }
+}
+
+extension Color {
+    // Color.accentColor is always the system's; the theme's accent only reaches views through .tint.
+    var themed: AnyShapeStyle {
+        self == .accentColor ? AnyShapeStyle(.tint) : AnyShapeStyle(self)
     }
 }
 
@@ -155,8 +162,9 @@ struct Labeled<Content: View>: View {
 
 extension View {
     func container(_ tint: Color?) -> some View {
-        background((tint ?? .primary).opacity(tint == nil ? 0.03 : 0.08), in: .rect(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder((tint ?? .primary).opacity(tint == nil ? 0.1 : 0.35)))
+        let style = (tint ?? .primary).themed
+        return background(style.opacity(tint == nil ? 0.03 : 0.08), in: .rect(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(style.opacity(tint == nil ? 0.1 : 0.35)))
     }
 
     @ViewBuilder func tappable(_ isEnabled: Bool, action: @escaping () -> Void) -> some View {
