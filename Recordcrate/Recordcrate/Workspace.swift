@@ -11,26 +11,34 @@ enum Node: Hashable {
     case query(UUID, UUID)
     case newTable(UUID, String, String?, UUID)
     case graph(UUID, String)
+    case definition(UUID, String, String?, DatabaseObject)
 
     var connection: UUID {
         switch self {
-        case .connection(let id), .database(let id, _), .schema(let id, _, _), .object(let id, _, _, _), .query(let id, _), .newTable(let id, _, _, _), .graph(let id, _): id
+        case .connection(let id), .database(let id, _), .schema(let id, _, _), .object(let id, _, _, _), .query(let id, _), .newTable(let id, _, _, _), .graph(let id, _), .definition(let id, _, _, _): id
         }
     }
 
     var database: String? {
         switch self {
         case .connection, .query: nil
-        case .database(_, let database), .schema(_, let database, _), .object(_, let database, _, _), .newTable(_, let database, _, _), .graph(_, let database): database
+        case .database(_, let database), .schema(_, let database, _), .object(_, let database, _, _), .newTable(_, let database, _, _), .graph(_, let database), .definition(_, let database, _, _): database
         }
     }
 }
 
 extension Node {
+    var parent: Node {
+        switch self {
+        case .object(let id, let database, let schema?, _), .definition(let id, let database, let schema?, _): .schema(id, database, schema)
+        default: .database(connection, database ?? "")
+        }
+    }
+
     var schema: String? {
         switch self {
         case .schema(_, _, let schema): schema
-        case .object(_, _, let schema, _), .newTable(_, _, let schema, _): schema
+        case .object(_, _, let schema, _), .newTable(_, _, let schema, _), .definition(_, _, let schema, _): schema
         case .connection, .database, .query, .graph: nil
         }
     }
@@ -101,6 +109,8 @@ struct Editing: Equatable {
             switch selection {
             case .object:
                 openTab(selection)
+            case .definition(let id, _, _, let object):
+                openDefinition(selection, object: object, connection: id)
             case .newTable, .graph:
                 active = selection
             case .database(let id, _) where has(id, .keys):
@@ -355,7 +365,7 @@ struct Editing: Equatable {
         let parents = schemas[root].map { $0.map { Node.schema(ref.connection, ref.database, $0) } } ?? [root]
         var catalog = Catalog(schemas: schemas[root] ?? [])
         catalog.tables = parents.flatMap { parent in
-            (objects[parent] ?? []).map { object in
+            (objects[parent] ?? []).filter(\.kind.hasRows).map { object in
                 Catalog.Table(schema: parent.schema, name: object.name, kind: object.kind, columns: columns[parent.object(object.name)] ?? [])
             }
         }
@@ -437,7 +447,7 @@ struct Editing: Equatable {
                 schemas[node] = names
             case .database(_, let database):
                 objects[node] = try await process.objects(database: database, schema: nil)
-            case .schema, .object, .query, .newTable, .graph:
+            case .schema, .object, .query, .newTable, .graph, .definition:
                 break
             }
         } catch {
@@ -757,7 +767,7 @@ struct Editing: Equatable {
         switch tab {
         case .browse(let tab): tab.leave { tab.structure.leave { self.leave(rest, then: action) } }
         case .create(let editor): editor.leave { self.leave(rest, then: action) }
-        case .query, .graph, .dormant: leave(rest, then: action)
+        case .query, .graph, .dormant, .definition: leave(rest, then: action)
         }
     }
 
@@ -781,14 +791,37 @@ struct Editing: Equatable {
             undoManager?.removeAllActions(withTarget: tab.structure)
         case .create(let editor):
             undoManager?.removeAllActions(withTarget: editor)
-        case .graph, .dormant:
+        case .graph, .dormant, .definition:
             break
+        }
+    }
+
+    private func openDefinition(_ node: Node, object: DatabaseObject, connection id: UUID) {
+        if !tabs.contains(where: { $0.id == node }) {
+            guard let process = processes[id], let engine = engine(of: id) else { return }
+            let tab = DefinitionTab(id: node, object: object, dialect: engine.dialect, process: process)
+            tabs.append(.definition(tab))
+            Task { await tab.load() }
+        }
+        active = node
+    }
+
+    // Opens a view's or routine's definition straight in a query tab, ready to change and run.
+    func editDefinition(_ node: Node) {
+        guard case .definition(let id, let database, let schema, let object) = node, let process = processes[id] else { return }
+        Task {
+            do {
+                let ddl = try await process.definition(database: database, schema: schema, object: object)
+                newQuery(ddl, on: DatabaseRef(connection: id, database: database))
+            } catch {
+                NSAlert(error: error).runModal()
+            }
         }
     }
 
     private func kind(of node: Node) -> DatabaseObject.Kind? {
         guard case .object(let id, let database, let schema, let name) = node else { return nil }
-        return objects[schema.map { .schema(id, database, $0) } ?? .database(id, database)]?.first { $0.name == name }?.kind
+        return objects[schema.map { .schema(id, database, $0) } ?? .database(id, database)]?.first { $0.name == name && $0.kind.hasRows }?.kind
     }
 
     private func openTunnel(_ connection: SavedConnection, password: String?, onExit: @escaping (String) -> Void) async throws -> SSHTunnel {

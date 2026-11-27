@@ -170,7 +170,7 @@ final class GraphCanvas: NSView {
         context.strokePath()
 
         guard detail else { return }
-        let symbol = NSImage(systemSymbolName: card.kind == .view ? "eye" : "tablecells", accessibilityDescription: nil)?
+        let symbol = NSImage(systemSymbolName: card.kind.symbol, accessibilityDescription: nil)?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .regular).applying(NSImage.SymbolConfiguration(hierarchicalColor: .secondaryLabelColor)))
         symbol?.draw(in: CGRect(x: frame.minX + 10, y: frame.minY + 9, width: 15, height: 14).insetBy(dx: (15 - (symbol?.size.width ?? 15)) / 2, dy: (14 - (symbol?.size.height ?? 14)) / 2))
         text(card.key.name, in: CGRect(x: frame.minX + 32, y: frame.minY + 8, width: frame.width - 42, height: 16), font: Self.title, color: .labelColor)

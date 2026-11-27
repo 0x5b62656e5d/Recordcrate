@@ -28,6 +28,9 @@ struct TabArea: View {
                         .id(tab.id)
                 case .dormant(let tab):
                     dormant(tab)
+                case .definition(let tab):
+                    DefinitionView(tab: tab)
+                        .id(tab.id)
                 }
             }
             .navigationTitle(tab.name)
@@ -97,6 +100,7 @@ struct TabArea: View {
         case .create(let editor): editor.schema ?? editor.database
         case .graph(let tab): tab.subtitle
         case .dormant(let tab): tab.saved.database
+        case .definition(let tab): tab.id.schema ?? tab.database
         }
     }
 

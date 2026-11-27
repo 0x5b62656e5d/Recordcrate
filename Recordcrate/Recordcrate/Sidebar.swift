@@ -4,6 +4,7 @@ import SwiftUI
 struct Sidebar: View {
     @Environment(Workspace.self) private var workspace
     @Environment(Shortcuts.self) private var shortcuts
+    @State private var openFolders: Set<String> = []
 
     var body: some View {
         @Bindable var workspace = workspace
@@ -109,7 +110,7 @@ struct Sidebar: View {
                 HStack {
                     Text(schema)
                     Spacer()
-                    Text("\(workspace.objects[node]?.count ?? 0)").foregroundStyle(.secondary)
+                    Text("\(workspace.objects[node]?.count { $0.kind.hasRows } ?? 0)").foregroundStyle(.secondary)
                 }
             } icon: {
                 Image(systemName: "folder")
@@ -125,27 +126,76 @@ struct Sidebar: View {
     }
 
     private func objectNodes(_ parent: Node, all: Bool) -> some View {
-        ForEach((workspace.objects[parent] ?? []).filter { all || matches($0.name) }, id: \.self) { object in
-            let node = parent.object(object.name)
-            Label(object.name, systemImage: object.kind == .table ? "tablecells" : "eye")
-                .listItemTint(.monochrome)
-                .contextMenu {
-                    showGraph(node)
-                    if object.kind == .table, workspace.has(node.connection, .import) {
-                        Button("Import…") { workspace.startImport(into: node) }
-                            .disabled(isReadOnly(node.connection))
+        let objects = (workspace.objects[parent] ?? []).filter { all || matches($0.name) }
+        let groups = Self.folders.compactMap { kind in
+            let members = objects.filter { $0.kind == kind }
+            return members.isEmpty ? nil : (kind, members)
+        }
+
+        return Group {
+            ForEach(objects.filter(\.kind.hasRows), id: \.self) { object in
+                relation(parent, object)
+            }
+            ForEach(groups, id: \.0) { kind, members in
+                DisclosureGroup(isExpanded: folder("\(parent)\(kind)")) {
+                    ForEach(members, id: \.self) { object in
+                        let node = Node.definition(parent.connection, parent.database ?? "", parent.schema, object)
+                        Label(object.label, systemImage: kind.symbol)
+                            .listItemTint(.monochrome)
+                            .contextMenu { editDefinition(node) }
+                            .tag(node)
                     }
-                    if object.kind == .table, workspace.has(node.connection, .alter) {
-                        Divider()
-                        Button("Truncate Table…") { workspace.truncateTable(node) }
-                            .disabled(isReadOnly(node.connection))
-                        Button("Drop Table…") { workspace.dropping = node }
-                            .disabled(isReadOnly(node.connection))
+                } label: {
+                    Label {
+                        HStack {
+                            Text(kind.plural)
+                            Spacer()
+                            Text("\(members.count)").foregroundStyle(.secondary)
+                        }
+                    } icon: {
+                        Image(systemName: "folder")
                     }
+                    .listItemTint(.monochrome)
                 }
-                .tag(node)
+            }
         }
     }
+
+    private func relation(_ parent: Node, _ object: DatabaseObject) -> some View {
+        let node = parent.object(object.name)
+        let id = node.connection
+
+        return Label(object.name, systemImage: object.kind.symbol)
+            .listItemTint(.monochrome)
+            .contextMenu {
+                showGraph(node)
+                if object.kind != .table { editDefinition(Node.definition(id, parent.database ?? "", parent.schema, object)) }
+                if object.kind == .table, workspace.has(id, .import) {
+                    Button("Import…") { workspace.startImport(into: node) }
+                        .disabled(isReadOnly(id))
+                }
+                if object.kind == .table, workspace.has(id, .alter) {
+                    Divider()
+                    Button("Truncate Table…") { workspace.truncateTable(node) }
+                        .disabled(isReadOnly(id))
+                    Button("Drop Table…") { workspace.dropping = node }
+                        .disabled(isReadOnly(id))
+                }
+            }
+            .tag(node)
+    }
+
+    @ViewBuilder private func editDefinition(_ node: Node) -> some View {
+        if workspace.has(node.connection, .definition), workspace.has(node.connection, .execute) {
+            Button("Edit Definition in Query Tab") { workspace.editDefinition(node) }
+        }
+    }
+
+    private func folder(_ key: String) -> Binding<Bool> {
+        Binding { openFolders.contains(key) } set: { if $0 { openFolders.insert(key) } else { openFolders.remove(key) } }
+    }
+
+    private static let folders: [DatabaseObject.Kind] = [.function, .procedure, .sequence, .type]
 
     private func row(_ node: Node, retry: @escaping () -> Void, @ViewBuilder content: () -> some View) -> some View {
         VStack(alignment: .leading, spacing: 2) {

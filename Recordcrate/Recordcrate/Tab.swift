@@ -8,6 +8,7 @@ enum Tab: Identifiable {
     case create(StructureEditor)
     case graph(GraphTab)
     case dormant(DormantTab)
+    case definition(DefinitionTab)
 
     var id: Node {
         switch self {
@@ -16,6 +17,7 @@ enum Tab: Identifiable {
         case .create(let editor): editor.id
         case .graph(let tab): tab.id
         case .dormant(let tab): tab.id
+        case .definition(let tab): tab.id
         }
     }
 
@@ -26,16 +28,18 @@ enum Tab: Identifiable {
         case .create(let editor): editor.title
         case .graph: "Relationships"
         case .dormant(let tab): tab.name
+        case .definition(let tab): tab.object.label
         }
     }
 
     var symbol: String {
         switch self {
-        case .browse(let tab): tab.isKeys ? "key" : tab.kind == .view ? "eye" : "tablecells"
+        case .browse(let tab): tab.isKeys ? "key" : (tab.kind ?? .table).symbol
         case .create: "tablecells.badge.ellipsis"
         case .query: "apple.terminal"
         case .graph: "point.3.connected.trianglepath.dotted"
         case .dormant(let tab): tab.symbol
+        case .definition(let tab): tab.object.kind.symbol
         }
     }
 
@@ -43,7 +47,7 @@ enum Tab: Identifiable {
         switch self {
         case .browse(let tab): tab.changeCount + tab.structure.changeCount
         case .create(let editor): editor.changeCount
-        case .query, .graph, .dormant: 0
+        case .query, .graph, .dormant, .definition: 0
         }
     }
 
@@ -54,6 +58,7 @@ enum Tab: Identifiable {
         case .create(let editor): DatabaseRef(connection: editor.id.connection, database: editor.database)
         case .graph(let tab): DatabaseRef(connection: tab.id.connection, database: tab.database)
         case .dormant(let tab): DatabaseRef(connection: tab.id.connection, database: tab.saved.database)
+        case .definition(let tab): DatabaseRef(connection: tab.id.connection, database: tab.database)
         }
     }
 }

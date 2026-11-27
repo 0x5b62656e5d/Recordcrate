@@ -206,9 +206,9 @@ struct Palette: View {
         let parents = workspace.objects.keys.sorted { (isTarget($0) ? 0 : 1, "\($0)") < (isTarget($1) ? 0 : 1, "\($1)") }
         let objects = parents.flatMap { parent in
             (workspace.objects[parent] ?? []).compactMap { object -> Item? in
-                let node = parent.object(object.name)
+                let node = object.kind.hasRows ? parent.object(object.name) : Node.definition(parent.connection, parent.database ?? "", parent.schema, object)
                 guard !opened.contains(node) else { return nil }
-                return Item(id: "\(node)", title: object.name, detail: place(of: parent), icon: .symbol(object.kind == .view ? "eye" : "tablecells")) { workspace.selection = node }
+                return Item(id: "\(node)", title: object.label, detail: place(of: parent), icon: .symbol(object.kind.symbol)) { workspace.selection = node }
             }
         }
         let favorites = workspace.favorites.all.compactMap { favorite -> Item? in

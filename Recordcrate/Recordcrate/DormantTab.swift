@@ -24,7 +24,7 @@ struct DormantTab: Identifiable {
 
     var symbol: String {
         switch saved.content {
-        case .browse(let browse): browse.object == nil ? "key" : browse.kind == .view ? "eye" : "tablecells"
+        case .browse(let browse): browse.object == nil ? "key" : (browse.kind ?? .table).symbol
         case .query: "apple.terminal"
         case .graph: "point.3.connected.trianglepath.dotted"
         }
@@ -47,7 +47,7 @@ extension Tab {
             content = .graph(schema: tab.schema, table: focus?.name, tableSchema: focus?.schema)
         case .dormant(let tab):
             return tab.saved
-        case .create:
+        case .create, .definition:
             return nil
         }
         return SavedTab(connection: ref.connection, database: ref.database, content: content)
