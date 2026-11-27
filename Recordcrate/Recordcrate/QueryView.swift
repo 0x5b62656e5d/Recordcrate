@@ -176,8 +176,24 @@ struct QueryView: View {
                 Button("Export", systemImage: "square.and.arrow.up") { workspace.export() }
                     .labelStyle(.iconOnly)
                     .buttonStyle(.borderless)
-                    .help("Export (⇧⌘E)")
+                    .help("Export every row (⇧⌘E)")
                 Spacer()
+                if let error = result.error {
+                    Text(error)
+                        .foregroundStyle(.red)
+                        .lineLimit(1)
+                        .help(error)
+                }
+                if result.isLoading {
+                    ProgressView().controlSize(.small)
+                } else if result.canLoadMore {
+                    Button("Load \(ResultSet.page.formatted()) More") { result.loadMore() }
+                    Button("Load All") { result.loadAll() }
+                        .help("Load every row, up to \(ResultSet.gridLimit.formatted()). Export writes all of them to a file instead.")
+                } else if result.truncated {
+                    Text("Export gets every row")
+                        .foregroundStyle(.secondary)
+                }
             }
             .padding(.horizontal, 10)
             .frame(height: 38)

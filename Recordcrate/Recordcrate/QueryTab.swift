@@ -11,8 +11,6 @@ import RecordcrateKit
         case result(Int), plan, messages
     }
 
-    static let limit = 1_000
-
     let id: Node
     let number: Int
     let session: String
@@ -126,6 +124,7 @@ import RecordcrateKit
 
     private func begin() {
         editor.hideCompletions()
+        for result in results { result.close() }
         results = []
         messages = []
         plan = nil
@@ -174,10 +173,12 @@ import RecordcrateKit
         }
 
         do {
-            let result = try await process.execute(ExecuteRequest(database: database, session: session, queryId: queryId, statement: statement, limit: Self.limit))
+            let request = ExecuteRequest(database: database, session: session, queryId: queryId, statement: statement, limit: ResultSet.page, keep: engine.has(.fetch))
+            let result = try await process.execute(request)
             let duration = ContinuousClock.now - start
             if !result.columns.isEmpty {
-                results.append(ResultSet(result, number: results.count + 1, duration: duration, dialect: engine.dialect))
+                let source = ResultSet.Source(process: process, request: request, canRerun: !editor.lexer.isWrite(statement))
+                results.append(ResultSet(result, number: results.count + 1, duration: duration, dialect: engine.dialect, source: source))
                 record(.rows(count: result.rows.count, truncated: result.truncated))
             } else if let affected = result.affected {
                 messages.append(Message(text: "\(plural(affected, "row")) affected · \(milliseconds(duration))"))
@@ -210,10 +211,23 @@ import RecordcrateKit
 }
 
 @Observable final class ResultSet: GridSource, Identifiable {
+    // Where more rows come from: the driver's open result, or running a read again with a higher limit.
+    struct Source {
+        let process: DriverProcess
+        let request: ExecuteRequest
+        let canRerun: Bool
+    }
+
+    static let page = 1_000
+    static let gridLimit = 100_000
+    private static let batch = 5_000
+
     let number: Int
     let columns: [Page.Column]
-    let rows: [[String?]]
-    let truncated: Bool
+    private(set) var rows: [[String?]]
+    private(set) var truncated: Bool
+    private(set) var isLoading = false
+    var error: String?
     let duration: Duration
     let offset = 0
     let sorts: [Sort] = []
@@ -221,21 +235,103 @@ import RecordcrateKit
     @ObservationIgnored var scroll: CGPoint?
     var selection = IndexSet()
 
-    init(_ result: QueryResult, number: Int, duration: Duration, dialect: Dialect) {
+    @ObservationIgnored private var isOpen: Bool
+    @ObservationIgnored private let source: Source
+
+    init(_ result: QueryResult, number: Int, duration: Duration, dialect: Dialect, source: Source) {
         self.number = number
         self.dialect = dialect
+        self.source = source
         columns = result.columns
         rows = result.rows
         truncated = result.truncated
+        isOpen = result.more
         self.duration = duration
     }
 
     var title: String {
-        let rows = truncated ? "first \(rows.count.formatted()) rows" : plural(rows.count, "row")
+        let rows = truncated ? "\(rows.count.formatted())+ rows" : plural(rows.count, "row")
         return "Result \(number) · \(rows) · \(milliseconds(duration))"
     }
 
+    var canLoadMore: Bool {
+        truncated && (isOpen || source.canRerun) && rows.count < Self.gridLimit
+    }
+
     func toggleSort(_ column: String) {}
+
+    func loadMore() {
+        load { [self] in try await more(Self.page) }
+    }
+
+    func loadAll() {
+        load { [self] in
+            while truncated, rows.count < Self.gridLimit {
+                try await more(Self.batch)
+            }
+        }
+    }
+
+    // Every row reaches the file; the grid keeps only what it can hold.
+    func export(_ write: ([[String?]]) throws -> Void, progress: Export) async throws {
+        try write(rows)
+        progress.rows = rows.count
+        if !isOpen, truncated, source.canRerun {
+            var request = source.request
+            request.limit = Self.gridLimit
+            let result = try await source.process.execute(request)
+            try write(Array(result.rows.dropFirst(rows.count)))
+            progress.rows = result.rows.count
+            return
+        }
+        while isOpen {
+            try Task.checkCancellation()
+            let fetched = try await fetch(Self.batch)
+            try write(fetched)
+            progress.rows += fetched.count
+        }
+    }
+
+    func close() {
+        guard isOpen else { return }
+        isOpen = false
+        Task { [source] in try? await source.process.closeResult(source.request.queryId) }
+    }
+
+    private func load(_ work: @escaping () async throws -> Void) {
+        guard !isLoading else { return }
+        isLoading = true
+        error = nil
+        Task {
+            do {
+                try await work()
+            } catch {
+                self.error = error.localizedDescription
+            }
+            isLoading = false
+        }
+    }
+
+    private func more(_ count: Int) async throws {
+        if isOpen {
+            _ = try await fetch(count)
+            return
+        }
+        var request = source.request
+        request.limit = min(rows.count + count, Self.gridLimit)
+        request.keep = false
+        let result = try await source.process.execute(request)
+        rows = result.rows
+        truncated = result.truncated
+    }
+
+    private func fetch(_ count: Int) async throws -> [[String?]] {
+        let fetched = try await source.process.fetch(queryId: source.request.queryId, limit: count)
+        isOpen = fetched.more
+        truncated = fetched.more
+        if rows.count < Self.gridLimit { rows += fetched.rows.prefix(Self.gridLimit - rows.count) }
+        return fetched.rows
+    }
 }
 
 struct Message: Identifiable {

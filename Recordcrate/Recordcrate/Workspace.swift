@@ -546,12 +546,18 @@ struct Editing: Equatable {
                 exporting = nil
             }
         } else if let result = activeResult, let (url, format) = ExportFormat.choose(name: "Result \(result.number)", from: [.csv, .json]) {
-            do {
-                var file = try ExportFile(url: url, format: format, columns: result.columns)
-                try file.write(result.rows, columns: result.columns)
-                try file.close()
-            } catch {
-                NSAlert(error: error).runModal()
+            let export = Export(name: "Result \(result.number)", total: nil)
+            exporting = export
+            export.task = Task {
+                do {
+                    var file = try ExportFile(url: url, format: format, columns: result.columns)
+                    try await result.export({ rows in try file.write(rows, columns: result.columns) }, progress: export)
+                    try file.close()
+                } catch {
+                    try? FileManager.default.removeItem(at: url)
+                    if !(error is CancellationError) { NSAlert(error: error).runModal() }
+                }
+                exporting = nil
             }
         }
     }
@@ -768,6 +774,7 @@ struct Editing: Equatable {
     private func forget(_ tab: Tab) {
         switch tab {
         case .query(let tab):
+            for result in tab.results { result.close() }
             tab.endSession()
         case .browse(let tab):
             undoManager?.removeAllActions(withTarget: tab)
