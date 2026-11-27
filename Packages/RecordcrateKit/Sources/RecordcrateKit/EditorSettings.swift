@@ -18,6 +18,9 @@ public nonisolated struct EditorSettings: Equatable, Sendable {
         public static let keywordCase = "editorKeywordCase"
         public static let lineWidth = "formatterLineWidth"
         public static let zoom = "textZoom"
+        public static let appearance = "appearance"
+        public static let lightTheme = "lightTheme"
+        public static let darkTheme = "darkTheme"
     }
 
     public static let standard = EditorSettings()
@@ -39,6 +42,8 @@ public nonisolated struct EditorSettings: Equatable, Sendable {
     public var lineWidth = 80
     // Points added to every content font by ⌘+ and ⌘−, so the editor and the grid keep their difference.
     public var zoom = 0
+    public var lightTheme = EditorTheme.standard.id
+    public var darkTheme = EditorTheme.standard.id
 
     public init() {}
 
@@ -55,7 +60,13 @@ public nonisolated struct EditorSettings: Equatable, Sendable {
         spaces = defaults.object(forKey: Key.spaces) as? Bool ?? standard.spaces
         keywordCase = defaults.string(forKey: Key.keywordCase).flatMap(KeywordCase.init) ?? standard.keywordCase
         lineWidth = defaults.object(forKey: Key.lineWidth) as? Int ?? standard.lineWidth
+        lightTheme = defaults.string(forKey: Key.lightTheme) ?? standard.lightTheme
+        darkTheme = defaults.string(forKey: Key.darkTheme) ?? standard.darkTheme
         zoom = (defaults.object(forKey: Key.zoom) as? Int).map { min(max($0, Self.zooms.lowerBound), Self.zooms.upperBound) } ?? standard.zoom
+    }
+
+    public func theme(dark: Bool) -> EditorTheme {
+        EditorTheme.named(dark ? darkTheme : lightTheme)
     }
 
     public var editorFontSize: Double {

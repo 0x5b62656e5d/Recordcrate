@@ -105,3 +105,19 @@ struct EditorSettingsTests {
         #expect(EditorSettings(defaults).editorFontSize == 15 + Double(EditorSettings.zooms.upperBound))
     }
 }
+
+struct EditorThemeTests {
+    @Test func offersThemesForEachAppearance() throws {
+        #expect(Set(EditorTheme.all.map(\.id)).count == EditorTheme.all.count)
+        #expect(EditorTheme.choices(dark: true).allSatisfy { $0 == .standard || $0.isDark })
+        #expect(EditorTheme.choices(dark: false).contains { $0.id == "catppuccin-latte" })
+        #expect(EditorTheme.named("missing") == .standard)
+        let colours = EditorTheme.all.dropFirst().flatMap { [$0.background, $0.text, $0.sidebar, $0.surface, $0.muted, $0.accent].map { $0 ?? "missing" } + [$0.keyword, $0.string, $0.number, $0.comment, $0.identifier, $0.parameter] }
+        #expect(colours.allSatisfy { $0.wholeMatch(of: /#[0-9a-f]{6}/) != nil })
+
+        let defaults = try #require(UserDefaults(suiteName: "editor-theme-\(UUID().uuidString)"))
+        defaults.set("nord", forKey: EditorSettings.Key.darkTheme)
+        #expect(EditorSettings(defaults).theme(dark: true).name == "Nord")
+        #expect(EditorSettings(defaults).theme(dark: false) == .standard)
+    }
+}
