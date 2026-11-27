@@ -13,7 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Section("Tabs") {
                 RestoreTabsToggle()
             }
-            SettingsDataSection()
+            SettingsData()
         },
         SettingsPane("Appearance", systemImage: "paintpalette") {
             AppearanceSettings()
