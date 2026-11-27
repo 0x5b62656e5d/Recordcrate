@@ -19,7 +19,9 @@ public nonisolated struct Engine: Codable, Hashable, Identifiable, Sendable {
     }
 
     public enum Feature: String, Codable, Sendable {
-        case browse, sort, execute, cancel, sessions, apply, structure, alter, comments, graph, keys, explain, analyze, `import`
+        case browse, sort, execute, cancel, sessions, apply, structure, alter, comments, graph, keys, explain, analyze, `import`, fetch, definition
+        case renameTable = "rename_table"
+        case copyTable = "copy_table"
         case importTransaction = "import_transaction"
         case scriptTransaction = "script_transaction"
     }
@@ -103,10 +105,32 @@ public nonisolated struct Connected: Decodable, Sendable {
 public nonisolated struct DatabaseObject: Decodable, Hashable, Sendable {
     public enum Kind: String, Codable, Sendable {
         case table, view
+        case materializedView = "materialized_view"
+        case function, procedure, sequence, type, other
+
+        // A kind from a newer driver shows up as other instead of failing the whole list.
+        public init(from decoder: any Decoder) throws {
+            self = Kind(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .other
+        }
+
+        public var hasRows: Bool {
+            [.table, .view, .materializedView].contains(self)
+        }
     }
 
     public let name: String
     public let kind: Kind
+    public var signature: String?
+
+    public init(name: String, kind: Kind, signature: String? = nil) {
+        self.name = name
+        self.kind = kind
+        self.signature = signature
+    }
+
+    public var label: String {
+        signature.map { "\(name)(\($0))" } ?? name
+    }
 }
 
 public nonisolated struct Sort: Codable, Hashable, Sendable {
@@ -256,14 +280,21 @@ public nonisolated struct ExecuteRequest: Encodable, Sendable {
     public var queryId: String
     public var statement: String
     public var limit: Int
+    public var keep: Bool
 
-    public init(database: String, session: String?, queryId: String, statement: String, limit: Int) {
+    public init(database: String, session: String?, queryId: String, statement: String, limit: Int, keep: Bool = false) {
         self.database = database
         self.session = session
         self.queryId = queryId
         self.statement = statement
         self.limit = limit
+        self.keep = keep
     }
+}
+
+public nonisolated struct Fetched: Decodable, Sendable {
+    public let rows: [[String?]]
+    public let more: Bool
 }
 
 public nonisolated struct QueryResult: Decodable, Sendable {
@@ -271,6 +302,20 @@ public nonisolated struct QueryResult: Decodable, Sendable {
     public let rows: [[String?]]
     public let affected: Int?
     public let truncated: Bool
+    public var more = false
+
+    private enum CodingKeys: CodingKey {
+        case columns, rows, affected, truncated, more
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        columns = try container.decode([Page.Column].self, forKey: .columns)
+        rows = try container.decode([[String?]].self, forKey: .rows)
+        affected = try container.decodeIfPresent(Int.self, forKey: .affected)
+        truncated = try container.decode(Bool.self, forKey: .truncated)
+        more = try container.decodeIfPresent(Bool.self, forKey: .more) ?? false
+    }
 }
 
 public nonisolated struct Structure: Decodable, Sendable {
@@ -416,9 +461,11 @@ public nonisolated enum AlterChange: Encodable, Hashable, Sendable {
     case createTable(columns: [Structure.Column], primaryKey: [String])
     case dropTable
     case truncateTable
+    case renameTable(String)
+    case copyTable(name: String, data: Bool)
 
     private enum Keys: String, CodingKey {
-        case op, name, rename, type, nullable, `default`, comment, column, columns, index, foreignKey, check, primaryKey
+        case op, name, rename, type, nullable, `default`, comment, column, columns, index, foreignKey, check, primaryKey, data
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -473,6 +520,13 @@ public nonisolated enum AlterChange: Encodable, Hashable, Sendable {
             try container.encode("drop_table", forKey: .op)
         case .truncateTable:
             try container.encode("truncate_table", forKey: .op)
+        case .renameTable(let name):
+            try container.encode("rename_table", forKey: .op)
+            try container.encode(name, forKey: .name)
+        case .copyTable(let name, let data):
+            try container.encode("copy_table", forKey: .op)
+            try container.encode(name, forKey: .name)
+            try container.encode(data, forKey: .data)
         }
     }
 }
@@ -587,6 +641,19 @@ public extension DriverProcess {
         try await request("graph", params: Location(database: database, schema: schema))
     }
 
+    nonisolated func fetch(queryId: String, limit: Int) async throws -> Fetched {
+        try await request("fetch", params: FetchParams(queryId: queryId, limit: limit))
+    }
+
+    nonisolated func closeResult(_ queryId: String) async throws {
+        let _: Empty = try await request("close_result", params: ["query_id": queryId])
+    }
+
+    nonisolated func definition(database: String, schema: String?, object: DatabaseObject) async throws -> String {
+        let definition: Definition = try await request("definition", params: DefinitionParams(database: database, schema: schema, object: object.name, kind: object.kind.rawValue, signature: object.signature))
+        return definition.ddl
+    }
+
     nonisolated func cancel(queryId: String) async throws {
         let _: Empty = try await request("cancel", params: ["query_id": queryId])
     }
@@ -597,6 +664,23 @@ public extension DriverProcess {
 }
 
 private nonisolated struct Empty: Decodable {}
+
+private nonisolated struct FetchParams: Encodable {
+    let queryId: String
+    let limit: Int
+}
+
+private nonisolated struct DefinitionParams: Encodable {
+    let database: String
+    let schema: String?
+    let object: String
+    let kind: String
+    let signature: String?
+}
+
+private nonisolated struct Definition: Decodable {
+    let ddl: String
+}
 
 private nonisolated struct Description: Decodable {
     let engines: [Engine]

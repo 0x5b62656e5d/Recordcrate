@@ -30,3 +30,21 @@ struct PlanTests {
         #expect(try decoder.decode(Plan.self, from: Data(json.utf8)).steps.map(\.share) == [0.1, 0, 0.2, 0.7])
     }
 }
+
+struct ObjectKindTests {
+    @Test func readsNewKindsAndToleratesUnknownOnes() throws {
+        let json = #"[{"name": "t", "kind": "table"}, {"name": "add", "kind": "function", "signature": "integer, integer"}, {"name": "m", "kind": "materialized_view"}, {"name": "x", "kind": "hologram"}]"#
+        let objects = try JSONDecoder().decode([DatabaseObject].self, from: Data(json.utf8))
+        #expect(objects.map(\.kind) == [.table, .function, .materializedView, .other])
+        #expect(objects.map(\.label) == ["t", "add(integer, integer)", "m", "x"])
+        #expect(objects.map(\.kind.hasRows) == [true, false, true, false])
+    }
+
+    @Test func encodesRenameAndCopy() throws {
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        encoder.outputFormatting = .sortedKeys
+        #expect(String(decoding: try encoder.encode(AlterChange.renameTable("b")), as: UTF8.self) == #"{"name":"b","op":"rename_table"}"#)
+        #expect(String(decoding: try encoder.encode(AlterChange.copyTable(name: "c", data: true)), as: UTF8.self) == #"{"data":true,"name":"c","op":"copy_table"}"#)
+    }
+}
