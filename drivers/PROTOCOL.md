@@ -22,7 +22,7 @@ Errors use JSON-RPC error objects:
 ### `ping`
 
 ```json
-{ "name": "recordcrate-drivers", "version": "0.1.0", "protocol": 10 }
+{ "name": "recordcrate-drivers", "version": "0.1.0", "protocol": 11 }
 ```
 
 ### `describe`
@@ -41,7 +41,7 @@ What the driver can connect to.
       "schemas": true,
       "dialect": "postgres",
       "types": ["bigint", "boolean", "text", "…"],
-      "features": ["browse", "sort", "execute", "cancel", "sessions", "apply", "structure", "alter", "rename_table", "copy_table", "definition", "comments", "graph", "explain", "analyze", "import", "import_transaction", "script_transaction"]
+      "features": ["browse", "sort", "execute", "fetch", "cancel", "sessions", "apply", "structure", "alter", "rename_table", "copy_table", "definition", "comments", "graph", "explain", "analyze", "import", "import_transaction", "script_transaction"]
     }
   ]
 }
@@ -68,6 +68,7 @@ What the driver can connect to.
 | `browse` | Tables or keys can be browsed page by page |
 | `sort` | Browsed rows can be sorted by a column; without it, `browse` takes no `sort` |
 | `execute` | The query editor can run statements |
+| `fetch` | `execute` can keep a result open for `fetch` to page through |
 | `cancel` | A running statement can be cancelled |
 | `sessions` | Query tabs get their own server sessions |
 | `apply` | Rows can be edited and saved |
@@ -334,13 +335,15 @@ Runs one statement. The app splits scripts into statements and sends them one at
   "session": "5E0B7C1A-…",
   "query_id": "9F2D…",
   "statement": "SELECT * FROM file_urls WHERE download",
-  "limit": 1000
+  "limit": 1000,
+  "keep": true
 }
 ```
 
 - `session` keeps server-side state (transactions, temp tables, `SET`) apart between query tabs. Statements with the same `session` and `database` run on the same server connection, one at a time, in the order they arrive. A null `session` uses the connection that `browse` uses.
 - `query_id` names this run for `cancel`.
-- At most `limit` rows come back; the driver discards the rest instead of buffering it.
+- At most `limit` rows come back, from 1 to 100,000; the driver discards the rest instead of buffering it.
+- `keep` may be omitted and means false. With `keep: true` on an engine with the `fetch` feature, a result with more than `limit` rows stays open under `query_id`, so `fetch` can read the rest without running the statement again. See `fetch` for how long it stays open.
 - For key-value engines, `statement` is one command line, such as `HGETALL user:1`. Arguments are split on spaces, with single or double quotes around arguments that contain them.
 - For the `mongo` dialect, `statement` is one mongosh statement: `db.<collection>.find(filter, projection)` with optional `.sort()`, `.limit()` and `.skip()`, `findOne`, `aggregate([…])`, `countDocuments`, `distinct`, `insertOne`, `insertMany`, `updateOne`, `updateMany`, `replaceOne` (each with an optional `{ upsert: true }`), `deleteOne`, `deleteMany`, `createIndex`, `dropIndex` and `drop()`, or `db.aggregate([…])`, `db.runCommand({…})`, `db.getCollectionNames()`, `show collections` and `show dbs`. `db.getCollection("name")` reaches any collection. Arguments are written as in `browse` filters. Anything else is an error that lists what is supported.
 
@@ -351,13 +354,15 @@ Result:
   "columns": [{ "name": "id", "type": "text", "kind": "text" }],
   "rows": [["fu_6s9k9q0"]],
   "affected": null,
-  "truncated": false
+  "truncated": false,
+  "more": false
 }
 ```
 
 - `columns` and `rows` follow the same rules as `browse`. A statement that returns no rows has empty `columns`.
 - `affected` is the number of rows changed, or null when the statement doesn't report one.
 - `truncated` is true when there were more than `limit` rows.
+- `more` is true when the driver kept the rest of the result for `fetch`, and is always present. It is false without `keep`, when every row fit in `limit`, and when the engine can't hold this result.
 
 Turso runs one statement per `execute`; a string holding several is refused with libSQL's own error. A column's `type` is its declared type, or, for an expression, the storage class of its values as for Cloudflare D1. Integers arrive as text, so they stay exact. A `session` is a Hrana stream, which keeps transactions and settings between statements. libsql-server refuses temporary tables. Turso closes a stream after 10 seconds without a request: the next statement then runs on a new stream, unless the old one had a transaction open, which Turso has rolled back; that statement fails with `"Turso closed this session after it sat idle, rolling back its transaction"` and the one after starts afresh.
 
@@ -368,6 +373,52 @@ A key-value reply becomes rows: a list is one row per item in a `value` column, 
 Amazon DynamoDB runs `statement` as PartiQL with `ExecuteStatement`. It may hold several statements separated by `;`, which run in order; the result is the last one's. A `SELECT` follows `NextToken` until it has `limit` items or none remain, and `truncated` is true when it stopped with more pages left. Items are flattened as in `browse`, without the key columns first. A statement that returns no items and isn't a `SELECT` returns one row with a `result` column, such as `UPDATE succeeded`; `RETURNING` items come back as rows instead. `affected` is null, since DynamoDB doesn't report one.
 
 MongoDB's `find`, `aggregate` and `distinct` return documents flattened as in `browse`. A write returns one row summing it up (`insertedId`, `insertedIds`, `matchedCount`, `modifiedCount` and `upsertedId`, or `deletedCount`) and sets `affected`. `runCommand` returns its reply as one row, and `createIndex` the new index's name.
+
+### `fetch`
+
+The next rows of a result that `execute` kept.
+
+```json
+{ "query_id": "9F2D…", "limit": 1000 }
+```
+
+Result:
+
+```json
+{ "rows": [["fu_6s9k9q0"]], "more": true }
+```
+
+- `rows` continue where the last `execute` or `fetch` of that `query_id` stopped, in order, rendered exactly like the `execute` rows and under its `columns`. At most `limit` come back, from 1 to 100,000.
+- `more` is false once the result has run out, and the driver has then released it.
+- A `query_id` that isn't kept, or no longer is, fails with `"This result is closed. Run the statement again."`. An error while reading also releases the result.
+- Fetches of one result run one at a time, in the order they arrive. A release that arrives during a `fetch`, from `close_result`, `cancel` or anything below, waits for that `fetch` to answer.
+
+The driver releases a kept result, closing its server cursor or stream and freeing the locks and connection it holds:
+
+- when another `execute` or `explain` arrives with the same `session`, before it runs;
+- on `end_session` for its session, and on `close_result` or `cancel` with its `query_id`;
+- after 10 minutes without a `fetch`;
+- whenever the engine can hold only one result per connection and something else needs it, as noted below.
+
+PostgreSQL and CockroachDB keep the statement's row stream open on the session's connection, and the server waits with the rest of the rows until they are fetched. Only a statement with a `session` is kept, since the connection without one also serves `browse`. Releasing it works like a result cut off at `limit`: inside a transaction the rest is read to the end so the transaction survives, which takes as long as the rest takes to arrive; otherwise the statement is cancelled. When a string holds several statements, the kept rows end with the statement that was cut off.
+
+MySQL and MariaDB keep the result on the session's connection the same way, again only with a `session`, and release it like a result cut off at `limit`: read to the end inside a transaction, otherwise stopped with `KILL QUERY`. The server drops a client that stops reading for `net_write_timeout`, so the first `keep` on a connection raises the session's `net_write_timeout` to at least 630 seconds, and it stays raised for that connection.
+
+SQLite keeps the statement on its one connection, so any other request, from any tab, releases it first: `browse`, `structure`, another `execute` and the rest. A kept statement holds its read transaction until it is released, which stops other processes from writing to a file in rollback journal mode.
+
+Microsoft SQL Server keeps the result stream on the session's connection, which can do nothing else until the result is released, so only a statement with a `session` is kept. Releasing it works like a result cut off at `limit`: read to the end inside a transaction, otherwise read for up to a second and then cancelled with an attention, which can close the connection. A read-only connection rolls back its transaction once the result is released.
+
+ClickHouse keeps the HTTP response open, with or without a `session`. A ClickHouse session runs one query at a time, so the session's next statement releases the result first. Releasing it closes the response and stops the query with `KILL QUERY … SYNC`. A server that can't buffer the rest may give up on a response nobody has read for longer than its `http_send_timeout`, 30 seconds by default, and `fetch` then fails with an error.
+
+MongoDB keeps the cursor of `find` and `aggregate`, including `db.aggregate`, and `fetch` continues it with `getMore`. The server closes a cursor that sat idle for 10 minutes on its own, after which `fetch` fails as for a released result. Other statements are never kept. Fetched rows use the first page's columns: a field that first appears later is left out.
+
+Amazon DynamoDB keeps the last `SELECT`'s `NextToken` and the items already read past `limit`; `fetch` continues with `ExecuteStatement`. `more` can be true when the remaining pages turn out to be empty, and the next `fetch` then returns no rows and `more: false`. Fetched rows use the first page's columns: an attribute that first appears later is left out. Releasing it only forgets the token.
+
+Cloudflare D1, Turso and Redis can't keep a result, so they leave out `fetch`, ignore `keep` and always report `more: false`.
+
+### `close_result`
+
+Params `{ "query_id": "9F2D…" }`, result `{}`. Releases a kept result. Releasing an unknown or already released one does nothing.
 
 ### `explain`
 
@@ -489,7 +540,7 @@ Amazon DynamoDB inserts each row as `apply` does, 100 to a transaction, so a row
 
 ### `cancel`
 
-Params `{ "query_id": "9F2D…" }`, result `{}`. Stops that `execute` or `explain` if it is still running; its response is then the error `"Query cancelled"`. Cancelling something that already finished does nothing. Engines that can't cancel return an error.
+Params `{ "query_id": "9F2D…" }`, result `{}`. Stops that `execute` or `explain` if it is still running; its response is then the error `"Query cancelled"`. A result kept for `fetch` under that id is released. Cancelling something that already finished does nothing. Engines that can't cancel return an error.
 
 MongoDB tags each statement with the comment `recordcrate:<query_id>`. Cancelling abandons the request and kills the server operation carrying that comment with `killOp`.
 
@@ -501,7 +552,7 @@ Amazon DynamoDB cancels by abandoning the request in flight and sending no more:
 
 ### `end_session`
 
-Params `{ "session": "5E0B7C1A-…" }`, result `{}`. Closes the session's server connections, rolling back anything uncommitted. Sent when a query tab closes.
+Params `{ "session": "5E0B7C1A-…" }`, result `{}`. Releases the session's kept results, then closes its server connections, rolling back anything uncommitted. Sent when a query tab closes.
 
 ### `structure`
 

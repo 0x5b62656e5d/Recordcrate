@@ -1,14 +1,16 @@
 use super::{Connection, Link, fetch, integer, values};
 use crate::Error;
 use crate::engines::queries::CANCELLED;
+use crate::engines::results::{CLOSED, Rest};
 use crate::engines::structure::{Token, tokens};
-use crate::engines::{Column, Outcome, keyword};
+use crate::engines::{Batch, Column, Outcome, keyword};
 use futures_util::StreamExt;
 use std::pin::pin;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tiberius::{QueryItem, QueryStream, Row};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 const ATTENTION_TIMEOUT: Duration = Duration::from_secs(10);
@@ -22,6 +24,9 @@ const TRANSACTION_CONTROL: [&str; 2] = ["COMMIT", "ROLLBACK"];
 const TRANSACTION_CONTROL_REFUSED: &str =
     "Read-only Microsoft SQL Server connections can't commit or roll back";
 
+type Answer = oneshot::Sender<Result<(Outcome, bool), Error>>;
+pub type Answered = oneshot::Receiver<Result<(Outcome, bool), Error>>;
+
 pub struct Request<'a> {
     pub limit: usize,
     /// Keeps every showplan result instead of the statement's last result.
@@ -29,10 +34,107 @@ pub struct Request<'a> {
     pub statement: &'a str,
 }
 
+/// Hands a kept result out page by page while its stream holds the connection.
+pub struct Pager {
+    answer: Option<Answer>,
+    asked: mpsc::Receiver<Ask>,
+    reply: Option<oneshot::Sender<Result<Batch, Error>>>,
+}
+
+pub struct Tail {
+    pub asks: mpsc::Sender<Ask>,
+    pub task: JoinHandle<()>,
+}
+
+pub struct Ask {
+    limit: usize,
+    reply: oneshot::Sender<Result<Batch, Error>>,
+}
+
 enum Ending {
     Cancelled,
     Finished,
     Stopped,
+}
+
+pub fn pager() -> (Pager, mpsc::Sender<Ask>, Answered) {
+    let (answer, answered) = oneshot::channel();
+    let (asks, asked) = mpsc::channel(1);
+    let pager: Pager = Pager {
+        answer: Some(answer),
+        asked,
+        reply: None,
+    };
+
+    (pager, asks, answered)
+}
+
+impl Pager {
+    async fn hand(&mut self, columns: &[Column], rows: Vec<Vec<Option<String>>>) -> Option<usize> {
+        match (self.answer.take(), self.reply.take()) {
+            (Some(answer), _) => {
+                let outcome: Outcome = Outcome {
+                    affected: None,
+                    columns: columns.iter().map(plain).collect(),
+                    rows,
+                    truncated: true,
+                };
+                answer.send(Ok((outcome, true))).ok()?;
+            }
+            (None, Some(reply)) => {
+                let _ = reply.send(Ok(Batch { more: true, rows }));
+            }
+            (None, None) => return None,
+        }
+
+        let ask: Ask = self.asked.recv().await?;
+        self.reply = Some(ask.reply);
+
+        Some(ask.limit)
+    }
+
+    fn serving(&self) -> bool {
+        self.answer.is_none()
+    }
+
+    pub fn settle(mut self, outcome: Result<Outcome, Error>) {
+        if let Some(answer) = self.answer.take() {
+            let _ = answer.send(outcome.map(|outcome| (outcome, false)));
+
+            return;
+        }
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(outcome.map(|outcome| Batch {
+                more: false,
+                rows: outcome.rows,
+            }));
+
+            return;
+        }
+        if let Err(err) = outcome {
+            log::warn!("A released result ended with an error: {}", err);
+        }
+    }
+}
+
+impl Rest for Tail {
+    async fn fetch(&mut self, limit: usize) -> Result<Batch, Error> {
+        let (reply, replied) = oneshot::channel();
+        self.asks
+            .send(Ask { limit, reply })
+            .await
+            .map_err(|_| CLOSED)?;
+
+        replied.await.map_err(|_| CLOSED)?
+    }
+
+    // Waiting for the task leaves the connection free, or marked broken, before anything reuses it.
+    async fn release(self) {
+        drop(self.asks);
+        if let Err(err) = self.task.await {
+            log::warn!("A kept result's task failed: {}", err);
+        }
+    }
 }
 
 pub fn guard(statement: &str, read_only: bool) -> Result<(), Error> {
@@ -59,15 +161,16 @@ pub async fn run(
     request: &Request<'_>,
     notify: &Notify,
     read_only: bool,
+    pager: Option<&mut Pager>,
 ) -> Result<Outcome, Error> {
     if !read_only {
         let in_block: bool = transactions(client).await? > 0;
 
-        return outcome(link, client, request, notify, in_block).await;
+        return outcome(link, client, request, notify, in_block, pager).await;
     }
 
     execute(client, "BEGIN TRANSACTION").await?;
-    let result: Result<Outcome, Error> = outcome(link, client, request, notify, false).await;
+    let result: Result<Outcome, Error> = outcome(link, client, request, notify, false, pager).await;
     if link.broken.load(Ordering::SeqCst) {
         return result;
     }
@@ -96,9 +199,11 @@ pub async fn outcome(
     request: &Request<'_>,
     notify: &Notify,
     in_block: bool,
+    mut pager: Option<&mut Pager>,
 ) -> Result<Outcome, Error> {
     let counted: bool = COUNTED_COMMANDS.contains(&keyword(request.statement).as_str());
     let multiline: bool = request.statement.trim().contains('\n');
+    let mut limit: usize = request.limit;
     let mut columns: Option<Vec<Column>> = None;
     let mut rows: Vec<Vec<Option<String>>> = Vec::new();
     let mut truncated: bool = false;
@@ -153,6 +258,14 @@ pub async fn outcome(
                     continue;
                 }
                 match item {
+                    QueryItem::Metadata(_)
+                        if pager.as_ref().is_some_and(|pager| pager.serving()) =>
+                    {
+                        truncated = true;
+                        if !in_block {
+                            stop_at = Some(Instant::now() + DRAIN_GRACE);
+                        }
+                    }
                     QueryItem::Metadata(metadata) => {
                         let found: Vec<Column> = described(metadata.columns());
                         if request.plans {
@@ -166,15 +279,26 @@ pub async fn outcome(
                     }
                     QueryItem::Row(_) if !wanted => {}
                     QueryItem::Row(row) => {
-                        if rows.len() == request.limit {
-                            truncated = true;
-                            if !in_block {
-                                stop_at = Some(Instant::now() + DRAIN_GRACE);
-                            }
+                        if rows.len() < limit {
+                            rows.push(cells(&row));
 
                             continue;
                         }
-                        rows.push(cells(&row));
+                        if let Some(pager) = pager.as_deref_mut() {
+                            let page: Vec<Vec<Option<String>>> = std::mem::take(&mut rows);
+                            let shown: &[Column] = columns.as_deref().unwrap_or_default();
+                            if let Some(requested) = pager.hand(shown, page).await {
+                                limit = requested;
+                                rows.push(cells(&row));
+
+                                continue;
+                            }
+                        }
+
+                        truncated = true;
+                        if !in_block {
+                            stop_at = Some(Instant::now() + DRAIN_GRACE);
+                        }
                     }
                 }
             },
@@ -260,6 +384,15 @@ fn described(columns: &[tiberius::Column]) -> Vec<Column> {
             }
         })
         .collect()
+}
+
+fn plain(column: &Column) -> Column {
+    Column {
+        editing: None,
+        kind: column.kind.clone(),
+        name: column.name.clone(),
+        r#type: column.r#type.clone(),
+    }
 }
 
 fn cells(row: &Row) -> Vec<Option<String>> {

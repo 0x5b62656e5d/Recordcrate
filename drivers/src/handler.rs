@@ -3,14 +3,14 @@ use crate::engines::{
     Session, clickhouse, d1, dynamodb, mongodb, mssql, mysql, postgres, redis, sqlite, turso,
 };
 use crate::params::{
-    self, Alter, Apply, Browse, Cancel, Connect, EndSession, Execute, Explain, Graph, Import,
-    Objects, Schemas, Source, Structure,
+    self, Alter, Apply, Browse, Cancel, CloseResult, Connect, EndSession, Execute, Explain, Fetch,
+    Graph, Import, Objects, Schemas, Source, Structure,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-const PROTOCOL_VERSION: u32 = 10;
+const PROTOCOL_VERSION: u32 = 11;
 
 pub type State = Arc<Mutex<Option<Arc<Session>>>>;
 
@@ -33,6 +33,8 @@ pub async fn handle(
         "definition" => definition(&state, params).await,
         "graph" => graph(&state, params).await,
         "execute" => execute(&state, params).await,
+        "fetch" => fetch(&state, params).await,
+        "close_result" => close_result(&state, params).await,
         "explain" => explain(&state, params).await,
         "import" => import(&state, params).await,
         "cancel" => cancel(&state, params).await,
@@ -67,6 +69,7 @@ fn describe() -> Value {
                     "browse",
                     "sort",
                     "execute",
+                    "fetch",
                     "cancel",
                     "sessions",
                     "apply",
@@ -97,6 +100,7 @@ fn describe() -> Value {
                     "browse",
                     "sort",
                     "execute",
+                    "fetch",
                     "cancel",
                     "sessions",
                     "apply",
@@ -126,6 +130,7 @@ fn describe() -> Value {
                     "browse",
                     "sort",
                     "execute",
+                    "fetch",
                     "cancel",
                     "sessions",
                     "apply",
@@ -155,6 +160,7 @@ fn describe() -> Value {
                     "browse",
                     "sort",
                     "execute",
+                    "fetch",
                     "cancel",
                     "sessions",
                     "apply",
@@ -184,6 +190,7 @@ fn describe() -> Value {
                     "browse",
                     "sort",
                     "execute",
+                    "fetch",
                     "cancel",
                     "apply",
                     "structure",
@@ -315,6 +322,7 @@ fn describe() -> Value {
                     "browse",
                     "sort",
                     "execute",
+                    "fetch",
                     "cancel",
                     "sessions",
                     "structure",
@@ -340,6 +348,7 @@ fn describe() -> Value {
                     "browse",
                     "sort",
                     "execute",
+                    "fetch",
                     "cancel",
                     "sessions",
                     "apply",
@@ -370,6 +379,7 @@ fn describe() -> Value {
                     "browse",
                     "sort",
                     "execute",
+                    "fetch",
                     "cancel",
                     "apply",
                     "structure",
@@ -436,6 +446,7 @@ fn describe() -> Value {
                 "features": [
                     "browse",
                     "execute",
+                    "fetch",
                     "cancel",
                     "apply",
                     "structure",
@@ -522,6 +533,21 @@ async fn execute(state: &State, params: Option<Value>) -> Result<Value, Error> {
     let params: Execute = params::parse(params)?;
 
     Ok(serde_json::to_value(session.execute(params).await?)?)
+}
+
+async fn fetch(state: &State, params: Option<Value>) -> Result<Value, Error> {
+    let session: Arc<Session> = current(state).await?;
+    let params: Fetch = params::parse(params)?;
+
+    Ok(serde_json::to_value(session.fetch(params).await?)?)
+}
+
+async fn close_result(state: &State, params: Option<Value>) -> Result<Value, Error> {
+    let session: Arc<Session> = current(state).await?;
+    let params: CloseResult = params::parse(params)?;
+    session.close_result(params).await;
+
+    Ok(json!({}))
 }
 
 async fn explain(state: &State, params: Option<Value>) -> Result<Value, Error> {

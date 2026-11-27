@@ -11,9 +11,10 @@ use crate::engines::graph::Diagram;
 use crate::engines::import::{ENDED, Imported, Transactions};
 use crate::engines::plan::Explanation;
 use crate::engines::queries::{CANCELLED, Queries};
+use crate::engines::results::{CLOSED, Rest, Results};
 use crate::engines::structure::{Altered, Definition, replacing};
 use crate::engines::{
-    Applied, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, Reference,
+    Applied, Batch, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, Reference,
     TlsMode, Total, hex, keyword, offset, order_by, required, tls_mode, unhex, unrenderable,
     where_clause,
 };
@@ -26,9 +27,9 @@ use mysql_async::prelude::Queryable;
 use mysql_async::{
     Conn, DriverError, IoError, Opts, OptsBuilder, QueryResult, Row, Statement, TextProtocol, Value,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::pin::{Pin, pin};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 use tokio::sync::{Mutex, MutexGuard};
 
@@ -57,6 +58,10 @@ const NUMERIC_TYPES: [&str; 13] = [
     "year",
 ];
 const READ_ONLY_SQL: &str = "SET SESSION TRANSACTION READ ONLY";
+
+// The server drops a client that stops reading for net_write_timeout, 60 seconds by default.
+const STRETCH_SQL: &str =
+    "SET SESSION net_write_timeout = CAST(GREATEST(@@SESSION.net_write_timeout, 630) AS UNSIGNED)";
 const SYSTEM_DATABASES: [&str; 4] = ["information_schema", "mysql", "performance_schema", "sys"];
 
 const VERSION_SQL: &str = "SELECT VERSION(), DATABASE()";
@@ -116,11 +121,27 @@ pub struct Session {
     pub opts: Opts,
     pub queries: Queries<u32>,
     pub read_only: bool,
+    pub results: Arc<Results<Tail>>,
+    pub stretched: std::sync::Mutex<HashSet<u32>>,
     pub version: (u16, u16, u16),
 }
 
 pub struct Link {
     pub conn: Mutex<Conn>,
+}
+
+pub struct Tail {
+    columns: Vec<Column>,
+    id: u32,
+    in_block: bool,
+    link: Arc<Link>,
+    next: Option<Vec<Option<String>>>,
+    opts: Opts,
+}
+
+struct Unread {
+    in_block: bool,
+    next: Vec<Option<String>>,
 }
 
 struct Relation {
@@ -202,6 +223,8 @@ impl Session {
             opts,
             queries: Queries::default(),
             read_only: params.read_only,
+            results: Arc::default(),
+            stretched: std::sync::Mutex::default(),
             version: parse_version(number),
         };
 
@@ -473,9 +496,28 @@ impl Session {
         };
 
         let mut conn: MutexGuard<'_, Conn> = link.conn.lock().await;
-        let outcome: Result<Outcome, Error> = match self.run(&mut conn, &params).await {
+        let keep: bool = params.keep && params.session.is_some();
+        if keep {
+            self.stretch(&mut conn).await;
+        }
+        let outcome: Result<Outcome, Error> = match self.run(&mut conn, &params, keep).await {
             Ok(_) if self.queries.cancelled(&params.query_id) => Err(CANCELLED.into()),
-            outcome => outcome,
+            Ok((outcome, Some(unread))) => {
+                let tail: Tail = Tail {
+                    columns: outcome.columns.iter().map(plain).collect(),
+                    id: conn.id(),
+                    in_block: unread.in_block,
+                    link: Arc::clone(&link),
+                    next: Some(unread.next),
+                    opts: self.opts.clone(),
+                };
+                self.results
+                    .keep(&params.query_id, params.session.as_deref(), tail);
+
+                Ok(outcome)
+            }
+            Ok((outcome, None)) => Ok(outcome),
+            Err(err) => Err(err),
         };
 
         self.queries.finish(&params.query_id, outcome)
@@ -538,7 +580,7 @@ impl Session {
             Some(id) => id,
             None => return Ok(()),
         };
-        self.kill(id).await?;
+        kill(&self.opts, id).await?;
         log::info!("Cancelled query {}", query_id);
 
         Ok(())
@@ -653,7 +695,34 @@ impl Session {
             .collect())
     }
 
-    async fn run(&self, conn: &mut Conn, params: &Execute) -> Result<Outcome, Error> {
+    async fn stretch(&self, conn: &mut Conn) {
+        let id: u32 = conn.id();
+        let stretched: bool = self
+            .stretched
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&id);
+        if stretched {
+            return;
+        }
+
+        match conn.query_drop(STRETCH_SQL).await {
+            Ok(()) => {
+                self.stretched
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(id);
+            }
+            Err(err) => log::warn!("Could not raise net_write_timeout: {}", err),
+        }
+    }
+
+    async fn run(
+        &self,
+        conn: &mut Conn,
+        params: &Execute,
+        keep: bool,
+    ) -> Result<(Outcome, Option<Unread>), Error> {
         let id: u32 = conn.id();
         self.queries.start(&params.query_id, id)?;
         let limit: usize = params.limit as usize;
@@ -667,7 +736,7 @@ impl Session {
         let mut columns: Option<Vec<Column>> = None;
         let mut rows: Vec<Vec<Option<String>>> = Vec::new();
         let mut affected: Option<u64> = None;
-        let mut truncated: bool = false;
+        let mut next: Option<Vec<Option<String>>> = None;
         loop {
             let described: Vec<Column> = result.columns_ref().iter().map(describe).collect();
             if described.is_empty() {
@@ -681,27 +750,38 @@ impl Session {
             }
 
             while let Some(row) = result.next().await.map_err(statement_error)? {
+                let cells: Vec<Option<String>> =
+                    cells(&row, columns.as_deref().unwrap_or_default());
                 if rows.len() == limit {
-                    truncated = true;
+                    next = Some(cells);
 
                     break;
                 }
-                rows.push(cells(&row, columns.as_deref().unwrap_or_default()));
+                rows.push(cells);
             }
-            if truncated || result.is_empty() {
+            if next.is_some() || result.is_empty() {
                 break;
             }
         }
-        if truncated {
-            self.stop(result, id, in_block).await;
-        }
 
-        Ok(Outcome {
+        let truncated: bool = next.is_some();
+        let unread: Option<Unread> = match next {
+            Some(next) if keep => Some(Unread { in_block, next }),
+            Some(_) => {
+                stop(&self.opts, result, id, in_block).await;
+
+                None
+            }
+            None => None,
+        };
+        let outcome: Outcome = Outcome {
             affected,
             columns: columns.unwrap_or_default(),
             rows,
             truncated,
-        })
+        };
+
+        Ok((outcome, unread))
     }
 
     async fn transaction(&self, id: &str, params: &Import) -> Result<Option<Arc<Link>>, Error> {
@@ -725,38 +805,6 @@ impl Session {
         log::info!("Opened import transaction {}", id);
 
         Ok(Some(link))
-    }
-
-    async fn stop(&self, result: QueryResult<'_, 'static, TextProtocol>, id: u32, in_block: bool) {
-        let mut drain: Pin<&mut _> = pin!(result.drop_result());
-        if !in_block {
-            if tokio::time::timeout(DRAIN_GRACE, drain.as_mut())
-                .await
-                .is_ok()
-            {
-                return;
-            }
-            match self.kill(id).await {
-                Ok(()) => log::debug!("Cancelled the rest of a truncated result"),
-                Err(err) => log::warn!("Could not cancel the rest of a truncated result: {}", err),
-            }
-        }
-
-        if let Err(err) = drain.await {
-            log::debug!("Discarded the rest of a truncated result: {}", err);
-        }
-    }
-
-    async fn kill(&self, id: u32) -> Result<(), Error> {
-        let mut conn: Conn = open(&self.opts, None).await.map_err(db_error)?;
-        conn.query_drop(format!("KILL QUERY {}", id))
-            .await
-            .map_err(db_error)?;
-        if let Err(err) = conn.disconnect().await {
-            log::debug!("Could not close the cancelling connection: {}", err);
-        }
-
-        Ok(())
     }
 
     async fn link(&self, database: &str, session: Option<&str>) -> Result<Arc<Link>, Error> {
@@ -783,6 +831,75 @@ impl Session {
 
         Ok(link)
     }
+}
+
+impl Rest for Tail {
+    async fn fetch(&mut self, limit: usize) -> Result<Batch, Error> {
+        let mut conn: MutexGuard<'_, Conn> = self.link.conn.lock().await;
+        let mut result: QueryResult<'_, 'static, TextProtocol> = QueryResult::new(&mut *conn);
+        if result.is_empty() {
+            return Err(CLOSED.into());
+        }
+
+        let mut rows: Vec<Vec<Option<String>>> = self.next.take().into_iter().collect();
+        while let Some(row) = result.next().await.map_err(statement_error)? {
+            let cells: Vec<Option<String>> = cells(&row, &self.columns);
+            if rows.len() == limit {
+                self.next = Some(cells);
+
+                break;
+            }
+            rows.push(cells);
+        }
+
+        Ok(Batch {
+            more: self.next.is_some(),
+            rows,
+        })
+    }
+
+    async fn release(self) {
+        let mut conn: MutexGuard<'_, Conn> = self.link.conn.lock().await;
+        let result: QueryResult<'_, 'static, TextProtocol> = QueryResult::new(&mut *conn);
+        stop(&self.opts, result, self.id, self.in_block).await;
+    }
+}
+
+async fn stop(
+    opts: &Opts,
+    result: QueryResult<'_, 'static, TextProtocol>,
+    id: u32,
+    in_block: bool,
+) {
+    let mut drain: Pin<&mut _> = pin!(result.drop_result());
+    if !in_block {
+        if tokio::time::timeout(DRAIN_GRACE, drain.as_mut())
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        match kill(opts, id).await {
+            Ok(()) => log::debug!("Cancelled the rest of a truncated result"),
+            Err(err) => log::warn!("Could not cancel the rest of a truncated result: {}", err),
+        }
+    }
+
+    if let Err(err) = drain.await {
+        log::debug!("Discarded the rest of a truncated result: {}", err);
+    }
+}
+
+async fn kill(opts: &Opts, id: u32) -> Result<(), Error> {
+    let mut conn: Conn = open(opts, None).await.map_err(db_error)?;
+    conn.query_drop(format!("KILL QUERY {}", id))
+        .await
+        .map_err(db_error)?;
+    if let Err(err) = conn.disconnect().await {
+        log::debug!("Could not close the cancelling connection: {}", err);
+    }
+
+    Ok(())
 }
 
 async fn open(opts: &Opts, database: Option<&str>) -> Result<Conn, mysql_async::Error> {
@@ -975,6 +1092,15 @@ pub fn kind(data_type: &str, column_type: &str) -> &'static str {
         | "vector" | "geometry" | "point" | "linestring" | "polygon" | "multipoint"
         | "multilinestring" | "multipolygon" | "geometrycollection" | "geomcollection" => "bytes",
         _ => "other",
+    }
+}
+
+fn plain(column: &Column) -> Column {
+    Column {
+        editing: None,
+        kind: column.kind.clone(),
+        name: column.name.clone(),
+        r#type: column.r#type.clone(),
     }
 }
 

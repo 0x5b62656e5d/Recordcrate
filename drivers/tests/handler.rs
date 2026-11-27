@@ -12,7 +12,7 @@ async fn call(method: &str) -> Value {
 async fn ping() {
     let result: Value = call("ping").await;
     assert_eq!(result["name"], "recordcrate-drivers");
-    assert_eq!(result["protocol"], 10);
+    assert_eq!(result["protocol"], 11);
 }
 
 #[tokio::test]
@@ -43,6 +43,7 @@ async fn describe() {
                         "browse",
                         "sort",
                         "execute",
+                        "fetch",
                         "cancel",
                         "sessions",
                         "apply",
@@ -72,6 +73,7 @@ async fn describe() {
                         "browse",
                         "sort",
                         "execute",
+                        "fetch",
                         "cancel",
                         "sessions",
                         "apply",
@@ -100,6 +102,7 @@ async fn describe() {
                         "browse",
                         "sort",
                         "execute",
+                        "fetch",
                         "cancel",
                         "sessions",
                         "apply",
@@ -128,6 +131,7 @@ async fn describe() {
                         "browse",
                         "sort",
                         "execute",
+                        "fetch",
                         "cancel",
                         "sessions",
                         "apply",
@@ -156,6 +160,7 @@ async fn describe() {
                         "browse",
                         "sort",
                         "execute",
+                        "fetch",
                         "cancel",
                         "apply",
                         "structure",
@@ -269,6 +274,7 @@ async fn describe() {
                         "browse",
                         "sort",
                         "execute",
+                        "fetch",
                         "cancel",
                         "sessions",
                         "structure",
@@ -293,6 +299,7 @@ async fn describe() {
                         "browse",
                         "sort",
                         "execute",
+                        "fetch",
                         "cancel",
                         "sessions",
                         "apply",
@@ -322,6 +329,7 @@ async fn describe() {
                         "browse",
                         "sort",
                         "execute",
+                        "fetch",
                         "cancel",
                         "apply",
                         "structure",
@@ -352,6 +360,7 @@ async fn describe() {
                     "features": [
                         "browse",
                         "execute",
+                        "fetch",
                         "cancel",
                         "apply",
                         "structure",

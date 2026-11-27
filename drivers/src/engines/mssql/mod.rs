@@ -13,6 +13,7 @@ use crate::engines::graph::Diagram;
 use crate::engines::import::{ENDED, Imported, Transactions};
 use crate::engines::plan::Explanation;
 use crate::engines::queries::Queries;
+use crate::engines::results::Results;
 use crate::engines::structure::{Altered, Definition, Token, closing, tokens};
 use crate::engines::{
     Applied, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, Reference,
@@ -32,6 +33,7 @@ use tiberius::{
 };
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, MutexGuard, Notify};
+use tokio::task::JoinHandle;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 const APPLICATION_NAME: &str = "Recordcrate";
@@ -153,6 +155,7 @@ pub struct Session {
     pub links: Mutex<HashMap<Key, Arc<Link>>>,
     pub queries: Queries<Arc<Notify>>,
     pub read_only: bool,
+    pub results: Arc<Results<execute::Tail>>,
     pub settings: Settings,
 }
 
@@ -218,6 +221,7 @@ impl Session {
             links: Mutex::new(HashMap::from([((database.clone(), None), Arc::new(link))])),
             queries: Queries::default(),
             read_only: params.read_only,
+            results: Arc::default(),
             settings,
         };
 
@@ -403,6 +407,9 @@ impl Session {
             Ok(link) => link,
             Err(err) => return self.queries.finish(&params.query_id, Err(err)),
         };
+        if params.keep && params.session.is_some() {
+            return self.keep(params, link).await;
+        }
 
         let mut client: MutexGuard<'_, Connection> = link.client.lock().await;
         let notify: Arc<Notify> = Arc::new(Notify::new());
@@ -415,9 +422,59 @@ impl Session {
             statement: &params.statement,
         };
         let outcome: Result<Outcome, Error> =
-            execute::run(&link, &mut client, &request, &notify, self.read_only).await;
+            execute::run(&link, &mut client, &request, &notify, self.read_only, None).await;
         let outcome: Result<Outcome, Error> = link.settle(outcome);
         drop(client);
+        if link.broken.load(Ordering::SeqCst) {
+            self.forget(&link).await;
+        }
+
+        self.queries.finish(&params.query_id, outcome)
+    }
+
+    async fn keep(&self, params: Execute, link: Arc<Link>) -> Result<Outcome, Error> {
+        let notify: Arc<Notify> = Arc::new(Notify::new());
+        if let Err(err) = self.queries.start(&params.query_id, Arc::clone(&notify)) {
+            return self.queries.finish(&params.query_id, Err(err));
+        }
+
+        // The stream borrows the connection, so it lives in a task that answers fetches.
+        let (mut pager, asks, answered) = execute::pager();
+        let running: Arc<Link> = Arc::clone(&link);
+        let statement: String = params.statement.clone();
+        let limit: usize = params.limit as usize;
+        let read_only: bool = self.read_only;
+        let task: JoinHandle<()> = tokio::spawn(async move {
+            let mut client: MutexGuard<'_, Connection> = running.client.lock().await;
+            let request: execute::Request<'_> = execute::Request {
+                limit,
+                plans: false,
+                statement: &statement,
+            };
+            let outcome: Result<Outcome, Error> = execute::run(
+                &running,
+                &mut client,
+                &request,
+                &notify,
+                read_only,
+                Some(&mut pager),
+            )
+            .await;
+            pager.settle(running.settle(outcome));
+        });
+
+        let outcome: Result<Outcome, Error> = match answered.await {
+            Ok(Ok((outcome, true))) => {
+                let tail: execute::Tail = execute::Tail { asks, task };
+                self.results
+                    .keep(&params.query_id, params.session.as_deref(), tail);
+
+                Ok(outcome)
+            }
+            Ok(Ok((outcome, false))) => Ok(outcome),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err("The connection closed before the statement answered".into()),
+        };
         if link.broken.load(Ordering::SeqCst) {
             self.forget(&link).await;
         }

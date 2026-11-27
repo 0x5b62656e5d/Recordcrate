@@ -10,6 +10,7 @@ use crate::Error;
 use crate::engines::import::Imported;
 use crate::engines::plan::Explanation;
 use crate::engines::queries::{CANCELLED, Queries};
+use crate::engines::results::Results;
 use crate::engines::structure::{Altered, Definition};
 use crate::engines::{
     Applied, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, TlsMode, Total,
@@ -68,6 +69,7 @@ pub struct Session {
     pub database: String,
     pub queries: Queries<Arc<Notify>>,
     pub read_only: bool,
+    pub results: Arc<Results<execute::Tail>>,
     pub transactions: bool,
 }
 
@@ -123,6 +125,7 @@ impl Session {
             database: database.clone(),
             queries: Queries::default(),
             read_only: params.read_only,
+            results: Arc::default(),
             transactions,
         };
 
@@ -283,13 +286,14 @@ impl Session {
         }
 
         let comment: String = format!("{}{}", COMMENT_PREFIX, params.query_id);
-        let outcome: Result<Outcome, Error> = tokio::select! {
+        let outcome: Result<(Outcome, Option<execute::Tail>), Error> = tokio::select! {
             outcome = execute::run(
                 &self.client,
                 &params.database,
                 &statement,
                 params.limit as usize,
                 &comment,
+                params.keep,
             ) => outcome.map_err(clean),
             _ = notify.notified() => {
                 self.kill(&comment).await;
@@ -297,6 +301,14 @@ impl Session {
                 Err(CANCELLED.into())
             }
         };
+        let outcome: Result<Outcome, Error> = outcome.map(|(outcome, tail)| {
+            if let Some(tail) = tail {
+                self.results
+                    .keep(&params.query_id, params.session.as_deref(), tail);
+            }
+
+            outcome
+        });
 
         self.queries.finish(&params.query_id, outcome)
     }

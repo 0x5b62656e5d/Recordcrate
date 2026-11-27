@@ -19,6 +19,7 @@ pub struct Reader {
     done: bool,
     failed: Option<String>,
     matches: bool,
+    read: usize,
     response: Response,
 }
 
@@ -50,6 +51,7 @@ impl Reader {
             done: false,
             failed: None,
             matches,
+            read: 0,
             response,
         }
     }
@@ -98,17 +100,28 @@ impl Reader {
 
     async fn line(&mut self) -> Result<Option<Vec<u8>>, Error> {
         loop {
-            let end: Option<usize> = self.buffer.iter().position(|byte| *byte == b'\n');
+            // Lines are read from an offset, so a large chunk isn't shifted once per row.
+            let end: Option<usize> = self.buffer[self.read..]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map(|end| self.read + end);
             let mut line: Vec<u8> = match (end, self.done) {
-                (Some(end), _) => self.buffer.drain(..=end).collect(),
-                (None, true) if self.buffer.is_empty() => {
+                (Some(end), _) => {
+                    let line: Vec<u8> = self.buffer[self.read..=end].to_vec();
+                    self.read = end + 1;
+
+                    line
+                }
+                (None, true) if self.read == self.buffer.len() => {
                     return match self.failed.take() {
                         Some(failed) => Err(failed.into()),
                         None => Ok(None),
                     };
                 }
-                (None, true) => std::mem::take(&mut self.buffer),
+                (None, true) => self.unread(),
                 (None, false) => {
+                    self.buffer.drain(..self.read);
+                    self.read = 0;
                     self.fill().await;
 
                     continue;
@@ -151,11 +164,19 @@ impl Reader {
     }
 
     async fn rest(&mut self) -> String {
-        while !self.done && self.buffer.len() < MAX_ERROR_BYTES {
+        while !self.done && self.buffer.len() - self.read < MAX_ERROR_BYTES {
             self.fill().await;
         }
 
-        String::from_utf8_lossy(&std::mem::take(&mut self.buffer)).into_owned()
+        String::from_utf8_lossy(&self.unread()).into_owned()
+    }
+
+    fn unread(&mut self) -> Vec<u8> {
+        let rest: Vec<u8> = self.buffer.split_off(self.read);
+        self.buffer.clear();
+        self.read = 0;
+
+        rest
     }
 
     async fn framed(&mut self) -> Error {

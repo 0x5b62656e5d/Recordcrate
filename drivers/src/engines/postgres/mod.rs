@@ -12,10 +12,11 @@ use crate::engines::graph::Diagram;
 use crate::engines::import::{ENDED, Imported, Transactions};
 use crate::engines::plan::Explanation;
 use crate::engines::queries::Queries;
+use crate::engines::results::{Rest, Results};
 use crate::engines::structure::{Altered, Definition};
 use crate::engines::{
-    Applied, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, Reference, Total,
-    keyword, offset, order_by, quote, required, string_literal, tls_mode, where_clause,
+    Applied, Batch, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, Reference,
+    Total, keyword, offset, order_by, quote, required, string_literal, tls_mode, where_clause,
 };
 use crate::params::{
     Alter, Apply, Browse, Connect, Execute, Explain, Finish, Graph, Import, Objects, Source,
@@ -24,7 +25,7 @@ use crate::params::{
 use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::error::Error as _;
-use std::pin::{Pin, pin};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, MutexGuard};
@@ -153,6 +154,7 @@ pub struct Session {
     pub links: Mutex<HashMap<Key, Arc<Link>>>,
     pub queries: Queries<CancelToken>,
     pub read_only: bool,
+    pub results: Arc<Results<Tail>>,
 }
 
 pub struct Link {
@@ -160,9 +162,24 @@ pub struct Link {
     pub turn: Mutex<()>,
 }
 
+pub struct Tail {
+    columns: Vec<Column>,
+    connector: tls::Connector,
+    in_block: bool,
+    link: Arc<Link>,
+    next: Option<Vec<Option<String>>>,
+    stream: Pin<Box<SimpleQueryStream>>,
+}
+
 struct Described {
     columns: Vec<Column>,
     in_block: bool,
+}
+
+struct Unread {
+    in_block: bool,
+    next: Vec<Option<String>>,
+    stream: Pin<Box<SimpleQueryStream>>,
 }
 
 impl Flavor {
@@ -243,6 +260,7 @@ impl Session {
             links: Mutex::new(links),
             queries: Queries::default(),
             read_only: params.read_only,
+            results: Arc::default(),
         };
 
         Ok((
@@ -511,7 +529,24 @@ impl Session {
         };
 
         let _turn: MutexGuard<'_, ()> = link.turn.lock().await;
-        let outcome: Result<Outcome, Error> = self.run(&link.client, &params).await;
+        let outcome: Result<Outcome, Error> = match self.run(&link.client, &params).await {
+            Ok((outcome, Some(unread))) => {
+                let tail: Tail = Tail {
+                    columns: outcome.columns.iter().map(plain).collect(),
+                    connector: self.connector.clone(),
+                    in_block: unread.in_block,
+                    link: Arc::clone(&link),
+                    next: Some(unread.next),
+                    stream: unread.stream,
+                };
+                self.results
+                    .keep(&params.query_id, params.session.as_deref(), tail);
+
+                Ok(outcome)
+            }
+            Ok((outcome, None)) => Ok(outcome),
+            Err(err) => Err(err),
+        };
 
         self.queries.finish(&params.query_id, outcome)
     }
@@ -587,7 +622,11 @@ impl Session {
         );
     }
 
-    async fn run(&self, client: &Client, params: &Execute) -> Result<Outcome, Error> {
+    async fn run(
+        &self,
+        client: &Client,
+        params: &Execute,
+    ) -> Result<(Outcome, Option<Unread>), Error> {
         if copies_to_client(&params.statement) {
             return Err("COPY to or from the client isn't supported".into());
         }
@@ -605,7 +644,7 @@ impl Session {
             .start(&params.query_id, client.cancel_token())?;
 
         let failure: tokio_postgres::Error = match self.stream(client, params, &described).await {
-            Ok(outcome) => return Ok(outcome),
+            Ok(streamed) => return Ok(streamed),
             Err(err) if err.code() == Some(&SqlState::IN_FAILED_SQL_TRANSACTION) => {
                 match prepared {
                     Err(prepared) => prepared,
@@ -672,14 +711,19 @@ impl Session {
         client: &Client,
         params: &Execute,
         described: &Option<Described>,
-    ) -> Result<Outcome, tokio_postgres::Error> {
+    ) -> Result<(Outcome, Option<Unread>), tokio_postgres::Error> {
         let limit: usize = params.limit as usize;
+        let keep: bool = params.keep && params.session.is_some();
         let counted: bool = COUNTED_COMMANDS.contains(&keyword(&params.statement).as_str());
-        let mut stream: Pin<&mut SimpleQueryStream> =
-            pin!(client.simple_query_raw(&params.statement).await?);
+        let in_block: bool = described
+            .as_ref()
+            .is_some_and(|described| described.in_block);
+        let mut stream: Pin<Box<SimpleQueryStream>> =
+            Box::pin(client.simple_query_raw(&params.statement).await?);
         let mut columns: Option<Vec<Column>> = None;
         let mut rows: Vec<Vec<Option<String>>> = Vec::new();
         let mut affected: Option<u64> = None;
+        let mut unread: Option<Unread> = None;
         let mut truncated: bool = false;
 
         while let Some(message) = stream.next().await {
@@ -690,16 +734,26 @@ impl Session {
                     affected = None;
                 }
                 SimpleQueryMessage::Row(row) => {
-                    if rows.len() == limit {
-                        truncated = true;
-                        let in_block: bool = described
-                            .as_ref()
-                            .is_some_and(|described| described.in_block);
-                        self.stop(client, stream.as_mut(), in_block).await;
+                    let cells: Vec<Option<String>> =
+                        cells(&row, columns.as_deref().unwrap_or_default());
+                    if rows.len() < limit {
+                        rows.push(cells);
 
-                        break;
+                        continue;
                     }
-                    rows.push(cells(&row, columns.as_deref().unwrap_or_default()));
+
+                    truncated = true;
+                    if keep {
+                        unread = Some(Unread {
+                            in_block,
+                            next: cells,
+                            stream,
+                        });
+                    } else {
+                        stop(client, &self.connector, stream.as_mut(), in_block).await;
+                    }
+
+                    break;
                 }
                 SimpleQueryMessage::CommandComplete(count) if counted && columns.is_none() => {
                     affected = Some(count);
@@ -708,36 +762,14 @@ impl Session {
             }
         }
 
-        Ok(Outcome {
+        let outcome: Outcome = Outcome {
             affected,
             columns: columns.unwrap_or_default(),
             rows,
             truncated,
-        })
-    }
+        };
 
-    async fn stop(&self, client: &Client, mut stream: Pin<&mut SimpleQueryStream>, in_block: bool) {
-        if in_block {
-            drain(stream).await;
-
-            return;
-        }
-        if tokio::time::timeout(DRAIN_GRACE, drain(stream.as_mut()))
-            .await
-            .is_ok()
-        {
-            return;
-        }
-
-        match client
-            .cancel_token()
-            .cancel_query(self.connector.clone())
-            .await
-        {
-            Ok(()) => log::debug!("Cancelled the rest of a truncated result"),
-            Err(err) => log::warn!("Could not cancel the rest of a truncated result: {}", err),
-        }
-        drain(stream).await;
+        Ok((outcome, unread))
     }
 
     async fn link(&self, database: &str, session: Option<&str>) -> Result<Arc<Link>, Error> {
@@ -766,6 +798,66 @@ impl Session {
 
         Ok(link)
     }
+}
+
+impl Rest for Tail {
+    async fn fetch(&mut self, limit: usize) -> Result<Batch, Error> {
+        let _turn: MutexGuard<'_, ()> = self.link.turn.lock().await;
+        let mut rows: Vec<Vec<Option<String>>> = self.next.take().into_iter().collect();
+        while let Some(message) = self.stream.next().await {
+            match message.map_err(statement_error)? {
+                SimpleQueryMessage::Row(row) if rows.len() == limit => {
+                    self.next = Some(cells(&row, &self.columns));
+
+                    break;
+                }
+                SimpleQueryMessage::Row(row) => rows.push(cells(&row, &self.columns)),
+                SimpleQueryMessage::RowDescription(_) => break,
+                _ => {}
+            }
+        }
+
+        Ok(Batch {
+            more: self.next.is_some(),
+            rows,
+        })
+    }
+
+    async fn release(mut self) {
+        let _turn: MutexGuard<'_, ()> = self.link.turn.lock().await;
+        stop(
+            &self.link.client,
+            &self.connector,
+            self.stream.as_mut(),
+            self.in_block,
+        )
+        .await;
+    }
+}
+
+async fn stop(
+    client: &Client,
+    connector: &tls::Connector,
+    mut stream: Pin<&mut SimpleQueryStream>,
+    in_block: bool,
+) {
+    if in_block {
+        drain(stream).await;
+
+        return;
+    }
+    if tokio::time::timeout(DRAIN_GRACE, drain(stream.as_mut()))
+        .await
+        .is_ok()
+    {
+        return;
+    }
+
+    match client.cancel_token().cancel_query(connector.clone()).await {
+        Ok(()) => log::debug!("Cancelled the rest of a truncated result"),
+        Err(err) => log::warn!("Could not cancel the rest of a truncated result: {}", err),
+    }
+    drain(stream).await;
 }
 
 async fn open(
@@ -1013,6 +1105,15 @@ fn typed(names: &[SimpleColumn], described: &Option<Described>) -> Vec<Column> {
     }
 }
 
+fn plain(column: &Column) -> Column {
+    Column {
+        editing: None,
+        kind: column.kind.clone(),
+        name: column.name.clone(),
+        r#type: column.r#type.clone(),
+    }
+}
+
 fn cells(row: &SimpleQueryRow, columns: &[Column]) -> Vec<Option<String>> {
     (0..row.len())
         .map(|index| {
@@ -1036,8 +1137,10 @@ fn text(row: &SimpleQueryRow, index: usize) -> &str {
 
 async fn drain(mut stream: Pin<&mut SimpleQueryStream>) {
     while let Some(message) = stream.next().await {
-        if let Err(err) = message {
-            log::debug!("Discarded the rest of a truncated result: {}", err);
+        match message {
+            Err(err) if err.is_closed() => return,
+            Err(err) => log::debug!("Discarded the rest of a truncated result: {}", err),
+            Ok(_) => {}
         }
     }
 }

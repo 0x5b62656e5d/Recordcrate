@@ -1,15 +1,18 @@
-use super::flatten;
 use super::literal::Parser;
+use super::{clean, flatten, values};
 use crate::Error;
-use crate::engines::{Column, Outcome};
+use crate::engines::results::{CLOSED, Rest};
+use crate::engines::{Batch, Column, Outcome};
 use bson::{Bson, Document, doc};
 use futures_util::TryStreamExt;
 use mongodb::action::Find;
+use mongodb::error::ErrorKind;
 use mongodb::options::UpdateModifications;
 use mongodb::results::{DatabaseSpecification, UpdateResult};
 use mongodb::{Client, Collection, Cursor, Database};
 
 const CHAINS: [&str; 3] = ["sort", "limit", "skip"];
+const CURSOR_NOT_FOUND: i32 = 43;
 const READ_COMMANDS: [&str; 18] = [
     "buildinfo",
     "collstats",
@@ -54,6 +57,12 @@ pub struct Call {
 pub struct Statement {
     pub calls: Vec<Call>,
     pub collection: Option<String>,
+}
+
+pub struct Tail {
+    cursor: Cursor<Document>,
+    names: Vec<String>,
+    next: Option<Document>,
 }
 
 pub fn parse(text: &str) -> Result<Statement, Error> {
@@ -153,6 +162,29 @@ pub async fn run(
     statement: &Statement,
     limit: usize,
     comment: &str,
+    keep: bool,
+) -> Result<(Outcome, Option<Tail>), Error> {
+    let mut tail: Option<Tail> = None;
+    let outcome: Outcome = answer(
+        client,
+        database,
+        statement,
+        limit,
+        comment,
+        keep.then_some(&mut tail),
+    )
+    .await?;
+
+    Ok((outcome, tail))
+}
+
+async fn answer(
+    client: &Client,
+    database: &str,
+    statement: &Statement,
+    limit: usize,
+    comment: &str,
+    tail: Option<&mut Option<Tail>>,
 ) -> Result<Outcome, Error> {
     let database: Database = client.database(database);
     let call: &Call = &statement.calls[0];
@@ -167,7 +199,7 @@ pub async fn run(
     let comment: Bson = Bson::String(comment.to_string());
     let collection: Collection<Document> = match &statement.collection {
         Some(name) => database.collection(name),
-        None => return run_database(client, &database, call, limit, comment).await,
+        None => return run_database(client, &database, call, limit, comment, tail).await,
     };
 
     match call.name.as_str() {
@@ -178,15 +210,19 @@ pub async fn run(
             if !projection.is_empty() {
                 find = find.projection(projection);
             }
-            let mut cap: i64 = limit as i64 + 1;
-            if call.name == "findOne" {
-                cap = 1;
-            }
+            let mut cap: Option<i64> = match (call.name.as_str(), &tail) {
+                ("findOne", _) => Some(1),
+                (_, Some(_)) => None,
+                (_, None) => Some(limit as i64 + 1),
+            };
             for link in chain {
                 arity(link, 1)?;
                 match link.name.as_str() {
                     "sort" => find = find.sort(document(link, 0)?),
-                    "limit" if number(link)? > 0 => cap = cap.min(number(link)?),
+                    "limit" if number(link)? > 0 => {
+                        let most: i64 = number(link)?;
+                        cap = Some(cap.map_or(most, |cap| cap.min(most)));
+                    }
                     "limit" => {}
                     "skip" => find = find.skip(number(link)?.max(0) as u64),
                     name => {
@@ -200,7 +236,11 @@ pub async fn run(
                 }
             }
 
-            table(find.limit(cap).await?, limit).await
+            if let Some(cap) = cap {
+                find = find.limit(cap);
+            }
+
+            table(find.await?, limit, tail).await
         }
         "aggregate" => {
             arity(call, 1)?;
@@ -209,6 +249,7 @@ pub async fn run(
             table(
                 collection.aggregate(pipeline).comment(comment).await?,
                 limit,
+                tail,
             )
             .await
         }
@@ -357,6 +398,7 @@ async fn run_database(
     call: &Call,
     limit: usize,
     comment: Bson,
+    tail: Option<&mut Option<Tail>>,
 ) -> Result<Outcome, Error> {
     match call.name.as_str() {
         "getCollectionNames" => {
@@ -399,7 +441,12 @@ async fn run_database(
             arity(call, 1)?;
             let pipeline: Vec<Document> = stages(call)?;
 
-            table(database.aggregate(pipeline).comment(comment).await?, limit).await
+            table(
+                database.aggregate(pipeline).comment(comment).await?,
+                limit,
+                tail,
+            )
+            .await
         }
         _ => Err(UNSUPPORTED.into()),
     }
@@ -433,16 +480,76 @@ pub async fn create_index(
     Ok(name)
 }
 
-async fn table(mut cursor: Cursor<Document>, limit: usize) -> Result<Outcome, Error> {
+async fn table(
+    mut cursor: Cursor<Document>,
+    limit: usize,
+    tail: Option<&mut Option<Tail>>,
+) -> Result<Outcome, Error> {
     let mut documents: Vec<Document> = Vec::new();
     while let Some(document) = cursor.try_next().await? {
         if documents.len() == limit {
-            return Ok(rows(&documents, true));
+            let outcome: Outcome = rows(&documents, true);
+            if let Some(tail) = tail {
+                *tail = Some(Tail {
+                    cursor,
+                    names: outcome
+                        .columns
+                        .iter()
+                        .map(|column| column.name.clone())
+                        .collect(),
+                    next: Some(document),
+                });
+            }
+
+            return Ok(outcome);
         }
         documents.push(document);
     }
 
     Ok(rows(&documents, false))
+}
+
+impl Rest for Tail {
+    async fn fetch(&mut self, limit: usize) -> Result<Batch, Error> {
+        let mut documents: Vec<Document> = self.next.take().into_iter().collect();
+        loop {
+            let document: Document = match self.cursor.try_next().await {
+                Ok(Some(document)) => document,
+                Ok(None) => break,
+                Err(err) => return Err(closed(err)),
+            };
+            if documents.len() == limit {
+                self.next = Some(document);
+
+                break;
+            }
+            documents.push(document);
+        }
+
+        let rows: Vec<Vec<Option<String>>> = documents
+            .iter()
+            .map(|document| {
+                self.names
+                    .iter()
+                    .map(|name| document.get(name).and_then(values::cell))
+                    .collect()
+            })
+            .collect();
+
+        Ok(Batch {
+            more: self.next.is_some(),
+            rows,
+        })
+    }
+
+    async fn release(self) {}
+}
+
+fn closed(err: mongodb::error::Error) -> Error {
+    match err.kind.as_ref() {
+        ErrorKind::Command(command) if command.code == CURSOR_NOT_FOUND => CLOSED.into(),
+        _ => clean(err.into()),
+    }
 }
 
 fn rows(documents: &[Document], truncated: bool) -> Outcome {

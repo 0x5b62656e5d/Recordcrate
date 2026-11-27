@@ -409,7 +409,7 @@ async fn execute_statements() {
         .unwrap();
     assert_eq!(
         created,
-        json!({ "columns": [], "rows": [], "affected": null, "truncated": false })
+        json!({ "columns": [], "rows": [], "affected": null, "truncated": false, "more": false })
     );
 
     let cases: [(&str, Value); 4] = [
@@ -2200,4 +2200,206 @@ async fn definitions_and_copies() {
     assert_eq!(err, "This connection is read-only");
     let preview: Value = alter(&read_only, "moved", copy, true).await.unwrap();
     assert_eq!(preview["statements"].as_array().unwrap().len(), 4);
+}
+
+const CLOSED: &str = "This result is closed. Run the statement again.";
+
+fn series(last: u32) -> String {
+    format!(
+        "WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < {last}) \
+         SELECT n, 'row ' || n AS label FROM s"
+    )
+}
+
+async fn kept(
+    state: &State,
+    session: &str,
+    query_id: &str,
+    statement: &str,
+    limit: u32,
+) -> Result<Value, String> {
+    call(
+        state,
+        "execute",
+        json!({
+            "database": "main",
+            "session": session,
+            "query_id": query_id,
+            "statement": statement,
+            "limit": limit,
+            "keep": true,
+        }),
+    )
+    .await
+}
+
+async fn fetch(state: &State, query_id: &str, limit: u32) -> Result<Value, String> {
+    call(
+        state,
+        "fetch",
+        json!({ "query_id": query_id, "limit": limit }),
+    )
+    .await
+}
+
+fn numbers(result: &Value) -> Vec<u32> {
+    result["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|row| row[0].as_str().expect("number").parse().expect("integer"))
+        .collect()
+}
+
+#[tokio::test]
+async fn fetch_pages() {
+    let scratch: Scratch = scratch();
+    let state: State = connected(&scratch).await;
+
+    let first: Value = kept(&state, "a", "pages", &series(2500), 1000)
+        .await
+        .unwrap();
+    assert_eq!(first["more"], true);
+    assert_eq!(first["truncated"], true);
+    assert_eq!(first["columns"][0]["name"], "n");
+    assert_eq!(numbers(&first), (1..=1000).collect::<Vec<u32>>());
+    let second: Value = fetch(&state, "pages", 1000).await.unwrap();
+    assert_eq!(second["more"], true);
+    assert_eq!(numbers(&second), (1001..=2000).collect::<Vec<u32>>());
+    let last: Value = fetch(&state, "pages", 1000).await.unwrap();
+    assert_eq!(last["more"], false);
+    assert_eq!(numbers(&last), (2001..=2500).collect::<Vec<u32>>());
+    assert_eq!(last["rows"][499], json!(["2500", "row 2500"]));
+    assert_eq!(fetch(&state, "pages", 1000).await.unwrap_err(), CLOSED);
+
+    let exact: Value = kept(&state, "a", "exact", &series(1000), 1000)
+        .await
+        .unwrap();
+    assert_eq!(exact["more"], false);
+    assert_eq!(exact["truncated"], false);
+    assert_eq!(fetch(&state, "exact", 10).await.unwrap_err(), CLOSED);
+
+    let unkept: Value = execute(&state, "unkept", &series(2500), 1000)
+        .await
+        .unwrap();
+    assert_eq!(unkept["more"], false);
+    assert_eq!(unkept["truncated"], true);
+
+    let small: Value = kept(&state, "a", "small", &series(2500), 7).await.unwrap();
+    assert_eq!(small["more"], true);
+    let page: Value = fetch(&state, "small", 3).await.unwrap();
+    assert_eq!(numbers(&page), vec![8, 9, 10]);
+    let rest: Value = fetch(&state, "small", 100_000).await.unwrap();
+    assert_eq!(rest["more"], false);
+    assert_eq!(numbers(&rest), (11..=2500).collect::<Vec<u32>>());
+
+    let limited: Value = execute(&state, "limited", &series(100_001), 100_000)
+        .await
+        .unwrap();
+    assert_eq!(limited["rows"].as_array().unwrap().len(), 100_000);
+    assert_eq!(limited["rows"][99_999], json!(["100000", "row 100000"]));
+    assert_eq!(limited["truncated"], true);
+    let err: String = execute(&state, "over", "SELECT 1", 100_001)
+        .await
+        .unwrap_err();
+    assert_eq!(err, "limit must be between 1 and 100000");
+}
+
+#[tokio::test]
+async fn fetch_releases() {
+    let scratch: Scratch = scratch();
+    let state: State = connected(&scratch).await;
+    let rows: String = series(1_000_000);
+    let selects = |number: &'static str| {
+        let state: State = Arc::clone(&state);
+        async move {
+            let result: Value = execute(&state, &random_id(), &format!("SELECT {}", number), 10)
+                .await
+                .unwrap();
+            assert_eq!(result["rows"], json!([[number]]));
+        }
+    };
+
+    kept(&state, "a", "closing", &rows, 10).await.unwrap();
+    let closed: Value = call(&state, "close_result", json!({ "query_id": "closing" }))
+        .await
+        .unwrap();
+    assert_eq!(closed, json!({}));
+    assert_eq!(fetch(&state, "closing", 10).await.unwrap_err(), CLOSED);
+    let unknown: Value = call(&state, "close_result", json!({ "query_id": "nothing" }))
+        .await
+        .unwrap();
+    assert_eq!(unknown, json!({}));
+    selects("1").await;
+
+    kept(&state, "a", "replaced", &rows, 10).await.unwrap();
+    selects("2").await;
+    assert_eq!(fetch(&state, "replaced", 10).await.unwrap_err(), CLOSED);
+
+    kept(&state, "b", "browsed", &rows, 10).await.unwrap();
+    let page: Value = call(&state, "browse", browse("items", json!({})))
+        .await
+        .unwrap();
+    assert!(!page["rows"].as_array().unwrap().is_empty());
+    assert_eq!(fetch(&state, "browsed", 10).await.unwrap_err(), CLOSED);
+
+    kept(&state, "b", "ending", &rows, 10).await.unwrap();
+    call(&state, "end_session", json!({ "session": "b" }))
+        .await
+        .unwrap();
+    assert_eq!(fetch(&state, "ending", 10).await.unwrap_err(), CLOSED);
+    selects("3").await;
+
+    kept(&state, "b", "cancelled", &rows, 10).await.unwrap();
+    call(&state, "cancel", json!({ "query_id": "cancelled" }))
+        .await
+        .unwrap();
+    assert_eq!(fetch(&state, "cancelled", 10).await.unwrap_err(), CLOSED);
+    selects("4").await;
+}
+
+#[tokio::test]
+async fn fetch_in_transaction() {
+    let scratch: Scratch = scratch();
+    let state: State = connected(&scratch).await;
+    execute(&state, "begin", "BEGIN", 10).await.unwrap();
+    execute(
+        &state,
+        "insert",
+        "INSERT INTO items (id, name) VALUES (1000, 'pending')",
+        10,
+    )
+    .await
+    .unwrap();
+    let first: Value = kept(&state, "a", "inside", &series(200_000), 100)
+        .await
+        .unwrap();
+    assert_eq!(first["more"], true);
+    let next: Value = fetch(&state, "inside", 100).await.unwrap();
+    assert_eq!(numbers(&next), (101..=200).collect::<Vec<u32>>());
+
+    let count: Value = execute(
+        &state,
+        "count",
+        "SELECT count(*) FROM items WHERE id = 1000",
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(count["rows"], json!([["1"]]));
+    assert_eq!(fetch(&state, "inside", 100).await.unwrap_err(), CLOSED);
+    execute(&state, "rollback", "ROLLBACK", 10).await.unwrap();
+    let after: Value = execute(
+        &state,
+        "after",
+        "SELECT count(*) FROM items WHERE id = 1000",
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(after["rows"], json!([["0"]]));
+}
+
+fn random_id() -> String {
+    format!("{:016x}", RandomState::new().build_hasher().finish())
 }

@@ -9,12 +9,13 @@ use crate::engines::clickhouse::http::{FORMAT, Header, Reader};
 use crate::engines::import::Imported;
 use crate::engines::plan::Explanation;
 use crate::engines::queries::{CANCELLED, Queries};
+use crate::engines::results::{Rest, Results};
 use crate::engines::structure::{
     Altered, Definition, Field, Token, closing, parenthesized, replacing, split, tokens,
 };
 use crate::engines::{
-    Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, TlsMode, Total, keyword,
-    offset, order_by, required, tls, tls_mode, transport, unrenderable, where_clause,
+    Batch, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, TlsMode, Total,
+    keyword, offset, order_by, required, tls, tls_mode, transport, unrenderable, where_clause,
 };
 use crate::params::{Alter, Browse, Connect, Execute, Explain, Import, Objects, Source, Structure};
 use reqwest::{Client, ClientBuilder, Response, Url};
@@ -96,8 +97,20 @@ pub struct Session {
     pub password: String,
     pub queries: Queries<Arc<Notify>>,
     pub read_only: bool,
+    pub results: Arc<Results<Tail>>,
     pub sessions: Mutex<HashMap<String, Arc<Slot>>>,
     pub user: String,
+}
+
+pub struct Tail {
+    client: Client,
+    ended: bool,
+    kill: Url,
+    next: Option<Vec<Option<String>>>,
+    password: String,
+    query_id: String,
+    reader: Reader,
+    user: String,
 }
 
 pub struct Slot {
@@ -165,6 +178,7 @@ impl Session {
             password: params.password.clone().unwrap_or_default(),
             queries: Queries::default(),
             read_only: params.read_only,
+            results: Arc::default(),
             sessions: Mutex::new(HashMap::new()),
             user,
         };
@@ -419,7 +433,7 @@ impl Session {
         };
 
         let notify: Arc<Notify> = Arc::new(Notify::new());
-        let outcome: Result<Outcome, Error> =
+        let outcome: Result<(Outcome, Option<Tail>), Error> =
             match self.queries.start(&params.query_id, Arc::clone(&notify)) {
                 Ok(()) => tokio::select! {
                     outcome = self.run(&params, slot.as_deref()) => outcome,
@@ -431,6 +445,14 @@ impl Session {
                 },
                 Err(err) => Err(err),
             };
+        let outcome: Result<Outcome, Error> = outcome.map(|(outcome, tail)| {
+            if let Some(tail) = tail {
+                self.results
+                    .keep(&params.query_id, params.session.as_deref(), tail);
+            }
+
+            outcome
+        });
 
         self.queries.finish(&params.query_id, outcome)
     }
@@ -493,7 +515,11 @@ impl Session {
         }
     }
 
-    async fn run(&self, params: &Execute, slot: Option<&Slot>) -> Result<Outcome, Error> {
+    async fn run(
+        &self,
+        params: &Execute,
+        slot: Option<&Slot>,
+    ) -> Result<(Outcome, Option<Tail>), Error> {
         let mut reader: Reader = self
             .open(Request {
                 database: &params.database,
@@ -511,12 +537,14 @@ impl Session {
         let header: Header = match reader.header().await? {
             Some(header) => header,
             None => {
-                return Ok(Outcome {
+                let outcome: Outcome = Outcome {
                     affected,
                     columns: Vec::new(),
                     rows: Vec::new(),
                     truncated: false,
-                });
+                };
+
+                return Ok((outcome, None));
             }
         };
 
@@ -533,26 +561,51 @@ impl Session {
             .collect();
         let limit: usize = params.limit as usize;
         let mut rows: Vec<Vec<Option<String>>> = Vec::new();
-        let mut truncated: bool = false;
+        let mut next: Option<Vec<Option<String>>> = None;
         while let Some(row) = reader.row().await? {
             if rows.len() == limit {
-                truncated = true;
+                next = Some(row);
 
                 break;
             }
             rows.push(row);
         }
-        if truncated {
-            drop(reader);
-            self.kill(&params.query_id).await;
-        }
-
-        Ok(Outcome {
+        let truncated: bool = next.is_some();
+        let outcome: Outcome = Outcome {
             affected,
             columns,
             rows,
             truncated,
-        })
+        };
+        if !truncated {
+            return Ok((outcome, None));
+        }
+        if !params.keep {
+            drop(reader);
+            self.kill(&params.query_id).await;
+
+            return Ok((outcome, None));
+        }
+
+        let kill: Url = self.url(&Request {
+            database: &self.database,
+            parameters: &[],
+            query_id: &generated(),
+            session: None,
+            sql: "",
+        });
+        let tail: Tail = Tail {
+            client: self.client.clone(),
+            ended: false,
+            kill,
+            next,
+            password: self.password.clone(),
+            query_id: params.query_id.clone(),
+            reader,
+            user: self.user.clone(),
+        };
+
+        Ok((outcome, Some(tail)))
     }
 
     async fn kill(&self, query_id: &str) {
@@ -647,6 +700,12 @@ impl Session {
     }
 
     pub async fn open(&self, request: Request<'_>) -> Result<Reader, Error> {
+        let url: Url = self.url(&request);
+
+        post(&self.client, url, &self.user, &self.password, request.sql).await
+    }
+
+    fn url(&self, request: &Request<'_>) -> Url {
         let mut url: Url = self.endpoint.clone();
         {
             let mut pairs = url.query_pairs_mut();
@@ -669,21 +728,78 @@ impl Session {
             }
         }
 
-        let response: Response = self
-            .client
-            .post(url)
-            .header("X-ClickHouse-User", &self.user)
-            .header("X-ClickHouse-Key", &self.password)
-            .body(request.sql.to_string())
-            .send()
-            .await
-            .map_err(transport)?;
-        if !response.status().is_success() {
-            return Err(http::failure(response).await);
+        url
+    }
+}
+
+impl Rest for Tail {
+    async fn fetch(&mut self, limit: usize) -> Result<Batch, Error> {
+        let mut rows: Vec<Vec<Option<String>>> = self.next.take().into_iter().collect();
+        loop {
+            let row: Vec<Option<String>> = match self.reader.row().await? {
+                Some(row) => row,
+                None => {
+                    self.ended = true;
+
+                    break;
+                }
+            };
+            if rows.len() == limit {
+                self.next = Some(row);
+
+                break;
+            }
+            rows.push(row);
         }
 
-        Ok(Reader::new(response))
+        Ok(Batch {
+            more: self.next.is_some(),
+            rows,
+        })
     }
+
+    async fn release(self) {
+        drop(self.reader);
+        if self.ended {
+            return;
+        }
+
+        let sql: String = format!(
+            "KILL QUERY WHERE query_id = {} SYNC",
+            literal(&self.query_id)
+        );
+        let killed: Result<Vec<Vec<Option<String>>>, Error> =
+            match post(&self.client, self.kill, &self.user, &self.password, &sql).await {
+                Ok(mut reader) => reader.rows().await,
+                Err(err) => Err(err),
+            };
+        match killed {
+            Ok(_) => log::debug!("Stopped query {}", self.query_id),
+            Err(err) => log::warn!("Could not stop query {}: {}", self.query_id, err),
+        }
+    }
+}
+
+async fn post(
+    client: &Client,
+    url: Url,
+    user: &str,
+    password: &str,
+    sql: &str,
+) -> Result<Reader, Error> {
+    let response: Response = client
+        .post(url)
+        .header("X-ClickHouse-User", user)
+        .header("X-ClickHouse-Key", password)
+        .body(sql.to_string())
+        .send()
+        .await
+        .map_err(transport)?;
+    if !response.status().is_success() {
+        return Err(http::failure(response).await);
+    }
+
+    Ok(Reader::new(response))
 }
 
 pub fn endpoint(scheme: &str, host: &str, port: u16) -> Result<Url, Error> {

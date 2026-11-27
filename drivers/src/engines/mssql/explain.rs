@@ -43,8 +43,8 @@ pub async fn explain(
 
     execute(client, &format!("SET {} ON", option)).await?;
     let result: Result<Outcome, Error> = match params.analyze {
-        true => run(link, client, &request, notify, read_only).await,
-        false => outcome(link, client, &request, notify, false).await,
+        true => run(link, client, &request, notify, read_only, None).await,
+        false => outcome(link, client, &request, notify, false, None).await,
     };
     if !link.broken.load(Ordering::SeqCst)
         && let Err(err) = execute(client, &format!("SET {} OFF", option)).await

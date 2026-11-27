@@ -4,7 +4,8 @@ use aws_sdk_dynamodb::config::{Credentials, Region};
 use aws_sdk_dynamodb::primitives::Blob;
 use aws_sdk_dynamodb::types::{
     AttributeDefinition, AttributeValue, BillingMode, GlobalSecondaryIndex, KeySchemaElement,
-    KeyType, LocalSecondaryIndex, Projection, ProjectionType, ScalarAttributeType,
+    KeyType, LocalSecondaryIndex, Projection, ProjectionType, PutRequest, ScalarAttributeType,
+    WriteRequest,
 };
 use drivers::handler::{self, State};
 use futures_util::FutureExt;
@@ -1275,4 +1276,219 @@ async fn errors(endpoint: &str, state: &State, prefix: &str) {
         half,
         "Give both the access key ID and the secret access key"
     );
+}
+
+const CLOSED: &str = "This result is closed. Run the statement again.";
+const NUMBER_COLUMN: usize = 1;
+
+async fn kept(
+    state: &State,
+    session: Option<&str>,
+    query_id: &str,
+    statement: &str,
+    limit: u32,
+) -> Result<Value, String> {
+    call(
+        state,
+        "execute",
+        json!({
+            "database": REGION,
+            "session": session,
+            "query_id": query_id,
+            "statement": statement,
+            "limit": limit,
+            "keep": true,
+        }),
+    )
+    .await
+}
+
+async fn fetch(state: &State, query_id: &str, limit: u32) -> Result<Value, String> {
+    call(
+        state,
+        "fetch",
+        json!({ "query_id": query_id, "limit": limit }),
+    )
+    .await
+}
+
+fn numbers(result: &Value) -> Vec<u32> {
+    let index: usize = NUMBER_COLUMN;
+
+    result["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|row| {
+            row[index]
+                .as_str()
+                .expect("number")
+                .parse()
+                .expect("integer")
+        })
+        .collect()
+}
+
+async fn fill_numbers(client: &Client, table: &str) {
+    client
+        .create_table()
+        .table_name(table)
+        .attribute_definitions(definition("g", ScalarAttributeType::S))
+        .attribute_definitions(definition("n", ScalarAttributeType::N))
+        .key_schema(key("g", KeyType::Hash))
+        .key_schema(key("n", KeyType::Range))
+        .billing_mode(BillingMode::PayPerRequest)
+        .send()
+        .await
+        .expect("create numbers table");
+    let pad: String = "x".repeat(600);
+    let mut puts: Vec<_> = Vec::new();
+    for number in 1..=2500 {
+        let mut fields: Vec<(&str, AttributeValue)> = vec![
+            ("g", s("all")),
+            ("n", n(&number.to_string())),
+            ("pad", s(&pad)),
+        ];
+        if number == 2400 {
+            fields.push(("late", s("yes")));
+        }
+        let request: WriteRequest = WriteRequest::builder()
+            .put_request(
+                PutRequest::builder()
+                    .set_item(Some(item(fields)))
+                    .build()
+                    .unwrap(),
+            )
+            .build();
+        puts.push(request);
+    }
+    for chunk in puts.chunks(25) {
+        let mut pending: Vec<WriteRequest> = chunk.to_vec();
+        while !pending.is_empty() {
+            let output = client
+                .batch_write_item()
+                .request_items(table, pending)
+                .send()
+                .await
+                .expect("write numbers");
+            pending = output
+                .unprocessed_items
+                .unwrap_or_default()
+                .remove(table)
+                .unwrap_or_default();
+        }
+    }
+}
+
+#[tokio::test]
+async fn fetch_pages() {
+    let endpoint: String = match endpoint() {
+        Some(endpoint) => endpoint,
+        None => return,
+    };
+    let client: Client = admin(&endpoint).await;
+    let prefix: String = format!("recordcrate_test_{}", random());
+    let table: String = format!("{}_numbers", prefix);
+    fill_numbers(&client, &table).await;
+
+    let outcome = AssertUnwindSafe(fetching(&endpoint, &table))
+        .catch_unwind()
+        .await;
+    cleanup(&client, &prefix).await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+async fn fetching(endpoint: &str, table: &str) {
+    let state: State = connected(endpoint, false).await;
+    let all: String = format!("SELECT * FROM \"{}\" WHERE \"g\" = 'all'", table);
+    let few: String = format!("{} AND \"n\" <= 50", all);
+
+    let first: Value = kept(&state, Some("k"), "pages", &all, 1000).await.unwrap();
+    assert_eq!(first["more"], true);
+    assert_eq!(first["truncated"], true);
+    assert_eq!(numbers(&first), (1..=1000).collect::<Vec<u32>>());
+    let columns: Vec<String> = names(&first["columns"]);
+    assert_eq!(columns, vec!["g", "n", "pad"]);
+    let second: Value = fetch(&state, "pages", 1000).await.unwrap();
+    assert_eq!(second["more"], true);
+    assert_eq!(numbers(&second), (1001..=2000).collect::<Vec<u32>>());
+    let mut rest: Vec<u32> = Vec::new();
+    loop {
+        let page: Value = fetch(&state, "pages", 1000).await.unwrap();
+        assert_eq!(page["rows"][0].as_array().unwrap().len(), columns.len());
+        rest.extend(numbers(&page));
+        if page["more"] == false {
+            break;
+        }
+    }
+    assert_eq!(rest, (2001..=2500).collect::<Vec<u32>>());
+    assert_eq!(fetch(&state, "pages", 1000).await.unwrap_err(), CLOSED);
+
+    let unkept: Value = execute(&state, &few, 10).await.unwrap();
+    assert_eq!(unkept["more"], false);
+    assert_eq!(unkept["truncated"], true);
+
+    let small: Value = kept(&state, None, "small", &few, 7).await.unwrap();
+    assert_eq!(small["more"], true);
+    let page: Value = fetch(&state, "small", 3).await.unwrap();
+    assert_eq!(numbers(&page), vec![8, 9, 10]);
+    let mut rest: Vec<u32> = Vec::new();
+    loop {
+        let page: Value = fetch(&state, "small", 100_000).await.unwrap();
+        rest.extend(numbers(&page));
+        if page["more"] == false {
+            break;
+        }
+    }
+    assert_eq!(rest, (11..=50).collect::<Vec<u32>>());
+
+    kept(&state, Some("k"), "closing", &few, 10).await.unwrap();
+    let closed: Value = call(&state, "close_result", json!({ "query_id": "closing" }))
+        .await
+        .unwrap();
+    assert_eq!(closed, json!({}));
+    assert_eq!(fetch(&state, "closing", 10).await.unwrap_err(), CLOSED);
+
+    kept(&state, Some("k"), "replaced", &few, 10).await.unwrap();
+    kept(&state, Some("o"), "other", &few, 10).await.unwrap();
+    let next: Value = call(
+        &state,
+        "execute",
+        json!({
+            "database": REGION,
+            "session": "k",
+            "query_id": random(),
+            "statement": format!("SELECT * FROM \"{}\" WHERE \"g\" = 'all' AND \"n\" = 1", table),
+            "limit": 10,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(numbers(&next), vec![1]);
+    assert_eq!(fetch(&state, "replaced", 10).await.unwrap_err(), CLOSED);
+    let other: Value = fetch(&state, "other", 10).await.unwrap();
+    assert_eq!(numbers(&other), (11..=20).collect::<Vec<u32>>());
+
+    kept(&state, Some("k"), "ending", &few, 10).await.unwrap();
+    call(&state, "end_session", json!({ "session": "k" }))
+        .await
+        .unwrap();
+    assert_eq!(fetch(&state, "ending", 10).await.unwrap_err(), CLOSED);
+
+    kept(&state, Some("k"), "cancelled", &few, 10)
+        .await
+        .unwrap();
+    call(&state, "cancel", json!({ "query_id": "cancelled" }))
+        .await
+        .unwrap();
+    assert_eq!(fetch(&state, "cancelled", 10).await.unwrap_err(), CLOSED);
+    let after: Value = execute(&state, &few, 5).await.unwrap();
+    assert_eq!(numbers(&after), vec![1, 2, 3, 4, 5]);
+    let other: Value = fetch(&state, "other", 10).await.unwrap();
+    assert_eq!(numbers(&other), (21..=30).collect::<Vec<u32>>());
+    call(&state, "close_result", json!({ "query_id": "other" }))
+        .await
+        .unwrap();
 }

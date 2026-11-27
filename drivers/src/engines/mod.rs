@@ -11,6 +11,7 @@ pub mod plan;
 pub mod postgres;
 pub mod queries;
 pub mod redis;
+pub mod results;
 pub mod sqlite;
 pub mod structure;
 pub mod tls;
@@ -20,10 +21,11 @@ use crate::Error;
 use crate::engines::graph::Diagram;
 use crate::engines::import::{Imported, Partial};
 use crate::engines::plan::Explanation;
+use crate::engines::results::CLOSED;
 use crate::engines::structure::{Altered, Definition};
 use crate::params::{
-    Alter, Apply, Browse, Cancel, Connect, EndSession, Execute, Explain, Graph, Import, Objects,
-    Schemas, Sort, Source, Structure, Tls,
+    Alter, Apply, Browse, Cancel, CloseResult, Connect, EndSession, Execute, Explain, Fetch, Graph,
+    Import, Objects, Schemas, Sort, Source, Structure, Tls,
 };
 use serde::Serialize;
 
@@ -36,7 +38,8 @@ pub const KINDS: [&str; 7] = [
     "sequence",
     "type",
 ];
-pub const MAX_LIMIT: u32 = 10_000;
+pub const MAX_LIMIT: u32 = 100_000;
+pub const MAX_PAGE: u32 = 10_000;
 pub const READ_ONLY: &str = "This connection is read-only";
 
 pub enum Session {
@@ -137,6 +140,19 @@ pub struct Outcome {
     pub columns: Vec<Column>,
     pub rows: Vec<Vec<Option<String>>>,
     pub truncated: bool,
+}
+
+#[derive(Serialize)]
+pub struct Executed {
+    pub more: bool,
+    #[serde(flatten)]
+    pub outcome: Outcome,
+}
+
+#[derive(Serialize)]
+pub struct Batch {
+    pub more: bool,
+    pub rows: Vec<Vec<Option<String>>>,
 }
 
 impl Session {
@@ -252,8 +268,8 @@ impl Session {
     }
 
     pub async fn browse(&self, params: Browse) -> Result<Page, Error> {
-        if params.limit == 0 || params.limit > MAX_LIMIT {
-            return Err(format!("limit must be between 1 and {}", MAX_LIMIT).into());
+        if params.limit == 0 || params.limit > MAX_PAGE {
+            return Err(format!("limit must be between 1 and {}", MAX_PAGE).into());
         }
 
         match self {
@@ -361,12 +377,14 @@ impl Session {
         }
     }
 
-    pub async fn execute(&self, params: Execute) -> Result<Outcome, Error> {
+    pub async fn execute(&self, params: Execute) -> Result<Executed, Error> {
         if params.limit == 0 || params.limit > MAX_LIMIT {
             return Err(format!("limit must be between 1 and {}", MAX_LIMIT).into());
         }
+        self.release_session(params.session.as_deref()).await;
+        let query_id: String = params.query_id.clone();
 
-        match self {
+        let outcome: Outcome = match self {
             Session::Clickhouse(session) => session.execute(params).await,
             Session::D1(session) => session.execute(params).await,
             Session::Dynamodb(session) => session.execute(params).await,
@@ -377,6 +395,44 @@ impl Session {
             Session::Redis(session) => session.execute(params).await.map_err(redis::clean),
             Session::Sqlite(session) => session.execute(params).await,
             Session::Turso(session) => session.execute(params).await,
+        }?;
+
+        Ok(Executed {
+            more: self.holds(&query_id),
+            outcome,
+        })
+    }
+
+    pub async fn fetch(&self, params: Fetch) -> Result<Batch, Error> {
+        if params.limit == 0 || params.limit > MAX_LIMIT {
+            return Err(format!("limit must be between 1 and {}", MAX_LIMIT).into());
+        }
+
+        let id: &str = &params.query_id;
+        let limit: usize = params.limit as usize;
+        match self {
+            Session::Clickhouse(session) => session.results.fetch(id, limit).await,
+            Session::Dynamodb(session) => session.results.fetch(id, limit).await,
+            Session::Mongodb(session) => session.results.fetch(id, limit).await,
+            Session::Mssql(session) => session.results.fetch(id, limit).await,
+            Session::Mysql(session) => session.results.fetch(id, limit).await,
+            Session::Postgres(session) => session.results.fetch(id, limit).await,
+            Session::Sqlite(session) => session.results.fetch(id, limit).await,
+            Session::D1(_) | Session::Redis(_) | Session::Turso(_) => Err(CLOSED.into()),
+        }
+    }
+
+    pub async fn close_result(&self, params: CloseResult) {
+        let id: &str = &params.query_id;
+        match self {
+            Session::Clickhouse(session) => session.results.release(id).await,
+            Session::Dynamodb(session) => session.results.release(id).await,
+            Session::Mongodb(session) => session.results.release(id).await,
+            Session::Mssql(session) => session.results.release(id).await,
+            Session::Mysql(session) => session.results.release(id).await,
+            Session::Postgres(session) => session.results.release(id).await,
+            Session::Sqlite(session) => session.results.release(id).await,
+            Session::D1(_) | Session::Redis(_) | Session::Turso(_) => {}
         }
     }
 
@@ -384,6 +440,7 @@ impl Session {
         if !matches!(self, Session::Mongodb(_)) {
             plan::check(&params.statement)?;
         }
+        self.release_session(params.session.as_deref()).await;
 
         match self {
             Session::Clickhouse(session) => session.explain(params).await,
@@ -433,7 +490,7 @@ impl Session {
     }
 
     pub async fn cancel(&self, params: Cancel) -> Result<(), Error> {
-        match self {
+        let outcome: Result<(), Error> = match self {
             Session::Clickhouse(session) => session.cancel(&params.query_id).await,
             Session::D1(_) => Err("Cloudflare D1 can't cancel queries".into()),
             Session::Dynamodb(session) => session.cancel(&params.query_id).await,
@@ -448,10 +505,17 @@ impl Session {
                 Ok(())
             }
             Session::Turso(_) => Err("Turso can't cancel queries".into()),
-        }
+        };
+        self.close_result(CloseResult {
+            query_id: params.query_id,
+        })
+        .await;
+
+        outcome
     }
 
     pub async fn end_session(&self, params: EndSession) {
+        self.release_session(Some(&params.session)).await;
         match self {
             Session::Mysql(session) => session.end_session(&params.session).await,
             Session::Postgres(session) => session.end_session(&params.session).await,
@@ -463,6 +527,32 @@ impl Session {
             | Session::Mongodb(_)
             | Session::Redis(_)
             | Session::Sqlite(_) => {}
+        }
+    }
+
+    async fn release_session(&self, name: Option<&str>) {
+        match self {
+            Session::Clickhouse(session) => session.results.release_session(name).await,
+            Session::Dynamodb(session) => session.results.release_session(name).await,
+            Session::Mongodb(session) => session.results.release_session(name).await,
+            Session::Mssql(session) => session.results.release_session(name).await,
+            Session::Mysql(session) => session.results.release_session(name).await,
+            Session::Postgres(session) => session.results.release_session(name).await,
+            Session::Sqlite(session) => session.results.release_session(name).await,
+            Session::D1(_) | Session::Redis(_) | Session::Turso(_) => {}
+        }
+    }
+
+    fn holds(&self, id: &str) -> bool {
+        match self {
+            Session::Clickhouse(session) => session.results.holds(id),
+            Session::Dynamodb(session) => session.results.holds(id),
+            Session::Mongodb(session) => session.results.holds(id),
+            Session::Mssql(session) => session.results.holds(id),
+            Session::Mysql(session) => session.results.holds(id),
+            Session::Postgres(session) => session.results.holds(id),
+            Session::Sqlite(session) => session.results.holds(id),
+            Session::D1(_) | Session::Redis(_) | Session::Turso(_) => false,
         }
     }
 }

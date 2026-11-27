@@ -90,10 +90,23 @@ pub struct Change {
 #[derive(Deserialize)]
 pub struct Execute {
     pub database: String,
+    #[serde(default)]
+    pub keep: bool,
     pub limit: u32,
     pub query_id: String,
     pub session: Option<String>,
     pub statement: String,
+}
+
+#[derive(Deserialize)]
+pub struct Fetch {
+    pub limit: u32,
+    pub query_id: String,
+}
+
+#[derive(Deserialize)]
+pub struct CloseResult {
+    pub query_id: String,
 }
 
 #[derive(Deserialize)]

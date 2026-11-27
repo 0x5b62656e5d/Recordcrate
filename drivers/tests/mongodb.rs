@@ -1610,3 +1610,226 @@ async fn definitions_and_copies() {
     })
     .await;
 }
+
+const CLOSED: &str = "This result is closed. Run the statement again.";
+const SORTED: &str = "db.numbers.find({}).sort({ _id: 1 })";
+
+async fn numbered(server: &Server, database: &str) {
+    let documents: Vec<Document> = (1..=2500)
+        .map(|n| match n {
+            2400 => doc! { "_id": n, "label": format!("row {}", n), "late": true },
+            n => doc! { "_id": n, "label": format!("row {}", n) },
+        })
+        .collect();
+    admin(server)
+        .await
+        .database(database)
+        .collection::<Document>("numbers")
+        .insert_many(documents)
+        .await
+        .expect("seed numbers");
+}
+
+async fn kept(
+    state: &State,
+    database: &str,
+    session: Option<&str>,
+    query_id: &str,
+    statement: &str,
+    limit: u32,
+) -> Result<Value, String> {
+    call(
+        state,
+        "execute",
+        json!({
+            "database": database,
+            "session": session,
+            "query_id": query_id,
+            "statement": statement,
+            "limit": limit,
+            "keep": true,
+        }),
+    )
+    .await
+}
+
+async fn fetch(state: &State, query_id: &str, limit: u32) -> Result<Value, String> {
+    call(
+        state,
+        "fetch",
+        json!({ "query_id": query_id, "limit": limit }),
+    )
+    .await
+}
+
+fn numbers(result: &Value) -> Vec<u32> {
+    result["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|row| row[0].as_str().expect("number").parse().expect("integer"))
+        .collect()
+}
+
+async fn counts(state: &State, database: &str, session: &str) {
+    let result: Value = call(
+        state,
+        "execute",
+        json!({
+            "database": database,
+            "session": session,
+            "query_id": random(),
+            "statement": "db.numbers.countDocuments({})",
+            "limit": 10,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["rows"], json!([["2500"]]));
+}
+
+#[tokio::test]
+async fn fetch_pages() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+    with_scratch(server, |server, database| async move {
+        numbered(&server, &database).await;
+        let state: State = connected(&server, &database).await;
+        let db: &str = &database;
+
+        for statement in [SORTED, "db.numbers.aggregate([{ $sort: { _id: 1 } }])"] {
+            let id: String = random();
+            let first: Value = kept(&state, db, Some("k"), &id, statement, 1000)
+                .await
+                .unwrap();
+            assert_eq!(first["more"], true);
+            assert_eq!(first["truncated"], true);
+            assert_eq!(names(&first), vec!["_id", "label"]);
+            assert_eq!(numbers(&first), (1..=1000).collect::<Vec<u32>>());
+            let second: Value = fetch(&state, &id, 1000).await.unwrap();
+            assert_eq!(second["more"], true);
+            assert_eq!(numbers(&second), (1001..=2000).collect::<Vec<u32>>());
+            let last: Value = fetch(&state, &id, 1000).await.unwrap();
+            assert_eq!(last["more"], false);
+            assert_eq!(numbers(&last), (2001..=2500).collect::<Vec<u32>>());
+            assert_eq!(last["rows"][399], json!(["2400", "row 2400"]));
+            assert_eq!(last["rows"][499], json!(["2500", "row 2500"]));
+            assert_eq!(fetch(&state, &id, 1000).await.unwrap_err(), CLOSED);
+        }
+
+        let capped: Value = kept(
+            &state,
+            db,
+            Some("k"),
+            "capped",
+            "db.numbers.find({}).sort({ _id: 1 }).skip(10).limit(1500)",
+            1000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(capped["more"], true);
+        let rest: Value = fetch(&state, "capped", 1000).await.unwrap();
+        assert_eq!(rest["more"], false);
+        assert_eq!(numbers(&rest), (1011..=1510).collect::<Vec<u32>>());
+
+        let exact: Value = kept(
+            &state,
+            db,
+            None,
+            "exact",
+            "db.numbers.find({ _id: { $lte: 1000 } })",
+            1000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(exact["more"], false);
+        assert_eq!(exact["truncated"], false);
+        assert_eq!(fetch(&state, "exact", 10).await.unwrap_err(), CLOSED);
+
+        let unkept: Value = call(
+            &state,
+            "execute",
+            json!({
+                "database": db,
+                "session": "k",
+                "query_id": random(),
+                "statement": SORTED,
+                "limit": 1000,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(unkept["more"], false);
+        assert_eq!(unkept["truncated"], true);
+
+        let small: Value = kept(&state, db, None, "small", SORTED, 7).await.unwrap();
+        assert_eq!(small["more"], true);
+        let page: Value = fetch(&state, "small", 3).await.unwrap();
+        assert_eq!(numbers(&page), vec![8, 9, 10]);
+        let rest: Value = fetch(&state, "small", 100_000).await.unwrap();
+        assert_eq!(rest["more"], false);
+        assert_eq!(numbers(&rest), (11..=2500).collect::<Vec<u32>>());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn fetch_releases() {
+    let server: Server = match server() {
+        Some(server) => server,
+        None => return,
+    };
+    with_scratch(server, |server, database| async move {
+        numbered(&server, &database).await;
+        let state: State = connected(&server, &database).await;
+        let db: &str = &database;
+
+        kept(&state, db, Some("k"), "closing", SORTED, 10)
+            .await
+            .unwrap();
+        let closed: Value = call(&state, "close_result", json!({ "query_id": "closing" }))
+            .await
+            .unwrap();
+        assert_eq!(closed, json!({}));
+        assert_eq!(fetch(&state, "closing", 10).await.unwrap_err(), CLOSED);
+        let unknown: Value = call(&state, "close_result", json!({ "query_id": "nothing" }))
+            .await
+            .unwrap();
+        assert_eq!(unknown, json!({}));
+        counts(&state, db, "k").await;
+
+        kept(&state, db, Some("k"), "replaced", SORTED, 10)
+            .await
+            .unwrap();
+        kept(&state, db, Some("o"), "other", SORTED, 10)
+            .await
+            .unwrap();
+        counts(&state, db, "k").await;
+        assert_eq!(fetch(&state, "replaced", 10).await.unwrap_err(), CLOSED);
+        let page: Value = fetch(&state, "other", 10).await.unwrap();
+        assert_eq!(numbers(&page), (11..=20).collect::<Vec<u32>>());
+
+        kept(&state, db, Some("k"), "ending", SORTED, 10)
+            .await
+            .unwrap();
+        call(&state, "end_session", json!({ "session": "k" }))
+            .await
+            .unwrap();
+        assert_eq!(fetch(&state, "ending", 10).await.unwrap_err(), CLOSED);
+        counts(&state, db, "k").await;
+
+        kept(&state, db, Some("k"), "cancelled", SORTED, 10)
+            .await
+            .unwrap();
+        call(&state, "cancel", json!({ "query_id": "cancelled" }))
+            .await
+            .unwrap();
+        assert_eq!(fetch(&state, "cancelled", 10).await.unwrap_err(), CLOSED);
+        counts(&state, db, "k").await;
+        counts(&state, db, "o").await;
+        assert_eq!(fetch(&state, "other", 10).await.unwrap_err(), CLOSED);
+    })
+    .await;
+}

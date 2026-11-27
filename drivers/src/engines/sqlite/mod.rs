@@ -10,10 +10,11 @@ use crate::engines::graph::Diagram;
 use crate::engines::import::{ENDED, Imported, Transactions};
 use crate::engines::plan::Explanation;
 use crate::engines::queries::Queries;
+use crate::engines::results::{CLOSED, Rest, Results};
 use crate::engines::structure::{Altered, Definition};
 use crate::engines::{
-    Applied, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, Reference, Total,
-    hex, keyword, offset, order_by, quote, required, string_literal, unhex, unrenderable,
+    Applied, Batch, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, Reference,
+    Total, hex, keyword, offset, order_by, quote, required, string_literal, unhex, unrenderable,
     where_clause,
 };
 use crate::params::{
@@ -25,7 +26,8 @@ use rusqlite::{
     params_from_iter,
 };
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
+use tokio::sync::oneshot;
 
 pub const COUNTED_COMMANDS: [&str; 5] = ["DELETE", "INSERT", "REPLACE", "UPDATE", "WITH"];
 const DATABASE: &str = "main";
@@ -53,6 +55,9 @@ const REFERENCES_SQL: &str = r#"SELECT f."from", f."table", coalesce(f."to", (
     WHERE NOT EXISTS (SELECT 1 FROM pragma_foreign_key_list(?1) g WHERE g.id = f.id AND g.seq > 0)
     ORDER BY f.id"#;
 
+type Answer = oneshot::Sender<Result<(Outcome, Option<Tail>), Error>>;
+type Cells = Vec<Option<String>>;
+
 pub struct Session {
     pub connection: Arc<Mutex<Connection>>,
     pub imports: Transactions<Mutex<Connection>>,
@@ -60,6 +65,16 @@ pub struct Session {
     pub path: String,
     pub queries: Arc<Queries<Arc<InterruptHandle>>>,
     pub read_only: bool,
+    pub results: Arc<Results<Tail>>,
+}
+
+pub struct Tail {
+    asks: mpsc::Sender<Ask>,
+}
+
+struct Ask {
+    limit: usize,
+    reply: oneshot::Sender<Result<Batch, Error>>,
 }
 
 const DIALECT: Dialect = Dialect {
@@ -104,6 +119,7 @@ impl Session {
             path,
             queries: Arc::new(Queries::default()),
             read_only,
+            results: Arc::default(),
         };
 
         Ok((
@@ -169,20 +185,43 @@ impl Session {
     }
 
     pub async fn execute(&self, params: Execute) -> Result<Outcome, Error> {
+        self.results.release_all().await;
         self.queries.register(&params.query_id)?;
         let queries: Arc<Queries<Arc<InterruptHandle>>> = Arc::clone(&self.queries);
         let interrupt: Arc<InterruptHandle> = Arc::clone(&self.interrupt);
+        let connection: Arc<Mutex<Connection>> = Arc::clone(&self.connection);
         let query_id: String = params.query_id.clone();
+        let session: Option<String> = params.session.clone();
 
-        let outcome: Result<Outcome, Error> = self
-            .run(move |connection| {
-                let outcome: Result<Outcome, Error> = queries
-                    .start(&params.query_id, interrupt)
-                    .and_then(|()| execute(connection, &params));
+        // A kept result holds its statement and the connection on this thread until released.
+        let (answer, answered) = oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let connection = match connection.lock() {
+                Ok(connection) => connection,
+                Err(_) => {
+                    let _ = answer.send(Err("SQLite connection is unusable".into()));
 
-                queries.finish(&params.query_id, outcome)
-            })
-            .await;
+                    return;
+                }
+            };
+            match queries.start(&params.query_id, interrupt) {
+                Ok(()) => execute(&connection, &params, &queries, answer),
+                Err(err) => {
+                    let _ = answer.send(queries.finish(&params.query_id, Err(err)));
+                }
+            }
+        });
+
+        let outcome: Result<Outcome, Error> = match answered.await {
+            Ok(Ok((outcome, Some(tail)))) => {
+                self.results.keep(&query_id, session.as_deref(), tail);
+
+                Ok(outcome)
+            }
+            Ok(Ok((outcome, None))) => Ok(outcome),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err("SQLite stopped before answering".into()),
+        };
 
         self.queries.finish(&query_id, outcome)
     }
@@ -259,6 +298,8 @@ impl Session {
         F: FnOnce(&Connection) -> Result<T, Error> + Send + 'static,
         T: Send + 'static,
     {
+        self.results.release_all().await;
+
         blocking(Arc::clone(&self.connection), work).await
     }
 
@@ -579,8 +620,20 @@ fn default(column: &Column) -> String {
         .unwrap_or_else(|| "NULL".to_string())
 }
 
-fn execute(connection: &Connection, params: &Execute) -> Result<Outcome, Error> {
-    let mut statement: Statement = connection.prepare(&params.statement)?;
+fn execute(
+    connection: &Connection,
+    params: &Execute,
+    queries: &Queries<Arc<InterruptHandle>>,
+    answer: Answer,
+) {
+    let mut statement: Statement = match connection.prepare(&params.statement) {
+        Ok(statement) => statement,
+        Err(err) => {
+            let _ = answer.send(queries.finish(&params.query_id, Err(err.into())));
+
+            return;
+        }
+    };
     let columns: Vec<Column> = statement
         .columns()
         .map(|column| {
@@ -595,36 +648,120 @@ fn execute(connection: &Connection, params: &Execute) -> Result<Outcome, Error> 
         })
         .collect();
 
-    let limit: usize = params.limit as usize;
-    let mut rows: Vec<Vec<Option<String>>> = Vec::new();
-    let mut truncated: bool = false;
-    let mut results: Rows = statement.query([])?;
-    while let Some(row) = results.next()? {
-        if rows.len() == limit {
-            truncated = true;
+    let mut results: Rows = match statement.query([]) {
+        Ok(results) => results,
+        Err(err) => {
+            let _ = answer.send(queries.finish(&params.query_id, Err(err.into())));
 
-            break;
+            return;
         }
+    };
+    let (rows, next): (Vec<Cells>, Option<Cells>) =
+        match page(&mut results, &columns, params.limit as usize, None) {
+            Ok(page) => page,
+            Err(err) => {
+                let _ = answer.send(queries.finish(&params.query_id, Err(err)));
+
+                return;
+            }
+        };
+
+    let mut next: Cells = match next {
+        Some(next) if params.keep => next,
+        next => {
+            drop(results);
+            let counted: bool = COUNTED_COMMANDS.contains(&keyword(&params.statement).as_str());
+            let affected: Option<u64> = if columns.is_empty() && counted {
+                Some(connection.changes())
+            } else {
+                None
+            };
+            let outcome: Outcome = Outcome {
+                affected,
+                columns,
+                rows,
+                truncated: next.is_some(),
+            };
+            let _ = answer.send(queries.finish(&params.query_id, Ok((outcome, None))));
+
+            return;
+        }
+    };
+
+    let (asks, asked) = mpsc::channel::<Ask>();
+    let outcome: Outcome = Outcome {
+        affected: None,
+        columns: columns.iter().map(plain).collect(),
+        rows,
+        truncated: true,
+    };
+    let tail: Tail = Tail { asks };
+    if answer
+        .send(queries.finish(&params.query_id, Ok((outcome, Some(tail)))))
+        .is_err()
+    {
+        return;
+    }
+
+    while let Ok(ask) = asked.recv() {
+        let (batch, after): (Result<Batch, Error>, Option<Cells>) =
+            match page(&mut results, &columns, ask.limit, Some(next)) {
+                Ok((rows, after)) => (
+                    Ok(Batch {
+                        more: after.is_some(),
+                        rows,
+                    }),
+                    after,
+                ),
+                Err(err) => (Err(err), None),
+            };
+        let _ = ask.reply.send(batch);
+        match after {
+            Some(after) => next = after,
+            None => return,
+        }
+    }
+}
+
+fn page(
+    results: &mut Rows,
+    columns: &[Column],
+    limit: usize,
+    first: Option<Cells>,
+) -> Result<(Vec<Cells>, Option<Cells>), Error> {
+    let mut rows: Vec<Cells> = first.into_iter().collect();
+    while let Some(row) = results.next()? {
         let values: Vec<Value> = (0..columns.len())
             .map(|index| row.get(index))
             .collect::<Result<Vec<Value>, rusqlite::Error>>()?;
-        rows.push(cells(&values, &columns));
+        let cells: Cells = cells(&values, columns);
+        if rows.len() == limit {
+            return Ok((rows, Some(cells)));
+        }
+        rows.push(cells);
     }
-    drop(results);
 
-    let affected: Option<u64> =
-        if columns.is_empty() && COUNTED_COMMANDS.contains(&keyword(&params.statement).as_str()) {
-            Some(connection.changes())
-        } else {
-            None
-        };
+    Ok((rows, None))
+}
 
-    Ok(Outcome {
-        affected,
-        columns,
-        rows,
-        truncated,
-    })
+impl Rest for Tail {
+    async fn fetch(&mut self, limit: usize) -> Result<Batch, Error> {
+        let (reply, replied) = oneshot::channel();
+        self.asks.send(Ask { limit, reply }).map_err(|_| CLOSED)?;
+
+        replied.await.map_err(|_| CLOSED)?
+    }
+
+    async fn release(self) {}
+}
+
+fn plain(column: &Column) -> Column {
+    Column {
+        editing: None,
+        kind: column.kind.clone(),
+        name: column.name.clone(),
+        r#type: column.r#type.clone(),
+    }
 }
 
 pub fn cells(row: &[Value], columns: &[Column]) -> Vec<Option<String>> {

@@ -7,10 +7,11 @@ use crate::Error;
 use crate::engines::dynamodb::values::Item;
 use crate::engines::import::Imported;
 use crate::engines::queries::{CANCELLED, Queries};
+use crate::engines::results::{Rest, Results};
 use crate::engines::structure::{Altered, Definition, Kind, Token, tokens};
 use crate::engines::{
-    Applied, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, Total, keyword,
-    quote, required, where_clause,
+    Applied, Batch, Column, Connected, Editing, Named, Object, Outcome, Page, READ_ONLY, Total,
+    keyword, quote, required, where_clause,
 };
 use crate::params::{Alter, Apply, Browse, Connect, Execute, Import, Structure};
 use aws_config::timeout::TimeoutConfig;
@@ -47,6 +48,15 @@ pub struct Session {
     pub queries: Queries<Arc<Notify>>,
     pub read_only: bool,
     pub region: String,
+    pub results: Arc<Results<Tail>>,
+}
+
+pub struct Tail {
+    client: Client,
+    names: Vec<String>,
+    statement: String,
+    token: Option<String>,
+    waiting: Vec<Item>,
 }
 
 impl Session {
@@ -115,6 +125,7 @@ impl Session {
             queries: Queries::default(),
             read_only: params.read_only,
             region: region.clone(),
+            results: Arc::default(),
         };
 
         Ok((
@@ -242,10 +253,18 @@ impl Session {
             return self.queries.finish(&params.query_id, Err(err));
         }
 
-        let outcome: Result<Outcome, Error> = tokio::select! {
-            outcome = self.run(&params.statement, params.limit as usize) => outcome,
+        let outcome: Result<(Outcome, Option<Tail>), Error> = tokio::select! {
+            outcome = self.run(&params.statement, params.limit as usize, params.keep) => outcome,
             _ = notify.notified() => Err(CANCELLED.into()),
         };
+        let outcome: Result<Outcome, Error> = outcome.map(|(outcome, tail)| {
+            if let Some(tail) = tail {
+                self.results
+                    .keep(&params.query_id, params.session.as_deref(), tail);
+            }
+
+            outcome
+        });
 
         self.queries.finish(&params.query_id, outcome)
     }
@@ -262,7 +281,12 @@ impl Session {
         Ok(())
     }
 
-    async fn run(&self, text: &str, limit: usize) -> Result<Outcome, Error> {
+    async fn run(
+        &self,
+        text: &str,
+        limit: usize,
+        keep: bool,
+    ) -> Result<(Outcome, Option<Tail>), Error> {
         let statements: Vec<&str> = statements(text);
         if self.read_only
             && statements
@@ -272,15 +296,20 @@ impl Session {
             return Err(READ_ONLY.into());
         }
 
-        let mut outcome: Option<Outcome> = None;
+        let mut outcome: Option<(Outcome, Option<Tail>)> = None;
         for statement in statements {
-            outcome = Some(self.statement(statement, limit).await?);
+            outcome = Some(self.statement(statement, limit, keep).await?);
         }
 
         outcome.ok_or_else(|| "Nothing to run".into())
     }
 
-    async fn statement(&self, statement: &str, limit: usize) -> Result<Outcome, Error> {
+    async fn statement(
+        &self,
+        statement: &str,
+        limit: usize,
+        keep: bool,
+    ) -> Result<(Outcome, Option<Tail>), Error> {
         let mut items: Vec<Item> = Vec::new();
         let mut token: Option<String> = None;
         loop {
@@ -301,7 +330,7 @@ impl Session {
 
         let verb: String = keyword(statement);
         if items.is_empty() && verb != "SELECT" {
-            return Ok(Outcome {
+            let outcome: Outcome = Outcome {
                 affected: None,
                 columns: vec![Column {
                     editing: None,
@@ -311,20 +340,32 @@ impl Session {
                 }],
                 rows: vec![vec![Some(format!("{} succeeded", verb))]],
                 truncated: false,
-            });
+            };
+
+            return Ok((outcome, None));
         }
 
         let truncated: bool = items.len() > limit || token.is_some();
-        items.truncate(limit);
+        let waiting: Vec<Item> = items.split_off(limit.min(items.len()));
         let (columns, rows): (Vec<Column>, Vec<Vec<Option<String>>>) =
             flatten(&items, &[], &[], false);
+        let tail: Option<Tail> = (keep && truncated).then(|| Tail {
+            client: self.client.clone(),
+            names: columns.iter().map(|column| column.name.clone()).collect(),
+            statement: statement.to_string(),
+            token,
+            waiting,
+        });
 
-        Ok(Outcome {
-            affected: None,
-            columns,
-            rows,
-            truncated,
-        })
+        Ok((
+            Outcome {
+                affected: None,
+                columns,
+                rows,
+                truncated,
+            },
+            tail,
+        ))
     }
 
     pub async fn describe(&self, table: &str) -> Result<TableDescription, Error> {
@@ -353,6 +394,42 @@ impl Session {
 
         Ok(output.items.unwrap_or_default())
     }
+}
+
+impl Rest for Tail {
+    async fn fetch(&mut self, limit: usize) -> Result<Batch, Error> {
+        while self.waiting.len() <= limit && self.token.is_some() {
+            let output: ExecuteStatementOutput = self
+                .client
+                .execute_statement()
+                .statement(&self.statement)
+                .set_next_token(self.token.take())
+                .send()
+                .await
+                .map_err(clean)?;
+            self.waiting.extend(output.items.unwrap_or_default());
+            self.token = output.next_token;
+        }
+
+        let count: usize = limit.min(self.waiting.len());
+        let rows: Vec<Vec<Option<String>>> = self
+            .waiting
+            .drain(..count)
+            .map(|item| {
+                self.names
+                    .iter()
+                    .map(|name| item.get(name).and_then(values::cell))
+                    .collect()
+            })
+            .collect();
+
+        Ok(Batch {
+            more: !self.waiting.is_empty() || self.token.is_some(),
+            rows,
+        })
+    }
+
+    async fn release(self) {}
 }
 
 pub fn keys(table: &TableDescription) -> Vec<String> {
