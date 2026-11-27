@@ -12,6 +12,7 @@ struct SavedTabsTests {
             SavedTab(connection: UUID(), database: "main", content: .browse(browse)),
             SavedTab(connection: UUID(), database: "main", content: .query(id: UUID(), number: 4, text: "select 1")),
             SavedTab(connection: UUID(), database: "main", content: .graph(schema: "public", table: nil, tableSchema: nil)),
+            SavedTab(connection: UUID(), database: "main", content: .definition(schema: "public", object: DatabaseObject(name: "add", kind: .function, signature: "integer, integer"))),
         ], active: 1)
 
         let url = URL.temporaryDirectory.appending(path: "\(UUID().uuidString)/tabs.json")

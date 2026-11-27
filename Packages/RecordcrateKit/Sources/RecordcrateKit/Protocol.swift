@@ -102,7 +102,7 @@ public nonisolated struct Connected: Decodable, Sendable {
     public let importLimit: Int?
 }
 
-public nonisolated struct DatabaseObject: Decodable, Hashable, Sendable {
+public nonisolated struct DatabaseObject: Codable, Hashable, Sendable {
     public enum Kind: String, Codable, Sendable {
         case table, view
         case materializedView = "materialized_view"

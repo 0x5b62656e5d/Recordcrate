@@ -25,6 +25,7 @@ public nonisolated struct SavedTab: Codable, Equatable, Sendable {
         case browse(Browse)
         case query(id: UUID, number: Int, text: String)
         case graph(schema: String?, table: String?, tableSchema: String?)
+        case definition(schema: String?, object: DatabaseObject)
     }
 
     public var connection: UUID
