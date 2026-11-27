@@ -106,6 +106,8 @@ Fields an engine doesn't use are ignored. `tls` may be omitted, which means `dis
 
 `fields` maps the `id`s of an engine's declared fields to their values, secrets included, and may be omitted. Only engines with `"connection": "fields"` read it. Cloudflare D1 takes `account_id` and `api_token`, a token with D1 Read permission, or D1 Edit to change anything.
 
+Turso takes `url` and `auth_token`, a database token. `libsql://` and `wss://` URLs are reached over `https://`, `ws://` over `http://`, and `https://` and `http://` as they are, which also reaches a self-hosted libSQL server. A query string, such as `?authToken=…`, is ignored.
+
 Amazon DynamoDB takes `region`, `endpoint`, `profile`, `access_key_id` and `secret_access_key`, all optional, and ignores `database`. `endpoint` points the client at DynamoDB Local or another compatible server instead of AWS. Credentials come from the access key ID and secret access key when both are given (one without the other is an error), otherwise from `profile`, otherwise from the default chain: environment, shared config and SSO, then the instance or container role. `region` falls back to the profile's region, then `us-east-1`.
 
 `options` holds engine-specific settings taken from a connection URL's query string, and may be omitted. MongoDB reads `"srv": "true"` for a `mongodb+srv://` address, whose hosts come from DNS SRV records and which takes no port, and passes every other option (`authSource`, `replicaSet`, …) on as a URI option. Its `host` may also list several seeds, `a:27017,b:27017`. Credentials authenticate against `admin` unless `authSource` names another database.
@@ -117,6 +119,8 @@ Microsoft SQL Server has no read-only session. There `read_only` refuses `apply`
 Cloudflare D1 allows no `PRAGMA query_only`. There `read_only` refuses `apply`, `import` and `alter`, and `execute` runs a statement only when SQLite's own plan for it, from `EXPLAIN`, opens no write transaction. It takes one statement at a time, so `SELECT 1; DELETE …` is refused whole.
 
 Amazon DynamoDB has no read-only session. There `read_only` refuses `apply`, `import` and `alter`, and `execute` runs only `SELECT` statements; a script with anything else is refused whole.
+
+Turso refuses `apply`, `import` and `alter` when read-only, and sends `PRAGMA query_only = 1` ahead of every `execute` in the same request, turning it off again after. If the server doesn't honour the pragma, which `connect` checks, it falls back to Cloudflare D1's check of the statement's plan. libsql-server, the self-hosted server, refuses the pragma, so it always gets the plan check.
 
 MongoDB has no read-only session either. There `read_only` refuses `apply`, `import` and `alter`, and `execute` runs only reads: `find`, `findOne`, `countDocuments`, `distinct`, `aggregate` without `$out` or `$merge`, `getCollectionNames`, `show`, and `runCommand` with a command known to only read, such as `ping`, `hello`, `dbStats`, `collStats`, `listIndexes` or `explain`.
 
@@ -145,6 +149,8 @@ Result:
 `database` is the database the connection landed on, which becomes the current one in the app.
 
 Amazon DynamoDB reports its server as `Amazon DynamoDB` and lands on a database named after the region, its only one. Its tables are the objects. Errors are DynamoDB's own messages; a request that can't reach the endpoint says why, e.g. `dispatch failure: io error: … dns error: …`.
+
+Turso talks to the database over libSQL's HTTP protocol, Hrana 3 (`POST /v3/pipeline`), with the token as a bearer token. Its one database is named after the first label of the URL's host, such as `shop-acme` for `libsql://shop-acme.turso.io`, and its server is `Turso (SQLite 3.45.1)`. Errors are libSQL's own messages, without their `SQLite error:` or `SQL string could not be parsed:` prefix or offset suffix.
 
 Cloudflare D1 talks to the Cloudflare API over HTTPS. Its databases are the account's D1 databases, named as in the dashboard. Without a database in `connect` it lands on the first by name, and it fails when the account has none. Cloudflare's own error messages are passed on, without SQLite's result code suffix. A request that Cloudflare rate limits is retried once, after the wait Cloudflare asks for, up to 10 seconds.
 
@@ -276,6 +282,8 @@ Saves edited rows in one transaction. Either every change lands or none do.
 
 Cloudflare D1 has no `BEGIN`, so it sends the changes as one batch, which D1 runs as a transaction. After each update and delete comes a check that fails the batch unless it hit exactly one row. Other errors can't say which change failed.
 
+Turso sends the changes as one Hrana batch between `BEGIN IMMEDIATE` and `COMMIT`, each step running only if the one before it succeeded and a `ROLLBACK` if any failed, with D1's check after each update and delete. Its step errors say which change failed, e.g. `"Change 2: UNIQUE constraint failed: books.id"`.
+
 Result: `{ "statements": ["UPDATE …", "INSERT …", "DELETE …"], "affected": 3 }`. With `"preview": true`, nothing runs, `affected` is null, and `statements` shows the SQL with the values written in as literals so the user can read what will happen.
 
 MongoDB turns each change into one operation on the document whose `_id` is in `match`: `updateOne` with `$set` for an update, where null sets the field to null, `insertOne` for an insert, and `deleteOne` for a delete. A value is read as the BSON type the field already has in that document, or else the type it has in a sample of the collection, so an edited int stays an int and an edited object or array is read as JSON, Extended JSON or a mongosh literal. A field of unknown type is read as a mongosh literal when it is one, and as a string otherwise. `defaults` may only hold `_id` on an insert, which lets the server make a new ObjectId. `statements` are mongosh calls such as `db.users.updateOne({ _id: ObjectId("…") }, { $set: { name: "Ada" } })`. On a replica set or sharded cluster every change runs in one transaction; a standalone server has no transactions, so the changes run in order and an error also says what already applied, e.g. `"Change 3: … (changes 1, 2 already applied)"`.
@@ -322,6 +330,8 @@ Result:
 - `columns` and `rows` follow the same rules as `browse`. A statement that returns no rows has empty `columns`.
 - `affected` is the number of rows changed, or null when the statement doesn't report one.
 - `truncated` is true when there were more than `limit` rows.
+
+Turso runs one statement per `execute`; a string holding several is refused with libSQL's own error. A column's `type` is its declared type, or, for an expression, the storage class of its values as for Cloudflare D1. Integers arrive as text, so they stay exact. A `session` is a Hrana stream, which keeps transactions and settings between statements. libsql-server refuses temporary tables. Turso closes a stream after 10 seconds without a request: the next statement then runs on a new stream, unless the old one had a transaction open, which Turso has rolled back; that statement fails with `"Turso closed this session after it sat idle, rolling back its transaction"` and the one after starts afresh.
 
 Cloudflare D1 runs `statement` as given, so it may hold several statements; the result is the last one's. Its results carry no declared types, so a column's `type` is the storage class of its values (`INTEGER`, `REAL`, `TEXT` or `BLOB`): `REAL` when any value has a fraction, otherwise that of the first non-null value. D1 sends numbers as JSON, so integers beyond 2^53 lose precision, and a whole `REAL` reads as an integer unless its column is `REAL`.
 
@@ -385,7 +395,7 @@ CockroachDB uses the text of `EXPLAIN`, which has no costs, and doesn't report a
 
 MySQL uses `EXPLAIN FORMAT=TREE`. Servers before 8.0.16 and statements that can't be shown as a tree, such as a single-table `DELETE`, fall back to one flat node per row of tabular `EXPLAIN`. Analyzing needs 8.0.18 and a statement MySQL can analyze. MariaDB uses `EXPLAIN FORMAT=JSON` and `ANALYZE FORMAT=JSON`, whose times are per operation rather than inclusive.
 
-SQLite and Cloudflare D1 use `EXPLAIN QUERY PLAN`, which has no numbers.
+SQLite, Cloudflare D1 and Turso use `EXPLAIN QUERY PLAN`, which has no numbers.
 
 ClickHouse uses `EXPLAIN json = 1, indexes = 1`, which explains only `SELECT` and has no numbers. Index use is listed in `details`, with the parts and granules selected out of all.
 
@@ -443,6 +453,8 @@ ClickHouse sends all rows in one `INSERT`, which is atomic within a partition, s
 
 Cloudflare D1 sends the rows as one batch, as in `apply`, so an error can't name the row.
 
+Turso sends the rows as one Hrana batch between `BEGIN IMMEDIATE` and `COMMIT`, as in `apply`, with as many rows to a statement as 32,766 parameters allow. An error names the row only when its statement held a single row.
+
 MongoDB builds one document per row. A value is read as the type its field has in a sample of the collection. A field of unknown type becomes a number, boolean, object or array when the text is one in JSON, and a string otherwise. Null sets the field to null, except `_id`, which is then generated. A standalone server has no transactions, so the rows before a failing one stay.
 
 Amazon DynamoDB inserts each row as `apply` does, 100 to a transaction, so a row whose key exists fails instead of replacing the item. Values follow MongoDB's rule, with the declared or sampled attribute type, and null leaves the attribute out. A throttled transaction is retried for a while. Transactions before the failing one stay.
@@ -455,7 +467,7 @@ MongoDB tags each statement with the comment `recordcrate:<query_id>`. Cancellin
 
 Microsoft SQL Server cancels with a TDS attention, after which its client library can't reuse the connection, so the driver closes it and the session's next statement reconnects. The session loses its temporary tables, `SET` options and open transaction. A result cut off at `limit` is read to the end inside a transaction, and otherwise for up to a second before it is cancelled the same way.
 
-Cloudflare D1 can't cancel: its HTTP requests run to the end on the server, so it leaves out `cancel`.
+Cloudflare D1 can't cancel: its HTTP requests run to the end on the server, so it leaves out `cancel`. Turso's Hrana protocol has no way to stop a statement either, so it leaves out `cancel` too.
 
 Amazon DynamoDB cancels by abandoning the request in flight and sending no more: no further pages of a `SELECT` and no further statements of a script. A single write already sent may still land.
 
@@ -550,6 +562,7 @@ Changes a table's structure in one go, in the order given. With `"preview": true
 - CockroachDB commits schema changes outside the surrounding transaction, so it runs the statements one by one. If one fails, the error says what already applied, as for MySQL. It changes a primary key with `ALTER PRIMARY KEY`, which keeps the old key as a unique index, and can't drop one, since every CockroachDB table has a primary key.
 - ClickHouse can't roll back DDL either. It puts column changes into one `ALTER TABLE`, except renames, which run as statements of their own because ClickHouse won't rename and change a column at once; an error says what already applied, as for MySQL. Nullability is part of a ClickHouse type, so `nullable` wraps or unwraps `Nullable(…)`. An index's single `columns` entry is its expression and `method` its type. ClickHouse has no foreign keys, checks or triggers, can't change a primary key, and `create_table` makes a `MergeTree` ordered by the primary key.
 - Cloudflare D1 shares SQLite's plan but can't run `BEGIN` or turn foreign keys off, so it sends every statement as one batch, which D1 runs as a transaction. A rebuild starts with `PRAGMA defer_foreign_keys = ON` instead of turning foreign keys off, and D1 checks them when the batch ends. Dropping the old table would still fire the foreign keys that reference it, deleting or nulling rows through `ON DELETE` actions, so D1 refuses to rebuild a table any foreign key references, its own included. Errors can't name the change, and a rebuild's error names the table. `structure` reports no `size`.
+- Turso builds the same statements as Cloudflare D1, with the same limits, and runs them as one Hrana batch between `BEGIN IMMEDIATE` and `COMMIT`. libsql-server refuses `PRAGMA legacy_alter_table`, so a rebuild leaves it out, and rebuilding a table that a view or another table's trigger names fails and rolls back. `structure` reports no `size`.
 - Microsoft SQL Server runs everything in one transaction. Defaults are named constraints: changing or dropping one drops the existing constraint by its real name, and new ones are named `DF_<table>_<column>`. A new nullable column with a default fills existing rows. An identity column reports its default as `IDENTITY(seed,increment)`; it can be given when a column is created but not added to or removed from an existing one. Comments are `MS_Description` extended properties.
 - MongoDB takes `add_index`, whose `condition` is passed on as index options, `drop_index` and the three whole-table ops: `create_table` makes an empty collection and ignores its columns, and `truncate_table` deletes every document. `statements` are mongosh calls. Index changes can't be rolled back, so they run in order and an error says what already applied, as for MySQL.
 - Amazon DynamoDB takes only `create_table` and `drop_table`. `create_table` makes a table keyed on `primary_key`, a partition key and an optional sort key, whose columns' types must be `S`, `N` or `B`; other columns are ignored, billing is `PAY_PER_REQUEST`, and it waits up to 30 seconds for the table to become active. `truncate_table` is refused. `statements` are the API request as JSON after its name, `CreateTable {…}` or `DeleteTable {…}`.

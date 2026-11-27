@@ -1,6 +1,6 @@
 use crate::Error;
 use crate::engines::{
-    Session, clickhouse, d1, dynamodb, mongodb, mssql, mysql, postgres, redis, sqlite,
+    Session, clickhouse, d1, dynamodb, mongodb, mssql, mysql, postgres, redis, sqlite, turso,
 };
 use crate::params::{
     self, Alter, Apply, Browse, Cancel, Connect, EndSession, Execute, Explain, Graph, Import,
@@ -221,6 +221,46 @@ fn describe() -> Value {
                     "browse",
                     "sort",
                     "execute",
+                    "apply",
+                    "structure",
+                    "alter",
+                    "graph",
+                    "explain",
+                    "import",
+                ],
+            },
+            {
+                "id": "turso",
+                "name": "Turso",
+                "connection": "fields",
+                "fields": [
+                    {
+                        "id": turso::URL,
+                        "label": "URL",
+                        "kind": "text",
+                        "placeholder": "libsql://<db>-<org>.turso.io",
+                        "required": true,
+                        "default": null,
+                    },
+                    {
+                        "id": turso::AUTH_TOKEN,
+                        "label": "Auth Token",
+                        "kind": "secret",
+                        "placeholder": "Database token from turso db tokens create",
+                        "required": true,
+                        "default": null,
+                    },
+                ],
+                "default_port": null,
+                "tls": false,
+                "schemas": false,
+                "types": sqlite::structure::TYPES,
+                "dialect": "sqlite",
+                "features": [
+                    "browse",
+                    "sort",
+                    "execute",
+                    "sessions",
                     "apply",
                     "structure",
                     "alter",

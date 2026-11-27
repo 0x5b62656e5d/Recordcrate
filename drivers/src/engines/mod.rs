@@ -14,6 +14,7 @@ pub mod redis;
 pub mod sqlite;
 pub mod structure;
 pub mod tls;
+pub mod turso;
 
 use crate::Error;
 use crate::engines::graph::Diagram;
@@ -39,6 +40,7 @@ pub enum Session {
     Postgres(postgres::Session),
     Redis(redis::Session),
     Sqlite(sqlite::Session),
+    Turso(turso::Session),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -173,6 +175,11 @@ impl Session {
 
                 Ok((Session::Sqlite(session), connected))
             }
+            "turso" => {
+                let (session, connected) = turso::Session::connect(params).await?;
+
+                Ok((Session::Turso(session), connected))
+            }
             engine => Err(format!("Unknown engine: {}", engine).into()),
         }
     }
@@ -188,6 +195,7 @@ impl Session {
             Session::Postgres(session) => session.databases().await,
             Session::Redis(session) => session.databases().await.map_err(redis::clean),
             Session::Sqlite(session) => Ok(session.databases()),
+            Session::Turso(session) => Ok(session.databases()),
         }
     }
 
@@ -202,6 +210,7 @@ impl Session {
             Session::Postgres(session) => session.schemas(&params.database).await,
             Session::Redis(_) => Err("Redis has no schemas".into()),
             Session::Sqlite(_) => Err("SQLite has no schemas".into()),
+            Session::Turso(_) => Err("Turso has no schemas".into()),
         }
     }
 
@@ -219,6 +228,7 @@ impl Session {
             Session::Postgres(session) => session.objects(params).await,
             Session::Redis(_) => Ok(Vec::new()),
             Session::Sqlite(session) => session.objects().await,
+            Session::Turso(session) => session.objects(&params.database).await,
         }
     }
 
@@ -237,6 +247,7 @@ impl Session {
             Session::Postgres(session) => session.browse(params).await,
             Session::Redis(session) => session.browse(params).await.map_err(redis::clean),
             Session::Sqlite(session) => session.browse(params).await,
+            Session::Turso(session) => session.browse(params).await,
         }
     }
 
@@ -251,6 +262,7 @@ impl Session {
             Session::Postgres(session) => session.apply(params).await,
             Session::Redis(_) => Err("Redis key editing isn't supported yet".into()),
             Session::Sqlite(session) => session.apply(params).await,
+            Session::Turso(session) => session.apply(params).await,
         }
     }
 
@@ -265,6 +277,7 @@ impl Session {
             Session::Postgres(session) => session.structure(params).await,
             Session::Redis(_) => Err("Redis keys have no table structure".into()),
             Session::Sqlite(session) => session.structure(params).await,
+            Session::Turso(session) => session.structure(params).await,
         }
     }
 
@@ -279,6 +292,7 @@ impl Session {
             Session::Postgres(session) => session.alter(params).await,
             Session::Redis(_) => Err("Redis keys have no table structure".into()),
             Session::Sqlite(session) => session.alter(params).await,
+            Session::Turso(session) => session.alter(params).await,
         }
     }
 
@@ -293,6 +307,7 @@ impl Session {
             Session::Postgres(session) => session.graph(params).await,
             Session::Redis(_) => Err("Redis has no relationship graph".into()),
             Session::Sqlite(session) => session.graph().await,
+            Session::Turso(session) => session.graph(&params.database).await,
         }
     }
 
@@ -311,6 +326,7 @@ impl Session {
             Session::Postgres(session) => session.execute(params).await,
             Session::Redis(session) => session.execute(params).await.map_err(redis::clean),
             Session::Sqlite(session) => session.execute(params).await,
+            Session::Turso(session) => session.execute(params).await,
         }
     }
 
@@ -329,6 +345,7 @@ impl Session {
             Session::Postgres(session) => session.explain(params).await,
             Session::Redis(_) => Err("Redis can't explain commands".into()),
             Session::Sqlite(session) => session.explain(params).await,
+            Session::Turso(session) => session.explain(params).await,
         }
     }
 
@@ -352,6 +369,7 @@ impl Session {
             Session::Postgres(session) => session.import(params).await,
             Session::Redis(_) => Err("Redis can't import rows".into()),
             Session::Sqlite(session) => session.import(params).await,
+            Session::Turso(session) => session.import(params).await,
         };
 
         outcome.or_else(|err| {
@@ -379,6 +397,7 @@ impl Session {
 
                 Ok(())
             }
+            Session::Turso(_) => Err("Turso can't cancel queries".into()),
         }
     }
 
@@ -388,6 +407,7 @@ impl Session {
             Session::Postgres(session) => session.end_session(&params.session).await,
             Session::Clickhouse(session) => session.end_session(&params.session).await,
             Session::Mssql(session) => session.end_session(&params.session).await,
+            Session::Turso(session) => session.end_session(&params.session).await,
             Session::D1(_)
             | Session::Dynamodb(_)
             | Session::Mongodb(_)
