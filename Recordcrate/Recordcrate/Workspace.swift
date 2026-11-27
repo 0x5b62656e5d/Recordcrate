@@ -381,6 +381,11 @@ struct Editing: Equatable {
         leave(tabs.filter { $0.id == tab }) { [self] in closeTabs { $0.id == tab } }
     }
 
+    func moveTab(_ tab: Node, to target: Node) {
+        guard let from = tabs.firstIndex(where: { $0.id == tab }), let to = tabs.firstIndex(where: { $0.id == target }) else { return }
+        tabs.insert(tabs.remove(at: from), at: to)
+    }
+
     func selectTab(offset: Int) {
         guard let index = tabs.firstIndex(where: { $0.id == active }) else { return }
         selection = tabs[(index + offset + tabs.count) % tabs.count].id

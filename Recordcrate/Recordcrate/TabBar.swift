@@ -5,15 +5,28 @@ struct TabBar: View {
     @Environment(Workspace.self) private var workspace
     @Environment(\.colorScheme) private var colorScheme
     @State private var width: CGFloat = 0
+    @State private var dragging: Node?
+    @State private var offset: CGFloat = 0
+    @State private var moved = 0
+    @State private var isSettling = false
 
     var body: some View {
         let count = CGFloat(workspace.tabs.count)
+        let itemWidth = min(230, max(140, (width - count - 32) / count))
 
         ScrollView(.horizontal) {
             HStack(spacing: 0) {
                 ForEach(workspace.tabs) { tab in
-                    TabItem(tab: tab, width: min(230, max(140, (width - count - 32) / count)))
-                    Divider()
+                    let isDragged = dragging == tab.id
+                    HStack(spacing: 0) {
+                        TabItem(tab: tab, width: itemWidth)
+                        Divider()
+                    }
+                    .offset(x: isDragged ? offset : 0)
+                    .zIndex(isDragged ? 1 : 0)
+                    .shadow(color: .black.opacity(isDragged ? 0.25 : 0), radius: 6)
+                    .transaction { if isDragged && !isSettling { $0.animation = nil } }
+                    .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .global).onChanged { drag(tab.id, by: $0.translation.width, step: itemWidth + 1) }.onEnded { _ in drop() })
                 }
                 Button("New Query Tab", systemImage: "plus") { workspace.newQuery() }
                     .labelStyle(.iconOnly)
@@ -26,6 +39,31 @@ struct TabBar: View {
         .frame(height: 38)
         .background(Color(nsColor: .controlBackgroundColor).overlay(.black.opacity(colorScheme == .dark ? 0.3 : 0.08)))
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+    }
+
+    // The dragged tab follows the pointer; once it passes half a neighbour, the two swap places.
+    private func drag(_ id: Node, by translation: CGFloat, step: CGFloat) {
+        guard !isSettling else { return }
+        if dragging != id {
+            dragging = id
+            moved = 0
+        }
+        offset = translation - CGFloat(moved) * step
+        guard let index = workspace.tabs.firstIndex(where: { $0.id == id }) else { return }
+
+        let direction = offset > step / 2 ? 1 : offset < -step / 2 ? -1 : 0
+        guard direction != 0, workspace.tabs.indices.contains(index + direction) else { return }
+        withAnimation(.snappy(duration: 0.2)) { workspace.moveTab(id, to: workspace.tabs[index + direction].id) }
+        moved += direction
+        offset -= CGFloat(direction) * step
+    }
+
+    private func drop() {
+        isSettling = true
+        withAnimation(.snappy(duration: 0.2)) { offset = 0 } completion: {
+            dragging = nil
+            isSettling = false
+        }
     }
 }
 

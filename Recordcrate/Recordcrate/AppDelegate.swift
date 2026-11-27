@@ -28,6 +28,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // ⌃⇥ and ⌃⇧⇥ cycle tabs as in Safari and Xcode, alongside the configurable shortcuts.
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let modifiers = event.modifierFlags.intersection([.control, .shift, .option, .command])
+            guard let self, event.keyCode == 48, modifiers == .control || modifiers == [.control, .shift], event.window?.attachedSheet == nil else { return event }
+            workspace.selectTab(offset: modifiers.contains(.shift) ? -1 : 1)
+            return nil
+        }
         updater.start()
         workspace.showSettings = { [weak self] in self?.settingsWindow.show() }
         Task { await workspace.start() }
