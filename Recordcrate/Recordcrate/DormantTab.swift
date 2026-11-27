@@ -11,6 +11,7 @@ struct DormantTab: Identifiable {
         case .browse(let browse): browse.object.map { .object(saved.connection, saved.database, browse.schema, $0) } ?? .database(saved.connection, saved.database)
         case .query(let id, _, _): .query(saved.connection, id)
         case .graph: .graph(saved.connection, saved.database)
+        case .definition(let schema, let object): .definition(saved.connection, saved.database, schema, object)
         }
     }
 
@@ -19,6 +20,7 @@ struct DormantTab: Identifiable {
         case .browse(let browse): browse.object ?? saved.database
         case .query(_, let number, _): "Query \(number)"
         case .graph: "Relationships"
+        case .definition(_, let object): object.label
         }
     }
 
@@ -27,6 +29,7 @@ struct DormantTab: Identifiable {
         case .browse(let browse): browse.object == nil ? "key" : (browse.kind ?? .table).symbol
         case .query: "apple.terminal"
         case .graph: "point.3.connected.trianglepath.dotted"
+        case .definition(_, let object): object.kind.symbol
         }
     }
 }
@@ -45,9 +48,11 @@ extension Tab {
         case .graph(let tab):
             let focus = tab.mode == .around ? tab.focus : nil
             content = .graph(schema: tab.schema, table: focus?.name, tableSchema: focus?.schema)
+        case .definition(let tab):
+            content = .definition(schema: tab.id.schema, object: tab.object)
         case .dormant(let tab):
             return tab.saved
-        case .create, .definition:
+        case .create:
             return nil
         }
         return SavedTab(connection: ref.connection, database: ref.database, content: content)

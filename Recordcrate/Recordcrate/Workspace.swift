@@ -110,8 +110,8 @@ struct Editing: Equatable {
             switch selection {
             case .object:
                 openTab(selection)
-            case .definition(let id, _, _, let object):
-                openDefinition(selection, object: object, connection: id)
+            case .definition(_, _, _, let object):
+                openDefinition(selection, object: object)
             case .newTable, .graph:
                 active = selection
             case .database(let id, _) where has(id, .keys):
@@ -244,6 +244,8 @@ struct Editing: Equatable {
         case .graph(let schema, let table, let tableSchema):
             guard let process = processes[tab.id.connection], let engine = engine(of: tab.id.connection) else { return nil }
             return .graph(GraphTab(id: tab.id, schema: schema, focus: table.map { TableKey(schema: tableSchema, name: $0) }, hasSchemas: engine.schemas, process: process))
+        case .definition(_, let object):
+            return definitionTab(tab.id, object: object).map(Tab.definition)
         }
     }
 
@@ -800,14 +802,19 @@ struct Editing: Equatable {
         }
     }
 
-    private func openDefinition(_ node: Node, object: DatabaseObject, connection id: UUID) {
+    private func openDefinition(_ node: Node, object: DatabaseObject) {
         if !tabs.contains(where: { $0.id == node }) {
-            guard let process = processes[id], let engine = engine(of: id) else { return }
-            let tab = DefinitionTab(id: node, object: object, dialect: engine.dialect, process: process)
+            guard let tab = definitionTab(node, object: object) else { return }
             tabs.append(.definition(tab))
-            Task { await tab.load() }
         }
         active = node
+    }
+
+    private func definitionTab(_ node: Node, object: DatabaseObject) -> DefinitionTab? {
+        guard let process = processes[node.connection], let engine = engine(of: node.connection) else { return nil }
+        let tab = DefinitionTab(id: node, object: object, dialect: engine.dialect, process: process)
+        Task { await tab.load() }
+        return tab
     }
 
     // Opens a view's or routine's definition straight in a query tab, ready to change and run.
