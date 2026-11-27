@@ -164,6 +164,7 @@ struct Sidebar: View {
     private func relation(_ parent: Node, _ object: DatabaseObject) -> some View {
         let node = parent.object(object.name)
         let id = node.connection
+        let canChange = object.kind == .table && !isReadOnly(id)
 
         return Label(object.name, systemImage: object.kind.symbol)
             .listItemTint(.monochrome)
@@ -173,6 +174,17 @@ struct Sidebar: View {
                 if object.kind == .table, workspace.has(id, .import) {
                     Button("Import…") { workspace.startImport(into: node) }
                         .disabled(isReadOnly(id))
+                }
+                if object.kind == .table, workspace.has(id, .renameTable) || workspace.has(id, .copyTable) {
+                    Divider()
+                    if workspace.has(id, .renameTable) {
+                        Button("Rename Table…") { workspace.tableAction = TableAction(node: node, isCopy: false) }
+                            .disabled(!canChange)
+                    }
+                    if workspace.has(id, .copyTable) {
+                        Button("Duplicate Table…") { workspace.tableAction = TableAction(node: node, isCopy: true) }
+                            .disabled(!canChange)
+                    }
                 }
                 if object.kind == .table, workspace.has(id, .alter) {
                     Divider()
@@ -339,5 +351,60 @@ struct DropTableSheet: View {
         }
         .padding()
         .frame(width: 380)
+    }
+}
+
+struct TableAction: Identifiable {
+    let id = UUID()
+    let node: Node
+    let isCopy: Bool
+}
+
+struct TableActionSheet: View {
+    let action: TableAction
+
+    @Environment(Workspace.self) private var workspace
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var includesRows = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(action.isCopy ? "Duplicate \(current)" : "Rename \(current)")
+                .font(.headline)
+            TextField("Name", text: $name, prompt: Text("New name"))
+                .textFieldStyle(.roundedBorder)
+                .onSubmit(run)
+            if action.isCopy {
+                Toggle("Copy its rows too", isOn: $includesRows)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button(action.isCopy ? "Duplicate" : "Rename", action: run)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!isValid)
+            }
+        }
+        .padding()
+        .frame(width: 380)
+        .onAppear { name = action.isCopy ? "\(current)_copy" : current }
+    }
+
+    private var current: String {
+        if case .object(_, _, _, let name) = action.node { name } else { "" }
+    }
+
+    private var isValid: Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        return !trimmed.isEmpty && trimmed != current
+    }
+
+    private func run() {
+        guard isValid else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        dismiss()
+        if action.isCopy { workspace.copyTable(action.node, as: trimmed, data: includesRows) } else { workspace.renameTable(action.node, to: trimmed) }
     }
 }

@@ -87,6 +87,7 @@ struct Editing: Equatable {
     var askingPassword: SavedConnection?
     var deleting: SavedConnection?
     var dropping: Node?
+    var tableAction: TableAction?
     var queries = 0
     var showsInspector = false
     var textZoom = EditorSettings(.standard).zoom
@@ -813,6 +814,34 @@ struct Editing: Equatable {
             do {
                 let ddl = try await process.definition(database: database, schema: schema, object: object)
                 newQuery(ddl, on: DatabaseRef(connection: id, database: database))
+            } catch {
+                NSAlert(error: error).runModal()
+            }
+        }
+    }
+
+    func renameTable(_ node: Node, to name: String) {
+        changeTable(node, .renameTable(name), action: "Rename") { [self] in
+            closeTabs { $0.id == node }
+            selection = node.parent.object(name)
+        }
+    }
+
+    func copyTable(_ node: Node, as name: String, data: Bool) {
+        changeTable(node, .copyTable(name: name, data: data), action: "Copy") { [self] in selection = node.parent.object(name) }
+    }
+
+    private func changeTable(_ node: Node, _ change: AlterChange, action: String, then done: @escaping () -> Void) {
+        guard case .object(let id, let database, let schema, let name) = node, let process = processes[id], let connection = connection(id) else { return }
+        Task {
+            do {
+                if connection.safeMode == .confirmWrites {
+                    let preview = try await process.alter(AlterRequest(database: database, schema: schema, object: name, preview: true, changes: [change]))
+                    guard confirmWrites("\(action) \(name)?", sql: preview.statements.map { $0 + ";" }.joined(separator: "\n\n"), dialect: engine(of: id)?.dialect ?? .postgres, action: action) else { return }
+                }
+                _ = try await process.alter(AlterRequest(database: database, schema: schema, object: name, preview: false, changes: [change]))
+                await load(.database(id, database))
+                done()
             } catch {
                 NSAlert(error: error).runModal()
             }
