@@ -91,7 +91,7 @@ public nonisolated enum AppCommand: String, CaseIterable, Sendable {
     case createTable, showRelationships
     case zoomIn, zoomOut, zoomToFit
 
-    public static let groups = ["General", "Connections", "Tabs", "Query", "Editing", "Table", "Graph"]
+    public static let groups = ["General", "Connections", "Tabs", "Query", "Editing", "Table", "Graph", "View"]
 
     public var title: String { info.title }
     public var group: String { info.group }
@@ -127,9 +127,9 @@ public nonisolated enum AppCommand: String, CaseIterable, Sendable {
         case .export: ("Export…", "Table", Shortcut("e", [.shift, .command]))
         case .createTable: ("Create Table…", "Table", nil)
         case .showRelationships: ("Show Relationships", "Graph", nil)
-        case .zoomIn: ("Zoom In", "Graph", Shortcut("="))
-        case .zoomOut: ("Zoom Out", "Graph", Shortcut("-"))
-        case .zoomToFit: ("Zoom to Fit", "Graph", Shortcut("0"))
+        case .zoomIn: ("Zoom In", "View", Shortcut("="))
+        case .zoomOut: ("Zoom Out", "View", Shortcut("-"))
+        case .zoomToFit: ("Actual Size", "View", Shortcut("0"))
         }
     }
 }

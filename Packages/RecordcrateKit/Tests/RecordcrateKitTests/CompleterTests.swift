@@ -100,5 +100,8 @@ struct EditorSettingsTests {
         let settings = EditorSettings(defaults)
         #expect(settings.fontSize == 15 && !settings.wraps && settings.keywordCase == .lower)
         #expect(settings.formatting.keywordCase == .lower)
+        defaults.set(40, forKey: EditorSettings.Key.zoom)
+        #expect(EditorSettings(defaults).zoom == EditorSettings.zooms.upperBound)
+        #expect(EditorSettings(defaults).editorFontSize == 15 + Double(EditorSettings.zooms.upperBound))
     }
 }

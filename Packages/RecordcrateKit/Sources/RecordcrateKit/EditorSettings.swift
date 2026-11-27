@@ -17,11 +17,13 @@ public nonisolated struct EditorSettings: Equatable, Sendable {
         public static let spaces = "editorSpaces"
         public static let keywordCase = "editorKeywordCase"
         public static let lineWidth = "formatterLineWidth"
+        public static let zoom = "textZoom"
     }
 
     public static let standard = EditorSettings()
     public static let tabWidths = [2, 4, 8]
     public static let lineWidths = [60, 80, 100, 120]
+    public static let zooms = -4...12
 
     // An empty font name is the system's monospaced font.
     public var font = ""
@@ -35,6 +37,8 @@ public nonisolated struct EditorSettings: Equatable, Sendable {
     public var spaces = true
     public var keywordCase = KeywordCase.upper
     public var lineWidth = 80
+    // Points added to every content font by ⌘+ and ⌘−, so the editor and the grid keep their difference.
+    public var zoom = 0
 
     public init() {}
 
@@ -51,6 +55,11 @@ public nonisolated struct EditorSettings: Equatable, Sendable {
         spaces = defaults.object(forKey: Key.spaces) as? Bool ?? standard.spaces
         keywordCase = defaults.string(forKey: Key.keywordCase).flatMap(KeywordCase.init) ?? standard.keywordCase
         lineWidth = defaults.object(forKey: Key.lineWidth) as? Int ?? standard.lineWidth
+        zoom = (defaults.object(forKey: Key.zoom) as? Int).map { min(max($0, Self.zooms.lowerBound), Self.zooms.upperBound) } ?? standard.zoom
+    }
+
+    public var editorFontSize: Double {
+        fontSize + Double(zoom)
     }
 
     public var formatting: SQLFormatter.Options {
