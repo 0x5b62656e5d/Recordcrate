@@ -14,6 +14,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             SettingsDataSection()
         },
+        SettingsPane("Query Editor", systemImage: "text.cursor") {
+            EditorSettingsView()
+        },
         SettingsPane("Keyboard", systemImage: "keyboard") {
             KeyboardSettings(shortcuts: shortcuts)
         },

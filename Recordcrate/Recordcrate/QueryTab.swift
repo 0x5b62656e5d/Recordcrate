@@ -48,6 +48,7 @@ import RecordcrateKit
         self.history = history
         editor = Editor(dialect: engine.dialect, string: text)
         editor.catalog = { [weak self] completer, context in self?.catalog(completer, context) ?? Catalog() }
+        editor.run = { [weak self] range in self?.run([range]) }
     }
 
     var name: String {

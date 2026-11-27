@@ -3,7 +3,6 @@ import RecordcrateKit
 import SwiftUI
 
 final class Editor: NSObject, NSTextViewDelegate {
-    private static let font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
     private static let colors: [Token.Kind: NSColor] = [
         .keyword: .systemPink,
         .string: .systemOrange,
@@ -13,27 +12,39 @@ final class Editor: NSObject, NSTextViewDelegate {
         .parameter: .systemPurple,
     ]
 
-    let scroll = NSTextView.scrollableTextView()
+    let scroll = NSScrollView()
     let lexer: SQLLexer
     var catalog: ((Completer, Completer.Context) -> Catalog)?
     var changed = {}
+    var run: ((NSRange) -> Void)? { didSet { apply(settings) } }
+    private let textView = EditorTextView(usingTextLayoutManager: false)
+    private var gutter: Gutter?
+    private var settings = EditorSettings(.standard)
+    private let wraps: Bool?
+    private var font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
     private let undo = UndoManager()
     private var isTyping = false
     private var isWaiting = false
     private lazy var popup = CompletionPopup { [weak self] in self?.accept($0) }
 
     var text: NSTextView {
-        scroll.documentView as? NSTextView ?? NSTextView()
+        textView
     }
 
-    init(dialect: Dialect, string: String = "", isEditable: Bool = true) {
+    init(dialect: Dialect, string: String = "", isEditable: Bool = true, wraps: Bool? = nil) {
         lexer = SQLLexer(dialect: dialect)
+        self.wraps = wraps
         super.init()
 
-        let text = text
+        let text = textView
+        text.minSize = .zero
+        text.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
+        text.isVerticallyResizable = true
+        text.autoresizingMask = .width
+        scroll.documentView = text
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = true
         text.delegate = self
-        text.font = Self.font
-        text.typingAttributes = [.font: Self.font, .foregroundColor: NSColor.textColor]
         text.selectedTextAttributes = [.backgroundColor: NSColor.selectedTextBackgroundColor]
         text.isRichText = false
         text.importsGraphics = false
@@ -53,7 +64,61 @@ final class Editor: NSObject, NSTextViewDelegate {
         text.textContainerInset = NSSize(width: 6, height: 8)
         text.string = string
         text.isEditable = isEditable
+        if isEditable {
+            let gutter = Gutter(scroll: scroll, text: text)
+            gutter.run = { [weak self] start in self?.runStatement(at: start) }
+            scroll.verticalRulerView = gutter
+            self.gutter = gutter
+        }
+        apply(EditorSettings(.standard))
+        NotificationCenter.default.addObserver(self, selector: #selector(defaultsChanged), name: UserDefaults.didChangeNotification, object: nil)
+    }
+
+    @objc private func defaultsChanged() {
+        var settings = EditorSettings(.standard)
+        settings.wraps = wraps ?? settings.wraps
+        if settings != self.settings { apply(settings) }
+    }
+
+    private func apply(_ settings: EditorSettings) {
+        var settings = settings
+        settings.wraps = wraps ?? settings.wraps
+        self.settings = settings
+        font = NSFont(name: settings.font, size: settings.fontSize) ?? .monospacedSystemFont(ofSize: settings.fontSize, weight: .regular)
+        let text = textView
+        text.font = font
+        text.typingAttributes = [.font: font, .foregroundColor: NSColor.textColor, .paragraphStyle: paragraph]
+        text.highlightsLine = settings.currentLine && text.isEditable
+
+        text.textContainer?.widthTracksTextView = settings.wraps
+        text.isHorizontallyResizable = !settings.wraps
+        scroll.hasHorizontalScroller = !settings.wraps
+        text.autoresizingMask = settings.wraps ? .width : []
+        if settings.wraps {
+            text.frame.size.width = scroll.contentSize.width
+            text.textContainer?.containerSize = NSSize(width: scroll.contentSize.width, height: .greatestFiniteMagnitude)
+        } else {
+            text.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
+        }
+
+        gutter?.showsNumbers = settings.lineNumbers
+        gutter?.showsRuns = settings.runButtons && run != nil
+        scroll.hasVerticalRuler = gutter?.isNeeded == true
+        scroll.rulersVisible = gutter?.isNeeded == true
         highlight()
+        text.needsDisplay = true
+    }
+
+    private var paragraph: NSParagraphStyle {
+        let style = NSMutableParagraphStyle()
+        style.tabStops = []
+        style.defaultTabInterval = CGFloat(settings.tabWidth) * (" " as NSString).size(withAttributes: [.font: font]).width
+        return style
+    }
+
+    private func runStatement(at start: Int) {
+        guard let range = lexer.statements(in: text.string).first(where: { $0.location == start }) else { return }
+        run?(range)
     }
 
     func show(_ string: String) {
@@ -82,7 +147,7 @@ final class Editor: NSObject, NSTextViewDelegate {
         let selection = text.selectedRange()
         let range = selection.length > 0 ? selection : NSRange(location: 0, length: (text.string as NSString).length)
         let source = (text.string as NSString).substring(with: range)
-        let formatted = SQLFormatter(lexer: lexer).format(source)
+        let formatted = SQLFormatter(lexer: lexer, options: settings.formatting).format(source)
         guard formatted != source else { return }
         replace(range, with: formatted)
         if selection.length > 0 { text.setSelectedRange(NSRange(location: range.location, length: (formatted as NSString).length)) }
@@ -102,6 +167,13 @@ final class Editor: NSObject, NSTextViewDelegate {
 
     func textViewDidChangeSelection(_ notification: Notification) {
         if !isTyping { hideCompletions() }
+        markStatement()
+        textView.needsDisplay = true
+        gutter?.needsDisplay = true
+    }
+
+    func textDidBeginEditing(_ notification: Notification) {
+        textView.needsDisplay = true
     }
 
     func textDidEndEditing(_ notification: Notification) {
@@ -119,6 +191,12 @@ final class Editor: NSObject, NSTextViewDelegate {
             popup.move(-1)
         case #selector(NSResponder.insertNewline) where popup.isVisible, #selector(NSResponder.insertTab) where popup.isVisible:
             if let selected = popup.selected { accept(selected) }
+        case #selector(NSResponder.insertTab) where settings.spaces:
+            let string = text.string as NSString
+            let location = text.selectedRange().location
+            let newline = string.rangeOfCharacter(from: .newlines, options: .backwards, range: NSRange(location: 0, length: location))
+            let start = newline.location == NSNotFound ? 0 : NSMaxRange(newline)
+            text.insertText(String(repeating: " ", count: settings.tabWidth - (location - start) % settings.tabWidth), replacementRange: text.selectedRange())
         default:
             return false
         }
@@ -155,13 +233,13 @@ final class Editor: NSObject, NSTextViewDelegate {
     private func complete(_ context: Completer.Context) {
         guard let catalog else { return }
         isWaiting = true
-        let completer = Completer(lexer: lexer)
+        let completer = Completer(lexer: lexer, keywordCase: settings.keywordCase)
         popup.show(completer.completions(for: context, in: catalog(completer, context)), at: context.range, in: text)
     }
 
     private func context() -> Completer.Context? {
         let selection = text.selectedRange()
-        return selection.length == 0 ? Completer(lexer: lexer).context(in: text.string, at: selection.location) : nil
+        return selection.length == 0 ? Completer(lexer: lexer, keywordCase: settings.keywordCase).context(in: text.string, at: selection.location) : nil
     }
 
     private func accept(_ completion: Completion) {
@@ -177,11 +255,29 @@ final class Editor: NSObject, NSTextViewDelegate {
         let tokens = lexer.tokens(in: storage.string)
 
         storage.beginEditing()
-        storage.addAttributes([.font: Self.font, .foregroundColor: NSColor.textColor], range: NSRange(location: 0, length: storage.length))
+        storage.addAttributes([.font: font, .foregroundColor: NSColor.textColor, .paragraphStyle: paragraph], range: NSRange(location: 0, length: storage.length))
         for token in tokens {
             if let color = Self.colors[token.kind] { storage.addAttribute(.foregroundColor, value: color, range: token.range) }
         }
         storage.endEditing()
+
+        guard let gutter else { return }
+        let units = Array(storage.string.utf16)
+        let lines = [0] + units.indices.filter { units[$0] == 0x0A }.map { $0 + 1 }
+        gutter.update(lines: lines, starts: lexer.statements(in: storage.string).map(\.location), fontSize: font.pointSize)
+        markStatement()
+    }
+
+    // A faint background behind the statement Run would run.
+    private func markStatement() {
+        guard let layoutManager = textView.layoutManager else { return }
+        let length = (text.string as NSString).length
+        layoutManager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: NSRange(location: 0, length: length))
+        let selection = text.selectedRange()
+        guard settings.currentStatement, text.isEditable, selection.length == 0,
+              let statement = lexer.statement(at: selection.location, in: text.string),
+              selection.location >= statement.location, selection.location <= NSMaxRange(statement) else { return }
+        layoutManager.addTemporaryAttribute(.backgroundColor, value: NSColor.controlAccentColor.withAlphaComponent(0.1), forCharacterRange: statement)
     }
 }
 
@@ -199,9 +295,10 @@ struct EditorView: NSViewRepresentable {
 struct SQLView: NSViewRepresentable {
     let text: String
     let dialect: Dialect
+    var wraps: Bool?
 
     func makeCoordinator() -> Editor {
-        Editor(dialect: dialect, isEditable: false)
+        Editor(dialect: dialect, isEditable: false, wraps: wraps)
     }
 
     func makeNSView(context: Context) -> NSScrollView {
