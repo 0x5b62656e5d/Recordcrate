@@ -19,8 +19,11 @@ pub enum Operation {
 
 pub async fn apply(session: &Session, params: &Apply) -> Result<Applied, Error> {
     let object: &str = required(&params.object, "object")?;
-    let collection: Collection<Document> =
-        session.client.database(&params.database).collection(object);
+    let collection: Collection<Document> = session
+        .client()
+        .await
+        .database(&params.database)
+        .collection(object);
     let sampled: Vec<Document> = sample(&collection).await?;
     let fields: Vec<(String, &str)> = types(&sampled);
 
@@ -41,7 +44,7 @@ pub async fn apply(session: &Session, params: &Apply) -> Result<Applied, Error> 
         });
     }
 
-    let mut client: ClientSession = session.client.start_session().await?;
+    let mut client: ClientSession = session.client().await.start_session().await?;
     if session.transactions {
         client.start_transaction().await?;
     }

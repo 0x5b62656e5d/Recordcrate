@@ -50,7 +50,7 @@ pub async fn definition(session: &Session, params: &Source) -> Result<String, Er
     if params.kind != "view" {
         return Err(unrenderable("MongoDB", &params.kind));
     }
-    let database: Database = session.client.database(&params.database);
+    let database: Database = session.client().await.database(&params.database);
     let info: Document = info(&database, &params.object).await?;
     if !is_view(&info) {
         return Err(format!("No such view: {}", params.object).into());
@@ -64,7 +64,7 @@ pub async fn definition(session: &Session, params: &Source) -> Result<String, Er
 
 pub async fn structure(session: &Session, params: &Structure) -> Result<Definition, Error> {
     let object: &str = required(&params.object, "object")?;
-    let database: Database = session.client.database(&params.database);
+    let database: Database = session.client().await.database(&params.database);
     let info: Document = info(&database, object).await?;
     let view: bool = is_view(&info);
     let collection: Collection<Document> = database.collection(object);
@@ -106,7 +106,7 @@ pub async fn structure(session: &Session, params: &Structure) -> Result<Definiti
 pub async fn alter(session: &Session, params: &Alter) -> Result<Altered, Error> {
     let object: &str = required(&params.object, "object")?;
     alone(&params.changes)?;
-    let database: Database = session.client.database(&params.database);
+    let database: Database = session.client().await.database(&params.database);
     let copying: bool = params
         .changes
         .iter()
@@ -136,7 +136,7 @@ pub async fn alter(session: &Session, params: &Alter) -> Result<Altered, Error> 
         return Ok(Altered { statements });
     }
 
-    let admin: Database = session.client.database("admin");
+    let admin: Database = session.client().await.database("admin");
     let mut applied: Vec<usize> = Vec::new();
     for step in &steps {
         if let Err(err) = run(&database, &admin, object, &step.edit).await {

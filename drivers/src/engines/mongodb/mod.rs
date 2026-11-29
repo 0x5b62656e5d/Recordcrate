@@ -10,7 +10,7 @@ use crate::Error;
 use crate::engines::import::Imported;
 use crate::engines::plan::Explanation;
 use crate::engines::queries::{CANCELLED, Queries};
-use crate::engines::reconnect;
+use crate::engines::reconnect::{self, CHECK_TIMEOUT, Idle};
 use crate::engines::results::Results;
 use crate::engines::structure::{Altered, Definition};
 use crate::engines::{
@@ -28,7 +28,7 @@ use mongodb::results::{CollectionSpecification, CollectionType};
 use mongodb::{Client, Collection, Cursor, Database};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::Notify;
 
@@ -66,8 +66,10 @@ pub const TYPES: [&str; 14] = [
 ];
 
 pub struct Session {
-    pub client: Client,
+    client: Mutex<Client>,
     pub database: String,
+    idle: Idle,
+    options: Box<ClientOptions>,
     pub queries: Queries<Arc<Notify>>,
     pub read_only: bool,
     pub results: Arc<Results<execute::Tail>>,
@@ -89,7 +91,7 @@ impl Session {
         }
 
         let address: String = address(&params)?;
-        let (client, hello): (Client, Document) = match mode {
+        let (client, hello, options): (Client, Document, ClientOptions) = match mode {
             TlsMode::Disable => open(&address, None, CONNECT_TIMEOUT).await?,
             TlsMode::Prefer => {
                 let secure: TlsSetting = tls(mode, &params.tls)?;
@@ -122,8 +124,10 @@ impl Session {
         log::info!("Connected to {} on {}", database, server);
 
         let session: Session = Session {
-            client,
+            client: Mutex::new(client),
             database: database.clone(),
+            idle: Idle::default(),
+            options: Box::new(options),
             queries: Queries::default(),
             read_only: params.read_only,
             results: Arc::default(),
@@ -140,9 +144,41 @@ impl Session {
         ))
     }
 
+    fn current(&self) -> Client {
+        self.client
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    // The driver's own monitor takes over 20 seconds to notice a connection that died silently, e.g. while the Mac slept.
+    pub async fn client(&self) -> Client {
+        let stale: bool = self.idle.is_stale();
+        self.idle.touch();
+        let client: Client = self.current();
+        if !stale || answers(&client).await {
+            return client;
+        }
+
+        match Client::with_options(*self.options.clone()) {
+            Ok(fresh) => {
+                log::info!("Opening new connections after an idle connection failed its check");
+                *self.client.lock().unwrap_or_else(PoisonError::into_inner) = fresh.clone();
+
+                fresh
+            }
+            Err(err) => {
+                log::warn!("Could not open new connections: {}", err);
+
+                client
+            }
+        }
+    }
+
     pub async fn databases(&self) -> Result<Vec<Named>, Error> {
         let mut names: Vec<String> = match self
-            .client
+            .client()
+            .await
             .list_database_names()
             .authorized_databases(true)
             .await
@@ -164,7 +200,8 @@ impl Session {
 
     pub async fn objects(&self, database: &str) -> Result<Vec<Object>, Error> {
         let mut cursor: Cursor<CollectionSpecification> = self
-            .client
+            .client()
+            .await
             .database(database)
             .list_collections()
             .authorized_collections(true)
@@ -191,7 +228,7 @@ impl Session {
 
     pub async fn browse(&self, params: Browse) -> Result<Page, Error> {
         let object: &str = required(&params.object, "object")?;
-        let database: Database = self.client.database(&params.database);
+        let database: Database = self.client().await.database(&params.database);
         let view: bool = is_view(&info(&database, object).await?);
         let filter: Document = filter(&params.filter)?;
         let offset: i64 = offset(&params.page)?;
@@ -287,9 +324,10 @@ impl Session {
         }
 
         let comment: String = format!("{}{}", COMMENT_PREFIX, params.query_id);
+        let client: Client = self.client().await;
         let outcome: Result<(Outcome, Option<execute::Tail>), Error> = tokio::select! {
             outcome = execute::run(
-                &self.client,
+                &client,
                 &params.database,
                 &statement,
                 params.limit as usize,
@@ -329,7 +367,7 @@ impl Session {
         }
 
         let comment: String = format!("{}{}", COMMENT_PREFIX, params.query_id);
-        let database: Database = self.client.database(&params.database);
+        let database: Database = self.client().await.database(&params.database);
         let outcome: Result<Explanation, Error> = tokio::select! {
             outcome = explain::explain(&database, &statement, params.analyze, &comment) => {
                 outcome.map_err(clean)
@@ -365,7 +403,7 @@ impl Session {
     }
 
     async fn kill(&self, comment: &str) {
-        let admin: Database = self.client.database("admin");
+        let admin: Database = self.current().database("admin");
         let found: Result<Document, mongodb::error::Error> = admin
             .run_command(doc! {
                 "currentOp": 1,
@@ -474,19 +512,36 @@ async fn open(
     address: &str,
     tls: Option<TlsSetting>,
     timeout: Duration,
-) -> Result<(Client, Document), Error> {
+) -> Result<(Client, Document, ClientOptions), Error> {
     let mut options: ClientOptions = ClientOptions::parse(address).await?;
     options.app_name = Some(APPLICATION_NAME.to_string());
     options.connect_timeout = Some(timeout);
     options.server_selection_timeout = Some(timeout);
     options.tls = Some(tls.unwrap_or(TlsSetting::Disabled));
-    let client: Client = Client::with_options(options)?;
+    let client: Client = Client::with_options(options.clone())?;
     let hello: Document = client
         .database("admin")
         .run_command(doc! { "hello": 1 })
         .await?;
 
-    Ok((client, hello))
+    Ok((client, hello, options))
+}
+
+async fn answers(client: &Client) -> bool {
+    let admin: Database = client.database("admin");
+    match tokio::time::timeout(CHECK_TIMEOUT, admin.run_command(doc! { "ping": 1 })).await {
+        Ok(Ok(_)) => true,
+        Ok(Err(err)) => {
+            log::info!("An idle connection failed its check: {}", err);
+
+            false
+        }
+        Err(_) => {
+            log::info!("An idle connection didn't answer its check");
+
+            false
+        }
+    }
 }
 
 async fn first_database(client: &Client) -> String {

@@ -25,7 +25,6 @@ const IDLE_ROWS: u32 = 5_000;
 const IN_FLIGHT: Duration = Duration::from_millis(1000);
 const KEPT_SESSION: &str = "reconnect-kept";
 const LOST_CHANGE: &str = "The connection to the server was lost. It has been reopened; the change may or may not have been saved.";
-const MONITORED_WAKE_LIMIT: Duration = Duration::from_secs(40);
 const LOST_SESSION: &str = "The connection to the server was lost and has been reopened. This tab's transaction, temporary tables and session settings are gone. Run the statement again.";
 const SESSION: &str = "reconnect-tab";
 const SCENARIO_LIMIT: Duration = Duration::from_secs(300);
@@ -777,13 +776,6 @@ impl Target {
         )
     }
 
-    fn wake_limit(&self) -> Duration {
-        match self.label {
-            "mongodb" => MONITORED_WAKE_LIMIT,
-            _ => WAKE_LIMIT,
-        }
-    }
-
     fn holds_sessions_on_server(&self) -> bool {
         matches!(self.label, "clickhouse" | "turso")
     }
@@ -1163,7 +1155,7 @@ async fn idle_scenario(mut target: Target) -> Vec<String> {
     check(
         &mut failures,
         "read on a dead idle connection",
-        outcome.is_ok() && started.elapsed() < target.wake_limit(),
+        outcome.is_ok() && started.elapsed() < WAKE_LIMIT,
         format!("{:?} after {:?}", outcome.err(), started.elapsed()),
     );
 

@@ -10,7 +10,7 @@ use mongodb::{ClientSession, Collection, Database};
 
 pub async fn import(session: &Session, params: &Import) -> Result<Imported, Error> {
     let object: &str = required(&params.object, "object")?;
-    let database: Database = session.client.database(&params.database);
+    let database: Database = session.client().await.database(&params.database);
     info(&database, object).await?;
     let collection: Collection<Document> = database.collection(object);
     let fields: Vec<(String, &str)> = types(&sample(&collection).await?);
@@ -26,7 +26,7 @@ pub async fn import(session: &Session, params: &Import) -> Result<Imported, Erro
         return Ok(Imported::all(0));
     }
 
-    let mut client: ClientSession = session.client.start_session().await?;
+    let mut client: ClientSession = session.client().await.start_session().await?;
     if session.transactions {
         client.start_transaction().await?;
     }
