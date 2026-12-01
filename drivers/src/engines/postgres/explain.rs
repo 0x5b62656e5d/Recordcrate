@@ -37,8 +37,10 @@ pub fn sql(flavor: Flavor, statement: &str, analyze: bool) -> String {
     let prefix: &str = match (flavor, analyze) {
         (Flavor::Cockroach, false) => "EXPLAIN (PLAN)",
         (Flavor::Cockroach, true) => "EXPLAIN ANALYZE (PLAN)",
-        (Flavor::Postgres, false) => "EXPLAIN (FORMAT JSON, VERBOSE false)",
-        (Flavor::Postgres, true) => "EXPLAIN (FORMAT JSON, VERBOSE false, ANALYZE, BUFFERS)",
+        (Flavor::Postgres | Flavor::Yugabyte, false) => "EXPLAIN (FORMAT JSON, VERBOSE false)",
+        (Flavor::Postgres | Flavor::Yugabyte, true) => {
+            "EXPLAIN (FORMAT JSON, VERBOSE false, ANALYZE, BUFFERS)"
+        }
     };
 
     format!("{} {}", prefix, statement)
@@ -47,7 +49,7 @@ pub fn sql(flavor: Flavor, statement: &str, analyze: bool) -> String {
 pub fn read(flavor: Flavor, text: String) -> Result<Explanation, Error> {
     let nodes: Vec<Node> = match flavor {
         Flavor::Cockroach => tree(&text),
-        Flavor::Postgres => serde_json::from_str::<Vec<Value>>(&text)?
+        Flavor::Postgres | Flavor::Yugabyte => serde_json::from_str::<Vec<Value>>(&text)?
             .iter()
             .map(root)
             .collect(),

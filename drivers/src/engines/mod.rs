@@ -215,7 +215,7 @@ impl Session {
 
                 Ok((Session::Mssql(session), connected))
             }
-            "mysql" | "mariadb" => {
+            "mysql" | "mariadb" | "tidb" => {
                 let (session, connected) = mysql::Session::connect(params).await?;
 
                 Ok((Session::Mysql(session), connected))
@@ -225,7 +225,7 @@ impl Session {
 
                 Ok((Session::Oracle(session), connected))
             }
-            "postgres" | "cockroachdb" => {
+            "postgres" | "cockroachdb" | "yugabytedb" => {
                 let (session, connected) = postgres::Session::connect(params).await?;
 
                 Ok((Session::Postgres(session), connected))

@@ -118,6 +118,13 @@ macro_rules! both {
                     super::$name(server).await;
                 }
             }
+
+            #[tokio::test]
+            async fn tidb() {
+                if let Some(server) = super::server("TIDB_URL", "tidb") {
+                    super::$name(server).await;
+                }
+            }
         }
     };
 }

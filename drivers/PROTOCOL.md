@@ -258,6 +258,7 @@ What each engine lists besides tables and views:
 |---|---|---|---|---|
 | PostgreSQL | yes | `pg_proc` functions and procedures, without aggregates, window functions or anything an extension owns; `signature` is `oidvectortypes`, e.g. `integer, text` | yes, without those an identity column owns; a `serial` column's sequence is listed | enums, domains and composite types that don't back a table, without extension types |
 | CockroachDB | yes | as PostgreSQL, with CockroachDB's type names, e.g. `int4, string` | as PostgreSQL | enums and composite types |
+| YugabyteDB | as PostgreSQL | as PostgreSQL | as PostgreSQL | as PostgreSQL |
 | MySQL | – | `information_schema.ROUTINES`; `signature` lists each parameter's type, with `OUT` or `INOUT` before those that aren't `IN`, e.g. `int, OUT int` | – | – |
 | MariaDB | – | as MySQL, e.g. `int(11), OUT int(11)` | yes | – |
 | Microsoft SQL Server | – | scalar, inline and table-valued functions and procedures; `signature` lists each parameter's type, with `OUTPUT` after output parameters, e.g. `int, decimal(10,2) OUTPUT` | yes | alias and table types |
@@ -557,6 +558,8 @@ PostgreSQL uses `EXPLAIN (FORMAT JSON)`, with `ANALYZE` and `BUFFERS`. Planning 
 
 CockroachDB uses the text of `EXPLAIN`, which has no costs, and doesn't report a node's inclusive time.
 
+YugabyteDB explains as PostgreSQL. A filter it pushes down to storage shows as `Storage Filter`, without `Rows Removed by Filter`.
+
 MySQL uses `EXPLAIN FORMAT=TREE`. Servers before 8.0.16 and statements that can't be shown as a tree, such as a single-table `DELETE`, fall back to one flat node per row of tabular `EXPLAIN`. Analyzing needs 8.0.18 and a statement MySQL can analyze. MariaDB uses `EXPLAIN FORMAT=JSON` and `ANALYZE FORMAT=JSON`, whose times are per operation rather than inclusive.
 
 SQLite, Cloudflare D1 and Turso use `EXPLAIN QUERY PLAN`, which has no numbers.
@@ -760,6 +763,7 @@ Changes a table's structure in one go, in the order given. With `"preview": true
 - MySQL and MariaDB can't roll back DDL, so they put every change except trigger drops into one `ALTER TABLE` statement, which InnoDB applies as a whole. Trigger drops run after it, and if one fails the error also says what already applied, e.g. `"Change 3: … (changes 1, 2 already applied)"`.
 - Oracle Database commits around every DDL statement, so it runs the statements one by one, and an error says what already applied, as for MySQL. A column's type, default and nullability change in one `MODIFY`; a dropped default becomes `DEFAULT NULL`, since Oracle can't remove one. Foreign keys take `no action`, `cascade` or `set null` on delete and no update action. `index_methods` are `btree` and `bitmap`, and there are no partial indexes. A new primary key is named `<table>_PK`. A comment set to `""` is removed. It copies a table with `CREATE TABLE … AS SELECT … WHERE 1 = 0`, which keeps types and `NOT NULL`, then adds the defaults, the primary key, unique constraints and checks, letting the server name the constraints, and the indexes, named as for SQLite, then runs `INSERT … SELECT` over every column that isn't virtual. Identity columns become plain columns in the copy. It renames with `ALTER TABLE … RENAME TO …`.
 - CockroachDB commits schema changes outside the surrounding transaction, so it runs the statements one by one. If one fails, the error says what already applied, as for MySQL. It changes a primary key with `ALTER PRIMARY KEY`, which keeps the old key as a unique index, and can't drop one, since every CockroachDB table has a primary key.
+- YugabyteDB commits each schema change on its own too, so it runs the statements one by one as CockroachDB does. Its indexes report the `lsm` method.
 - ClickHouse can't roll back DDL either. It puts column changes into one `ALTER TABLE`, except renames, which run as statements of their own because ClickHouse won't rename and change a column at once; an error says what already applied, as for MySQL. Nullability is part of a ClickHouse type, so `nullable` wraps or unwraps `Nullable(…)`. An index's single `columns` entry is its expression and `method` its type. ClickHouse has no foreign keys, checks or triggers, can't change a primary key, and `create_table` makes a `MergeTree` ordered by the primary key.
 - Cloudflare D1 shares SQLite's plan but can't run `BEGIN` or turn foreign keys off, so it sends every statement as one batch, which D1 runs as a transaction. A rebuild starts with `PRAGMA defer_foreign_keys = ON` instead of turning foreign keys off, and D1 checks them when the batch ends. Dropping the old table would still fire the foreign keys that reference it, deleting or nulling rows through `ON DELETE` actions, so D1 refuses to rebuild a table any foreign key references, its own included. Errors can't name the change, and a rebuild's error names the table. `structure` reports no `size`.
 - Turso builds the same statements as Cloudflare D1, with the same limits, and runs them as one Hrana batch between `BEGIN IMMEDIATE` and `COMMIT`. libsql-server refuses `PRAGMA legacy_alter_table`, so a rebuild leaves it out, and rebuilding a table that a view or another table's trigger names fails and rolls back. `structure` reports no `size`.
@@ -798,6 +802,7 @@ Result:
 |---|---|---|---|---|---|
 | PostgreSQL | `CREATE OR REPLACE VIEW`, with its options | `CREATE MATERIALIZED VIEW`, with `WITH NO DATA` when it isn't populated | `pg_get_functiondef`, which is `CREATE OR REPLACE` | `CREATE SEQUENCE` with its type, increment, bounds, start, cache and cycle | `CREATE TYPE … AS ENUM`, `CREATE DOMAIN` with its default, `NOT NULL` and checks, or `CREATE TYPE … AS (…)` |
 | CockroachDB | as PostgreSQL | as PostgreSQL | `pg_get_functiondef`, made `CREATE OR REPLACE` | as PostgreSQL | enums and composite types as PostgreSQL |
+| YugabyteDB | as PostgreSQL | as PostgreSQL | as PostgreSQL | as PostgreSQL, whose cache defaults to 100 | as PostgreSQL |
 | MySQL | `SHOW CREATE VIEW`, made `CREATE OR REPLACE` | – | `SHOW CREATE`, plain `CREATE`, since MySQL can't replace a routine | – | – |
 | MariaDB | as MySQL | – | `SHOW CREATE`, made `CREATE OR REPLACE` | `SHOW CREATE SEQUENCE` | – |
 | Microsoft SQL Server | the module's own text, made `CREATE OR ALTER` | – | the module's own text, made `CREATE OR ALTER` | `CREATE SEQUENCE` with its type, start, increment, bounds, cycle and cache | `CREATE TYPE … FROM` for an alias type, `CREATE TYPE … AS TABLE` with its columns and primary key for a table type |

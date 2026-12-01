@@ -80,9 +80,15 @@ impl Server {
         self.engine == "cockroachdb"
     }
 
+    fn yugabyte(&self) -> bool {
+        self.engine == "yugabytedb"
+    }
+
     fn product(&self) -> &'static str {
         if self.cockroach() {
             "CockroachDB "
+        } else if self.yugabyte() {
+            "YugabyteDB "
         } else {
             "PostgreSQL "
         }
@@ -118,6 +124,13 @@ macro_rules! both {
             #[tokio::test]
             async fn cockroachdb() {
                 if let Some(server) = super::server("COCKROACH_URL", "cockroachdb") {
+                    super::$name(server).await;
+                }
+            }
+
+            #[tokio::test]
+            async fn yugabytedb() {
+                if let Some(server) = super::server("YUGABYTE_URL", "yugabytedb") {
                     super::$name(server).await;
                 }
             }
@@ -314,20 +327,38 @@ async fn clean(server: &Server, scratch: &Scratch, schemas: &[&str]) {
 
     admin(server, &scratch.database)
         .await
-        .batch_execute(&format!(
-            "DROP SCHEMA IF EXISTS {} CASCADE",
-            schemas.join(", ")
-        ))
+        .batch_execute(
+            &schemas
+                .iter()
+                .map(|schema| format!("DROP SCHEMA IF EXISTS {} CASCADE;", schema))
+                .collect::<String>(),
+        )
         .await
         .expect("drop scratch schemas");
 }
 
 async fn setup(server: &Server, scratch: &Scratch, sql: &str) {
-    admin(server, &scratch.database)
-        .await
-        .batch_execute(&format!("SET search_path TO {}; {}", scratch.schema, sql))
+    let client: Client = admin(server, &scratch.database).await;
+    if !server.yugabyte() {
+        client
+            .batch_execute(&format!("SET search_path TO {}; {}", scratch.schema, sql))
+            .await
+            .expect("setup");
+
+        return;
+    }
+
+    // YugabyteDB runs a multi-statement string as one transaction, and building an index on a filled table aborts it.
+    client
+        .batch_execute(&format!("SET search_path TO {}", scratch.schema))
         .await
         .expect("setup");
+    for statement in sql
+        .split(";\n")
+        .filter(|statement| !statement.trim().is_empty())
+    {
+        client.batch_execute(statement).await.expect("setup");
+    }
 }
 
 async fn with_database<F, Fut>(server: Server, body: F)
@@ -1858,12 +1889,13 @@ async fn structure_of_table_and_view(server: Server) {
             ])
         );
         assert_eq!(shape["primary_key"], json!(["a", "b"]));
+        let method: &str = if server.yugabyte() { "lsm" } else { "btree" };
         assert_eq!(
             shape["indexes"],
             json!([
-                { "name": "shapes_pkey", "columns": ["a", "b"], "unique": true, "primary": true, "method": "btree", "condition": null },
-                { "name": "shapes_label_idx", "columns": ["label"], "unique": true, "primary": false, "method": "btree", "condition": server.pick("size > 0::numeric", "size > 0") },
-                { "name": "shapes_lower_idx", "columns": [server.pick("lower(label::text)", "(lower(label::text))"), "a"], "unique": false, "primary": false, "method": "btree", "condition": null },
+                { "name": "shapes_pkey", "columns": ["a", "b"], "unique": true, "primary": true, "method": method, "condition": null },
+                { "name": "shapes_label_idx", "columns": ["label"], "unique": true, "primary": false, "method": method, "condition": server.pick("size > 0::numeric", "size > 0") },
+                { "name": "shapes_lower_idx", "columns": [server.pick("lower(label::text)", "(lower(label::text))"), "a"], "unique": false, "primary": false, "method": method, "condition": null },
             ])
         );
         assert_eq!(
@@ -2213,10 +2245,12 @@ async fn alter_rolls_back(server: Server) {
         let mut columns: Vec<&str> = vec!["id", "name", "amount", "note", "owner"];
         if server.cockroach() {
             assert!(err.contains("NOT NULL failed"), "{}", err);
-            assert!(err.ends_with(" (change 1 already applied)"), "{}", err);
-            columns.push("extra");
         } else {
             assert!(err.contains("contains null values"), "{}", err);
+        }
+        if server.cockroach() || server.yugabyte() {
+            assert!(err.ends_with(" (change 1 already applied)"), "{}", err);
+            columns.push("extra");
         }
         let shape: Value = structure(&state, db, &schema, "gadgets").await;
         assert_eq!(names(&shape["columns"]), columns);
@@ -2800,7 +2834,12 @@ async fn explain_statements(server: Server) {
                 .find(|node| node["target"] == "books b")
                 .unwrap();
             assert_eq!(scan["title"], "Seq Scan");
-            assert_eq!(detail(scan, "Filter"), "(price = 3)");
+            let filter: &str = if server.yugabyte() {
+                "Storage Filter"
+            } else {
+                "Filter"
+            };
+            assert_eq!(detail(scan, filter), "(price = 3)");
             serde_json::from_str::<Value>(plan["text"].as_str().unwrap()).unwrap();
         }
 
@@ -2818,7 +2857,9 @@ async fn explain_statements(server: Server) {
                 .iter()
                 .find(|node| node["target"] == "books b")
                 .unwrap();
-            assert!(detail(scan, "Rows Removed by Filter").is_string());
+            if !server.yugabyte() {
+                assert!(detail(scan, "Rows Removed by Filter").is_string());
+            }
         }
 
         let delete: String = format!("DELETE FROM {s}.books WHERE id = 1");
@@ -2828,10 +2869,12 @@ async fn explain_statements(server: Server) {
         if !server.cockroach() {
             assert_eq!(plan["nodes"][0]["title"], "Delete");
             assert_eq!(plan["nodes"][0]["target"], "books");
-            assert_eq!(
-                plan["nodes"][0]["children"][0]["target"],
-                "books using books_pkey"
-            );
+            if !server.yugabyte() {
+                assert_eq!(
+                    plan["nodes"][0]["children"][0]["target"],
+                    "books using books_pkey"
+                );
+            }
         }
         let left: Value = execute(&state, db, None, &count, 1).await.unwrap();
         assert_eq!(left["rows"], json!([["500"]]));
@@ -3431,7 +3474,10 @@ async fn objects_and_definitions(server: Server) {
             let counter: String = definition(&state, db, s, "counter", "sequence", None).await.unwrap();
             assert_eq!(
                 counter,
-                format!("CREATE SEQUENCE \"{s}\".\"counter\" AS bigint INCREMENT BY 2 MINVALUE 1 MAXVALUE 9223372036854775807 START WITH 5 CACHE 1")
+                format!(
+                    "CREATE SEQUENCE \"{s}\".\"counter\" AS bigint INCREMENT BY 2 MINVALUE 1 MAXVALUE 9223372036854775807 START WITH 5 CACHE {}",
+                    if server.yugabyte() { 100 } else { 1 }
+                )
             );
             let positive: String = definition(&state, db, s, "positive", "type", None).await.unwrap();
             assert_eq!(
@@ -3865,7 +3911,7 @@ async fn release_kept(server: Server) {
         .await
         .unwrap();
 
-        if !server.cockroach() {
+        if !server.cockroach() && !server.yugabyte() {
             execute(&state, db, Some("r"), "SET transaction_timeout = '1s'", 10)
                 .await
                 .unwrap();

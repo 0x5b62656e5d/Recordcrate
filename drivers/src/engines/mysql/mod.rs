@@ -42,6 +42,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECTION_ENDED: [u16; 3] = [1053, 1927, 4031];
 const COUNTED_COMMANDS: [&str; 5] = ["DELETE", "INSERT", "REPLACE", "UPDATE", "WITH"];
 pub const DEFAULT_PORT: u16 = 3306;
+pub const TIDB_PORT: u16 = 4000;
 const DRAIN_GRACE: Duration = Duration::from_millis(100);
 const EXACT_COUNT_THRESHOLD: u64 = 1_000_000;
 const INTERRUPTIBLE_COMMANDS: [&str; 5] = ["SELECT", "SHOW", "TABLE", "VALUES", "WITH"];
@@ -216,7 +217,10 @@ impl Session {
         };
         let mariadb: bool = version.contains("MariaDB");
         let number: &str = version.split('-').next().unwrap_or_default();
-        let server: String = format!("{} {}", if mariadb { "MariaDB" } else { "MySQL" }, number);
+        let server: String = match version.split_once("-TiDB-") {
+            Some((_, tidb)) => format!("TiDB {}", tidb),
+            None => format!("{} {}", if mariadb { "MariaDB" } else { "MySQL" }, number),
+        };
         log::info!("Connected to {} on {}", database, server);
 
         let link: Link = Link {

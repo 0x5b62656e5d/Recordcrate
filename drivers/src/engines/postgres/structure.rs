@@ -383,7 +383,7 @@ pub async fn inspect(
         generated,
         identities,
         serials: match flavor {
-            Flavor::Postgres => query(client, SERIALS_SQL, oid)
+            Flavor::Postgres | Flavor::Yugabyte => query(client, SERIALS_SQL, oid)
                 .await?
                 .iter()
                 .map(|row| row.get(0))

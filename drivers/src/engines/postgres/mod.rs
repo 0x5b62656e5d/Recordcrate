@@ -58,6 +58,9 @@ const DRAIN_GRACE: Duration = Duration::from_millis(100);
 const EXACT_COUNT_LIMIT: i64 = 1_000_000;
 const PAGED_COMMANDS: [&str; 4] = ["SELECT", "TABLE", "VALUES", "WITH"];
 const UNKNOWN_TYPE: &str = "unknown";
+const YUGABYTE: &str = "YugabyteDB";
+const YUGABYTE_MARK: &str = "-YB-";
+pub const YUGABYTE_PORT: u16 = 5433;
 
 const DATABASES_SQL: &str =
     "SELECT datname FROM pg_database WHERE NOT datistemplate ORDER BY datname";
@@ -155,6 +158,7 @@ type Key = (String, Option<String>);
 pub enum Flavor {
     Cockroach,
     Postgres,
+    Yugabyte,
 }
 
 pub struct Session {
@@ -208,14 +212,14 @@ impl Flavor {
     fn begin_import(self) -> &'static str {
         match self {
             Flavor::Cockroach => "BEGIN PRIORITY LOW",
-            Flavor::Postgres => "BEGIN",
+            Flavor::Postgres | Flavor::Yugabyte => "BEGIN",
         }
     }
 
     pub fn sql(self, sql: &str) -> String {
         let hidden: &str = match self {
             Flavor::Cockroach => "coalesce(a.attishidden, false)",
-            Flavor::Postgres => "false",
+            Flavor::Postgres | Flavor::Yugabyte => "false",
         };
 
         sql.replace("$hidden", hidden)
@@ -255,17 +259,23 @@ impl Session {
         let database: String = row.get(0);
         let version: String = row.get(1);
         let banner: String = row.get(2);
+        let number: &str = version.split_whitespace().next().unwrap_or(&version);
         let flavor: Flavor = if banner.starts_with(COCKROACH) {
             Flavor::Cockroach
+        } else if number.contains(YUGABYTE_MARK) {
+            Flavor::Yugabyte
         } else {
             Flavor::Postgres
         };
         let server: String = match flavor {
             Flavor::Cockroach => format!("{} {}", COCKROACH, release(&banner)),
-            Flavor::Postgres => match version.split_whitespace().next() {
-                Some(number) => format!("PostgreSQL {}", number),
-                None => format!("PostgreSQL {}", version),
-            },
+            Flavor::Postgres => format!("PostgreSQL {}", number),
+            Flavor::Yugabyte => {
+                let (postgres, release) = number.split_once(YUGABYTE_MARK).unwrap_or((number, ""));
+                let release: &str = release.split('-').next().unwrap_or(release);
+
+                format!("{} {} (PostgreSQL {})", YUGABYTE, release, postgres)
+            }
         };
         log::info!("Connected to {} on {}", database, server);
 
@@ -669,7 +679,7 @@ impl Session {
         let paged: Result<Option<(Outcome, Option<Unread>)>, tokio_postgres::Error> =
             match &described {
                 // CockroachDB ignores both cancel requests and CANCEL QUERY while a cursor is fetching, so its kept results stream instead.
-                Some(described) if self.flavor == Flavor::Postgres && pages(params, described) => {
+                Some(described) if self.flavor != Flavor::Cockroach && pages(params, described) => {
                     self.page(client, params, described).await
                 }
                 _ => Ok(None),

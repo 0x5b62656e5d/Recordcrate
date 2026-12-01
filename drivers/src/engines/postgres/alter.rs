@@ -80,7 +80,8 @@ pub fn plan(
 }
 
 pub async fn run(client: &Client, flavor: Flavor, steps: &[Step]) -> Result<(), Error> {
-    if flavor == Flavor::Cockroach {
+    // CockroachDB and YugabyteDB commit each schema change on its own, even inside a transaction.
+    if flavor != Flavor::Postgres {
         return run_each(client, steps).await;
     }
 
@@ -466,7 +467,7 @@ fn step(model: &mut Model, names: &Names, change: &Edit) -> Result<Vec<String>, 
                     "INSERT INTO {} ({}) OVERRIDING SYSTEM VALUE SELECT {} FROM {}",
                     copy, copied, copied, table
                 ));
-                if names.flavor == Flavor::Postgres {
+                if names.flavor != Flavor::Cockroach {
                     for identity in model.identities.iter().chain(&model.serials) {
                         sql.push(format!(
                             "SELECT setval(pg_get_serial_sequence({}, {}), max({})) FROM {}",
