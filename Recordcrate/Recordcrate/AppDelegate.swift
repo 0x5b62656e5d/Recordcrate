@@ -27,8 +27,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         .about(updater: updater),
     ])
 
+    private static let emptyTitleBar: Set<String> = ["NSTitlebarView", "NSTitlebarContainerView", "NSToolbarView", "NSToolbarPrimaryTitleContainerView"]
+
     func applicationWillFinishLaunching(_ notification: Notification) {
         NSWindow.allowsAutomaticWindowTabbing = false
+        // The SwiftUI toolbar takes the whole title bar and never zooms on a double-click, so empty bar space does what System Settings asks.
+        NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { event in
+            guard event.clickCount == 2, let window = event.window, event.locationInWindow.y > window.contentLayoutRect.maxY,
+                  let hit = window.contentView?.superview?.hitTest(event.locationInWindow),
+                  Self.emptyTitleBar.contains(String(describing: type(of: hit))) else { return event }
+
+            switch UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick") {
+            case "Minimize": window.performMiniaturize(nil)
+            case "None": break
+            default: window.performZoom(nil)
+            }
+
+            return nil
+        }
         applyAppearance()
         NotificationCenter.default.addObserver(self, selector: #selector(applyAppearance), name: UserDefaults.didChangeNotification, object: nil)
     }
