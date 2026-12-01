@@ -2,6 +2,8 @@ import RecordcrateKit
 import SwiftUI
 
 struct FilterBar: View {
+    private static let prompts: [Dialect: String] = [.mongo: "{ field: value }", .console: "field:value or { query }"]
+
     @Bindable var tab: BrowseTab
     @State private var editing: Int?
 
@@ -21,7 +23,7 @@ struct FilterBar: View {
                 if tab.engine.has(.sort) { sortMenu }
                 Divider()
                     .frame(height: 14)
-                TextField("Condition", text: $tab.expressionText, prompt: Text(tab.dialect == .mongo ? "{ field: value }" : "WHERE …"))
+                TextField("Condition", text: $tab.expressionText, prompt: Text(Self.prompts[tab.dialect] ?? "WHERE …"))
                     .textFieldStyle(.plain)
                     .font(.system(size: 12, design: .monospaced))
                     .onSubmit(addExpression)

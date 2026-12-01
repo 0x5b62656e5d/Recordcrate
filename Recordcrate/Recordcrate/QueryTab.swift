@@ -137,7 +137,11 @@ import RecordcrateKit
         let text = editor.text.string as NSString
         if safeMode == .confirmWrites {
             let writes = ranges.map { text.substring(with: $0) }.filter { editor.lexer.isWrite($0) }
-            let sql = [.redis, .mongo].contains(engine.dialect) ? writes.joined(separator: "\n") : writes.map { $0 + ";" }.joined(separator: "\n\n")
+            let sql = switch engine.dialect {
+            case .redis, .mongo: writes.joined(separator: "\n")
+            case .console: writes.joined(separator: "\n\n")
+            default: writes.map { $0 + ";" }.joined(separator: "\n\n")
+            }
             let message = "Run \(plural(writes.count, "statement")) that \(writes.count == 1 ? "changes" : "change") data on \(connectionName)?"
             guard writes.isEmpty || confirmWrites(message, sql: sql, dialect: engine.dialect, action: "Run") else { return }
         }

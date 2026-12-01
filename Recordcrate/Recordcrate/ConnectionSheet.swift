@@ -310,7 +310,9 @@ struct ConnectionSheet: View {
 }
 
 private struct EngineList: View {
-    private static let aliases: [String: [String]] = ["mssql": ["mssql", "ms sql", "sql server", "azure"], "mongodb": ["mongo", "atlas"]]
+    private static let aliases: [String: [String]] = [
+        "mssql": ["mssql", "ms sql", "sql server", "azure"], "mongodb": ["mongo", "atlas"], "elasticsearch": ["elastic", "es", "kibana"], "opensearch": ["aws", "amazon opensearch"],
+    ]
 
     let pick: (String) -> Void
 

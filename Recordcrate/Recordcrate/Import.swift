@@ -127,7 +127,7 @@ import UniformTypeIdentifiers
 
     // A schemaless table accepts fields it doesn't have yet.
     var takesNewColumns: Bool {
-        [.mongo, .partiql].contains(engine.dialect)
+        [.mongo, .partiql, .console].contains(engine.dialect)
     }
 
     func start() {

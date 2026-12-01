@@ -212,6 +212,7 @@ struct StructureColumns: View {
         case .sqlite: "TEXT"
         case .tsql: "nvarchar(255)"
         case .mongo: "string"
+        case .console: "keyword"
         case .oracle: "VARCHAR2(255)"
         default: "text"
         }
