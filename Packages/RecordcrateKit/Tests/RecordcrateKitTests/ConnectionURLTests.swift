@@ -237,6 +237,19 @@ struct ConnectionURLTests {
         #expect(ConnectionURL("/tmp/notes.db")?.path == "/tmp/notes.db")
     }
 
+    @Test func parsesDuckDB() {
+        #expect(ConnectionURL("duckdb:///Users/me/sales%202026.duckdb")?.path == "/Users/me/sales 2026.duckdb")
+        #expect(ConnectionURL("duckdb:///Users/me/sales.db")?.engine == "duckdb")
+        #expect(ConnectionURL("/tmp/sales.duckdb")?.engine == "duckdb")
+        #expect(ConnectionURL("/tmp/sales.DDB")?.engine == "duckdb")
+        #expect(ConnectionURL("/tmp/notes.sqlite")?.engine == "sqlite")
+        #expect(ConnectionURL("duckdb://relative.duckdb") == nil)
+
+        var duckdb = SavedConnection(engine: "duckdb")
+        duckdb.path = "/Users/me/sales 2026.duckdb"
+        #expect(duckdb.url == "duckdb:///Users/me/sales%202026.duckdb")
+    }
+
     @Test(arguments: ["oracle://localhost/db", "not a url", "sqlite://relative.db", ""])
     func rejectsUnsupportedURLs(string: String) {
         #expect(ConnectionURL(string) == nil)

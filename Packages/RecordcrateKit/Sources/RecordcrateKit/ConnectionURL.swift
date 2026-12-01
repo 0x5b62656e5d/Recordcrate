@@ -14,6 +14,8 @@ public nonisolated struct ConnectionURL: Equatable, Sendable {
     private static let adoHosts: Set<String> = ["server", "data source", "address", "addr", "network address"]
     private static let queryAllowed = CharacterSet.urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&=+"))
     private static let mysqlModes: [TLSMode: String] = [.disable: "DISABLED", .prefer: "PREFERRED", .require: "REQUIRED", .verifyCA: "VERIFY_CA", .verifyFull: "VERIFY_IDENTITY"]
+    private static let fileSchemes = ["sqlite", "duckdb"]
+    private static let duckDBExtensions: Set<String> = ["duckdb", "ddb"]
 
     public static func lastURL(in text: String) -> String {
         guard let separator = text.range(of: "://", options: .backwards) else { return text }
@@ -23,10 +25,12 @@ public nonisolated struct ConnectionURL: Equatable, Sendable {
 
     public init?(_ string: String, engine selected: String? = nil) {
         let string = string.trimmingCharacters(in: .whitespacesAndNewlines)
-        if string.hasPrefix("/") || string.lowercased().hasPrefix("sqlite://") {
-            let path = string.hasPrefix("/") ? string : String(string.dropFirst("sqlite://".count)).removingPercentEncoding ?? ""
+        let fileScheme = Self.fileSchemes.first { string.lowercased().hasPrefix($0 + "://") }
+        if string.hasPrefix("/") || fileScheme != nil {
+            let path = fileScheme.map { String(string.dropFirst($0.count + 3)).removingPercentEncoding ?? "" } ?? string
             guard path.hasPrefix("/") else { return nil }
-            engine = "sqlite"
+            let isDuckDB = Self.duckDBExtensions.contains(URL(fileURLWithPath: path).pathExtension.lowercased())
+            engine = fileScheme ?? (isDuckDB ? "duckdb" : "sqlite")
             self.path = path
             return
         }
@@ -92,8 +96,8 @@ public nonisolated struct ConnectionURL: Equatable, Sendable {
     }
 
     public var string: String {
-        if engine == "sqlite" {
-            return "sqlite://" + (path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? path)
+        if Self.fileSchemes.contains(engine) {
+            return engine + "://" + (path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? path)
         }
         if engine == "mongodb" {
             return mongoString
