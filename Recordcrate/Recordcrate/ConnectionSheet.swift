@@ -318,23 +318,29 @@ private struct EngineList: View {
     @State private var search = ""
 
     var body: some View {
-        let engines = workspace.engines.filter(matches)
+        let groups = Engine.grouped(workspace.engines.filter(matches))
 
         VStack(spacing: 8) {
             TextField("Search", text: $search, prompt: Text("Search"))
                 .labelsHidden()
                 .textFieldStyle(.roundedBorder)
                 .padding([.horizontal, .top], 10)
-                .onSubmit { if let engine = engines.first { pick(engine.id) } }
+                .onSubmit { if let engine = groups.first?.engines.first { pick(engine.id) } }
 
-            List(engines, selection: Binding<String?> { nil } set: { if let id = $0 { pick(id) } }) { engine in
-                Label {
-                    Text(engine.name)
-                } icon: {
-                    EngineIcon(engine: engine.id)
-                        .frame(width: 18, height: 18)
+            List(selection: Binding<String?> { nil } set: { if let id = $0 { pick(id) } }) {
+                ForEach(groups, id: \.category) { group in
+                    Section(group.category.title) {
+                        ForEach(group.engines) { engine in
+                            Label {
+                                Text(engine.name)
+                            } icon: {
+                                EngineIcon(engine: engine.id)
+                                    .frame(width: 18, height: 18)
+                            }
+                            .frame(height: 24)
+                        }
+                    }
                 }
-                .frame(height: 24)
             }
             .listStyle(.sidebar)
             .scrollContentBackground(.hidden)
@@ -383,7 +389,11 @@ private struct ConnectionForm: View {
                     .frame(width: 20, height: 20)
                 if isNew {
                     Picker("Engine", selection: Binding { draft.engine } set: { change($0) }) {
-                        ForEach(workspace.engines) { Text($0.name).tag($0.id) }
+                        ForEach(Engine.grouped(workspace.engines), id: \.category) { group in
+                            Section(group.category.title) {
+                                ForEach(group.engines) { Text($0.name).tag($0.id) }
+                            }
+                        }
                     }
                     .labelsHidden()
                     .fixedSize()
