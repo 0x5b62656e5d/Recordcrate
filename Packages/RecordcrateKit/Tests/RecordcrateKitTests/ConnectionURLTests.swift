@@ -89,7 +89,7 @@ struct ConnectionURLTests {
         #expect(try #require(ConnectionURL("\(scheme)://localhost")).port == nil)
     }
 
-    @Test func parsesWebURLsOnlyForClickHouse() throws {
+    @Test func parsesWebURLsForClickHouse() throws {
         let railway = try #require(ConnectionURL("https://user:pass@ch.up.railway.app:443/railway", engine: "clickhouse"))
         #expect(railway.engine == "clickhouse")
         #expect(railway.user == "user")
@@ -108,6 +108,35 @@ struct ConnectionURLTests {
         #expect(ConnectionURL("https://user:pass@ch.up.railway.app:443/railway") == nil)
         #expect(ConnectionURL("https://user:pass@ch.up.railway.app:443/railway", engine: "postgres") == nil)
         #expect(ConnectionURL("http://ch.example.com", engine: "postgres") == nil)
+    }
+
+    @Test func parsesSearchEngines() throws {
+        let url = try #require(ConnectionURL("elasticsearch://elastic:pa%40ss@localhost:9200"))
+        #expect(url.engine == "elasticsearch")
+        #expect(url.user == "elastic")
+        #expect(url.password == "pa@ss")
+        #expect(url.host == "localhost")
+        #expect(url.port == 9200)
+        #expect(url.tlsMode == .disable)
+        #expect(try #require(ConnectionURL("opensearch://search.example.com?sslmode=require")).tlsMode == .require)
+        #expect(try #require(ConnectionURL("opensearch://search.example.com")).port == nil)
+    }
+
+    @Test func parsesWebURLsForSearchEngines() throws {
+        let cloud = try #require(ConnectionURL("https://elastic:secret@abc.es.example.io", engine: "opensearch"))
+        #expect(cloud.engine == "opensearch")
+        #expect(cloud.user == "elastic")
+        #expect(cloud.password == "secret")
+        #expect(cloud.port == 443)
+        #expect(cloud.tlsMode == .require)
+
+        let local = try #require(ConnectionURL("http://localhost:9200"))
+        #expect(local.engine == "elasticsearch")
+        #expect(local.port == 9200)
+        #expect(local.tlsMode == .disable)
+        #expect(try #require(ConnectionURL("http://localhost:9200", engine: "postgres")).engine == "elasticsearch")
+        #expect(try #require(ConnectionURL("https://localhost:9200", engine: "clickhouse")).engine == "clickhouse")
+        #expect(ConnectionURL("http://localhost:8080") == nil)
     }
 
     @Test(arguments: ["mysql", "mariadb"])
@@ -355,6 +384,8 @@ struct ConnectionURLTests {
         ("mongodb://root@db.example.com/app?tls=false", "mongodb"),
         ("oracle://recordcrate@db.example.com:1521/FREEPDB1", "oracle"),
         ("oracle://system@db.example.com:2484/ORCLPDB1?sslmode=verify-full", "oracle"),
+        ("elasticsearch://elastic@localhost:9200", "elasticsearch"),
+        ("opensearch://admin@search.example.com:9200?sslmode=verify-full", "opensearch"),
     ])
     func roundTripsThroughSavedConnections(string: String, engine: String) throws {
         var connection = SavedConnection(engine: "sqlite")

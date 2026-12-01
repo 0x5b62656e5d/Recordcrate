@@ -29,7 +29,7 @@ public nonisolated struct Completer: Sendable {
         let isQuoted: Bool
 
         public var expectsTable: Bool {
-            place == .tables
+            [.tables, .paths(indices: true)].contains(place)
         }
     }
 
@@ -37,6 +37,8 @@ public nonisolated struct Completer: Sendable {
         case tables, columns, anything, insertColumns
         case members([String])
         case commands, collections, methods, cursor, fields, operators
+        case verbs, queryKeys, fieldNames
+        case paths(indices: Bool)
     }
 
     public let lexer: SQLLexer
@@ -49,6 +51,7 @@ public nonisolated struct Completer: Sendable {
 
     public func context(in text: String, at location: Int) -> Context? {
         let text = text as NSString
+        guard lexer.dialect != .console else { return consoleContext(text, at: location) }
         guard let words = words(in: text, at: location) else { return nil }
         let current = words.last { $0.range.location < location && location <= NSMaxRange($0.range) }
         let word: Word?
@@ -119,6 +122,15 @@ public nonisolated struct Completer: Sendable {
             all = columns(of: context.sources, in: catalog, context) + labels(context) + functions(context) + keywords(context)
         case .anything:
             all = keywords(context) + columns(of: context.sources, in: catalog, context) + labels(context) + functions(context)
+        case .verbs:
+            all = Self.consoleMethods.map { Completion(label: $0, insertion: cased($0, like: context.prefix), kind: .keyword) }
+        case .paths(let indices):
+            all = (indices ? catalog.tables.map { Completion(label: $0.name, insertion: $0.name, kind: $0.kind == .view ? .view : .table) } : [])
+                + Self.consoleEndpoints.map { Completion(label: $0, insertion: $0, kind: .command) }
+        case .queryKeys:
+            all = Self.queryKeys.map { Completion(label: $0, insertion: lexer.dialect.string($0), kind: .keyword) } + columns(of: context.sources, in: catalog, context)
+        case .fieldNames:
+            all = columns(of: context.sources, in: catalog, context)
         }
         return ranked(all, context)
     }
@@ -127,7 +139,7 @@ public nonisolated struct Completer: Sendable {
         var seen: Set<String> = []
         let unique = all.filter { seen.insert("\($0.kind)\($0.label)").inserted }
         let prefix = context.prefix.lowercased()
-        guard !prefix.isEmpty else { return Array(unique.filter { $0.kind != .keyword && $0.kind != .function || [.methods, .cursor, .collections, .operators].contains(context.place) }.prefix(Self.limit)) }
+        guard !prefix.isEmpty else { return Array(unique.filter { $0.kind != .keyword && $0.kind != .function || [.methods, .cursor, .collections, .operators, .verbs, .queryKeys].contains(context.place) }.prefix(Self.limit)) }
 
         let matches = unique.filter { $0.label.lowercased().hasPrefix(prefix) }
         let inner = prefix.count < 2 ? [] : unique.filter { !$0.label.lowercased().hasPrefix(prefix) && $0.kind != .keyword && $0.label.lowercased().contains(prefix) }
@@ -182,6 +194,7 @@ public nonisolated struct Completer: Sendable {
 
     private func name(_ name: String, _ context: Context) -> String {
         guard lexer.dialect != .mongo else { return name.wholeMatch(of: /[A-Za-z_$][A-Za-z0-9_$]*/) == nil ? lexer.dialect.string(name) : name }
+        guard lexer.dialect != .console else { return lexer.dialect.string(name) }
         let isPlain = switch lexer.dialect {
         case .postgres: name.wholeMatch(of: /[a-z_][a-z0-9_$]*/) != nil
         case .oracle: name.wholeMatch(of: /[A-Z][A-Z0-9_$#]*/) != nil
@@ -399,6 +412,57 @@ private nonisolated extension Completer {
         return names
     }
 
+    // A request line takes a method and then a path, and the JSON body under it takes query keys and the fields of the index in the path.
+    func consoleContext(_ text: NSString, at location: Int) -> Context? {
+        let tokens = lexer.tokens(in: text as String).prefix { $0.range.location < location }
+        let start = tokens.lastIndex { $0.kind == .keyword && Self.consoleMethods.contains(text.substring(with: $0.range).uppercased()) } ?? tokens.startIndex
+        let words = tokens[start...].map { Word(kind: $0.kind, text: text.substring(with: $0.range), range: $0.range) }
+        let current = words.last.flatMap { location <= NSMaxRange($0.range) && $0.kind != .punctuation ? $0 : nil }
+        guard current.map({ ![.comment, .number].contains($0.kind) && !$0.text.hasPrefix("\"\"\"") }) != false else { return nil }
+        let isQuoted = current.map { $0.kind == .string || $0.kind == .quotedIdentifier } == true
+
+        let newline = text.rangeOfCharacter(from: .newlines, options: .backwards, range: NSRange(location: 0, length: location))
+        let lineStart = newline.location == NSNotFound ? 0 : NSMaxRange(newline)
+        let line = text.substring(with: NSRange(location: lineStart, length: location - lineStart))
+        let before = words.filter { NSMaxRange($0.range) <= (current?.range.location ?? location) && $0.kind != .comment }
+        var stack: [Int] = []
+        for (index, word) in before.enumerated() {
+            if word.is("{") || word.is("[") { stack.append(index) } else if word.is("}") || word.is("]") { _ = stack.popLast() }
+        }
+
+        if !isQuoted, let request = line.wholeMatch(of: /\s*([A-Za-z]+)(?:[ \t]+(\S*))?/) {
+            if let path = request.2, Self.consoleMethods.contains(request.1.uppercased()) {
+                guard !path.contains("?") else { return nil }
+                let trimmed = path.drop { $0 == "/" }
+                let segment = trimmed.hasPrefix("_") ? trimmed : trimmed[(trimmed.lastIndex { "/,".contains($0) }.map(trimmed.index(after:)) ?? trimmed.startIndex)...]
+                let range = NSRange(location: location - segment.utf16.count, length: segment.utf16.count)
+                return Context(range: range, prefix: String(segment), sources: [], place: .paths(indices: !trimmed.hasPrefix("_") && !trimmed.contains("/")), isQuoted: false)
+            }
+            if request.2 == nil, stack.isEmpty {
+                return Context(range: NSRange(location: location - request.1.utf16.count, length: request.1.utf16.count), prefix: String(request.1), sources: [], place: .verbs, isQuoted: false)
+            }
+        }
+
+        guard let open = stack.last, let last = before.last, last.is(before[open].text) || last.is(",") else { return nil }
+        let parent = open > 1 && before[open - 1].is(":") && before[open - 2].kind == .quotedIdentifier ? String(before[open - 2].text.dropFirst().dropLast()) : nil
+        let place: Place
+        if before[open].is("{") {
+            place = parent.map(Self.fieldQueries.contains) == true ? .fieldNames : .queryKeys
+        } else {
+            guard let parent, Self.fieldLists.contains(parent) else { return nil }
+            place = .fieldNames
+        }
+
+        let path = words.first.flatMap { $0.kind == .keyword && words.count > 1 && words[1].kind == .identifier ? words[1].text : nil }
+        let index = path?.drop { $0 == "/" }.prefix { $0 != "/" && $0 != "?" }
+        let sources = index.flatMap { $0.isEmpty || $0.hasPrefix("_") || $0.contains(where: { "*,".contains($0) }) ? nil : Source(schema: nil, name: String($0), alias: nil, columns: []) }
+        guard let current else { return Context(range: NSRange(location: location, length: 0), prefix: "", sources: sources.map { [$0] } ?? [], place: place, isQuoted: false) }
+        guard !isQuoted || !current.isClosed || location < NSMaxRange(current.range) else { return nil }
+        let end = isQuoted && !current.isClosed ? location : NSMaxRange(current.range)
+        let prefix = text.substring(with: NSRange(location: current.range.location + (isQuoted ? 1 : 0), length: location - current.range.location - (isQuoted ? 1 : 0)))
+        return Context(range: NSRange(location: current.range.location, length: end - current.range.location), prefix: prefix, sources: sources.map { [$0] } ?? [], place: place, isQuoted: isQuoted)
+    }
+
     func mongoPlace(_ before: [Word]) -> Place? {
         guard let last = before.last else { return .collections }
         if last.is(".") {
@@ -459,6 +523,19 @@ private nonisolated extension Completer {
             "DECLARE", "EXCEPTION",
         ],
     ]
+
+    static let consoleMethods = ["GET", "POST", "PUT", "DELETE", "HEAD", "PATCH"]
+    static let consoleEndpoints = [
+        "_search", "_count", "_doc", "_bulk", "_mapping", "_settings", "_mget", "_msearch", "_update", "_create", "_update_by_query", "_delete_by_query", "_reindex", "_refresh",
+        "_stats", "_aliases", "_analyze", "_sql", "_cat/indices", "_cat/aliases", "_cat/health", "_cluster/health", "_nodes", "_tasks",
+    ]
+    static let queryKeys = [
+        "query", "bool", "must", "filter", "should", "must_not", "match", "match_all", "match_phrase", "multi_match", "term", "terms", "range", "exists", "prefix", "wildcard",
+        "query_string", "aggs", "size", "from", "sort", "_source", "track_total_hits",
+    ]
+    // Keys that take a field name as their own key, or a list of field names.
+    static let fieldQueries: Set = ["match", "match_phrase", "match_phrase_prefix", "term", "terms", "range", "prefix", "wildcard", "regexp", "fuzzy"]
+    static let fieldLists: Set = ["_source", "fields", "sort", "docvalue_fields", "stored_fields"]
 
     static let mongoDatabaseMethods = ["getCollection", "getCollectionNames", "runCommand"]
     static let mongoMethods = [

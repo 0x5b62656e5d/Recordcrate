@@ -12,6 +12,7 @@ struct SQLLexerTests {
     private let partiql = SQLLexer(dialect: .partiql)
     private let mongo = SQLLexer(dialect: .mongo)
     private let oracle = SQLLexer(dialect: .oracle)
+    private let console = SQLLexer(dialect: .console)
 
     @Test func findsTransactionsInAScript() {
         let postgres = SQLLexer(dialect: .postgres), tsql = SQLLexer(dialect: .tsql)
@@ -173,6 +174,35 @@ struct SQLLexerTests {
         #expect(mongo.statement(at: 0, in: text) == mongo.statements(in: text).first)
         #expect(mongo.statement(at: (text as NSString).range(of: "// last").location, in: text) == mongo.statements(in: text)[2])
         #expect(mongo.statements(in: " \n").isEmpty)
+    }
+
+    @Test func splitsConsoleRequests() {
+        let search = "GET /users/_search?size=5\n{\n  \"query\": {\"match_all\": {}}\n}"
+        let bulk = "post _bulk\n{\"index\": {\"_index\": \"users\"}}\n{\"name\": \"Ada\"}"
+        let script = "PUT users/_doc/1\n{\"note\": \"\"\"\nGET inside\n\"\"\"}"
+        let text = "# setup\n\(search)\n\n// next\n# more\n\n\(bulk)\n  \(script)\n\nGET _cat/indices\n"
+        #expect(substrings(text, console.statements(in: text)) == [search, bulk, script, "GET _cat/indices"])
+        #expect(console.statement(at: (text as NSString).range(of: "// next").location, in: text).map { (text as NSString).substring(with: $0) } == search)
+        #expect(console.statement(at: (text as NSString).range(of: "Ada").location, in: text).map { (text as NSString).substring(with: $0) } == bulk)
+        #expect(console.statements(in: "GET\n{\"a\": \"GET x\"}").count == 1)
+    }
+
+    @Test func lexesConsole() {
+        #expect(lex(console, "GET /users/_search?q=a:b\n# note\n{\"size\": -10, \"a\": [true, null], \"s\": \"x\\\"y\"}\n// end") == [
+            .keyword("GET"), .identifier("/users/_search?q=a:b"), .comment("# note"), .punctuation("{"), .quotedIdentifier("\"size\""), .punctuation(":"), .number("-10"),
+            .punctuation(","), .quotedIdentifier("\"a\""), .punctuation(":"), .punctuation("["), .keyword("true"), .punctuation(","), .keyword("null"), .punctuation("]"),
+            .punctuation(","), .quotedIdentifier("\"s\""), .punctuation(":"), .string("\"x\\\"y\""), .punctuation("}"), .comment("// end"),
+        ])
+        #expect(lex(console, "POST _sql\n{\"query\": \"\"\"\nSELECT 1\n\"\"\"}") == [
+            .keyword("POST"), .identifier("_sql"), .punctuation("{"), .quotedIdentifier("\"query\""), .punctuation(":"), .string("\"\"\"\nSELECT 1\n\"\"\""), .punctuation("}"),
+        ])
+        #expect(lex(console, "GET\n{\"a\": 1} # x") == [.identifier("GET"), .punctuation("{"), .quotedIdentifier("\"a\""), .punctuation(":"), .number("1"), .punctuation("}"), .punctuation("#"), .identifier("x")])
+    }
+
+    @Test func classifiesConsoleReads() {
+        #expect(!["GET users/_search", "head /users", "POST /users/_search?scroll=1m", "post _msearch\n{}\n{}", "POST _sql?format=txt", "POST users/_count/", "# c\nGET _cat/indices"].contains(where: console.isWrite))
+        #expect(["PUT users", "DELETE users", "POST users/_doc", "POST _bulk", "POST users/_update_by_query", "PATCH x", "POST users/_search_template", "{}"].allSatisfy(console.isWrite))
+        #expect(!console.endsTransaction("POST _commit"))
     }
 
     @Test func lexesMongo() {

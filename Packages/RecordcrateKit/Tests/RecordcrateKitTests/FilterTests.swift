@@ -92,6 +92,34 @@ struct FilterTests {
         #expect(Filter([adult, .expression("{ a: 1 }")], matchesAny: true).expression(.mongo) == "{ $or: [{ age: { $gte: 18 } }, { a: 1 }] }")
     }
 
+    @Test func writesConsoleQueries() {
+        let status = Page.Column(name: "status", type: "keyword", kind: .text)
+        let active = Page.Column(name: "active", type: "boolean", kind: .boolean)
+        let tags = Page.Column(name: "tags", type: "object", kind: .json)
+        #expect(sql(status, .equal, ["on"], .console) == #"{"term": {"status": "on"}}"#)
+        #expect(sql(name, .equal, ["Ada L"], .console) == #"{"match_phrase": {"name": "Ada L"}}"#)
+        #expect(sql(active, .notEqual, ["true"], .console) == #"{"bool": {"must_not": [{"term": {"active": true}}]}}"#)
+        #expect(sql(age, .less, ["3"], .console) == #"{"range": {"age": {"lt": 3}}}"#)
+        #expect(sql(age, .between, ["3", "x"], .console) == #"{"range": {"age": {"gte": 3, "lte": "x"}}}"#)
+        #expect(sql(status, .anyOf, ["a", "b"], .console) == #"{"terms": {"status": ["a", "b"]}}"#)
+        #expect(sql(name, .anyOf, ["a", "b"], .console) == #"{"bool": {"should": [{"match_phrase": {"name": "a"}}, {"match_phrase": {"name": "b"}}], "minimum_should_match": 1}}"#)
+        #expect(sql(status, .contains, ["a*b?"], .console) == #"{"wildcard": {"status": {"value": "*a\\*b\\?*", "case_insensitive": true}}}"#)
+        #expect(sql(status, .notContains, ["a"], .console) == #"{"bool": {"must_not": [{"wildcard": {"status": {"value": "*a*", "case_insensitive": true}}}]}}"#)
+        #expect(sql(status, .begins, [#"a\"#], .console) == #"{"wildcard": {"status": {"value": "a\\\\*", "case_insensitive": true}}}"#)
+        #expect(sql(status, .ends, ["a"], .console) == #"{"wildcard": {"status": {"value": "*a", "case_insensitive": true}}}"#)
+        #expect(sql(status, .isNull, [], .console) == #"{"bool": {"must_not": [{"exists": {"field": "status"}}]}}"#)
+        #expect(sql(status, .isNotNull, [], .console) == #"{"exists": {"field": "status"}}"#)
+        #expect(Filter.Operator.available(for: tags, dialect: .console) == [.isNull, .isNotNull])
+        #expect(Filter.Operator.available(for: active, dialect: .console) == [.equal, .notEqual, .isNull, .isNotNull])
+    }
+
+    @Test func joinsConsoleQueries() {
+        let adult = Filter.Condition.comparison(Filter.Comparison(column: age, op: .greaterOrEqual, values: ["18"]))
+        #expect(Filter([.expression("status:active AND age:>30")]).expression(.console) == "status:active AND age:>30")
+        #expect(Filter([adult, .expression("a:1")]).expression(.console) == #"{"bool": {"filter": [{"range": {"age": {"gte": 18}}}, {"query_string": {"query": "a:1"}}]}}"#)
+        #expect(Filter([adult, .expression(#"{"term": {"a": 1}}"#)], matchesAny: true).expression(.console) == #"{"bool": {"should": [{"range": {"age": {"gte": 18}}}, {"term": {"a": 1}}], "minimum_should_match": 1}}"#)
+    }
+
     @Test func offersOperatorsByKind() {
         let data = Page.Column(name: "d", type: "bytea", kind: .bytes)
         #expect(Filter.Operator.available(for: data, dialect: .postgres) == [.isNull, .isNotNull])

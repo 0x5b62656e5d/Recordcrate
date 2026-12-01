@@ -53,6 +53,7 @@ public nonisolated struct Filter: Codable, Hashable, Sendable {
             case .bytes: nulls
             case .boolean: [.equal, .notEqual] + nulls
             case .json where dialect == .mongo: [.equal, .notEqual] + nulls
+            case .json where dialect == .console: nulls
             case .json: [.contains, .notContains] + nulls
             case .integer, .float, .decimal, .date, .time, .timestamp: ordered + nulls
             case .text, .uuid, .other: dialect == .mongo && column.types != ["string"] ? ordered + nulls : ordered + matching + nulls
@@ -111,19 +112,28 @@ public nonisolated struct Filter: Codable, Hashable, Sendable {
         let terms = conditions.map { condition in
             switch condition {
             case .comparison(let comparison): comparison.expression(dialect)
+            case .expression(let text) where dialect == .console: conditions.count == 1 || text.hasPrefix("{") ? text : #"{"query_string": {"query": \#(dialect.string(text))}}"#
             // The line break keeps a trailing -- comment from swallowing the parenthesis.
             case .expression(let text): dialect == .mongo || conditions.count == 1 ? text : "(\(text)\n)"
             }
         }
         guard terms.count > 1 else { return terms.first }
         if dialect == .mongo { return "{ \(matchesAny ? "$or" : "$and"): [\(terms.joined(separator: ", "))] }" }
+        if dialect == .console {
+            let list = terms.joined(separator: ", ")
+            return matchesAny ? #"{"bool": {"should": [\#(list)], "minimum_should_match": 1}}"# : #"{"bool": {"filter": [\#(list)]}}"#
+        }
         return terms.joined(separator: matchesAny ? " OR " : " AND ")
     }
 }
 
 nonisolated extension Filter.Comparison {
     func expression(_ dialect: Dialect) -> String {
-        dialect == .mongo ? document : sql(dialect)
+        switch dialect {
+        case .mongo: document
+        case .console: query
+        default: sql(dialect)
+        }
     }
 
     private func sql(_ dialect: Dialect) -> String {
@@ -196,6 +206,40 @@ nonisolated extension Filter.Comparison {
         case .ends: pattern("", "$")
         }
         return "{ \(Dialect.mongo.quote(column.name)): \(test) }"
+    }
+
+    private var query: String {
+        let field = Dialect.console.string(column.name)
+        let literals = values.map { Dialect.console.literal($0, kind: column.kind) }
+        let first = literals.first ?? "null"
+        let isText = ["text", "match_only_text"].contains(column.type)
+        let exists = #"{"exists": {"field": \#(field)}}"#
+        func equal(_ literal: String) -> String { #"{"\#(isText ? "match_phrase" : "term")": {\#(field): \#(literal)}}"# }
+        func not(_ clause: String) -> String { #"{"bool": {"must_not": [\#(clause)]}}"# }
+        func range(_ bounds: KeyValuePairs<String, String>) -> String { #"{"range": {\#(field): {\#(bounds.map { "\"\($0)\": \($1)" }.joined(separator: ", "))}}}"# }
+
+        return switch op {
+        case .equal: equal(first)
+        case .notEqual: not(equal(first))
+        case .less: range(["lt": first])
+        case .lessOrEqual: range(["lte": first])
+        case .greater: range(["gt": first])
+        case .greaterOrEqual: range(["gte": first])
+        case .between: range(["gte": first, "lte": literals.last ?? first])
+        case .anyOf where isText: #"{"bool": {"should": [\#(literals.map(equal).joined(separator: ", "))], "minimum_should_match": 1}}"#
+        case .anyOf: #"{"terms": {\#(field): [\#(literals.joined(separator: ", "))]}}"#
+        case .contains: wildcard("*", "*")
+        case .notContains: not(wildcard("*", "*"))
+        case .begins: wildcard("", "*")
+        case .ends: wildcard("*", "")
+        case .isNull: not(exists)
+        case .isNotNull: exists
+        }
+    }
+
+    private func wildcard(_ prefix: String, _ suffix: String) -> String {
+        let escaped = (values.first ?? "").reduce(into: "") { $0 += "*?\\".contains($1) ? "\\\($1)" : String($1) }
+        return #"{"wildcard": {\#(Dialect.console.string(column.name)): {"value": \#(Dialect.console.string(prefix + escaped + suffix)), "case_insensitive": true}}}"#
     }
 
     private func pattern(_ prefix: String, _ suffix: String) -> String {

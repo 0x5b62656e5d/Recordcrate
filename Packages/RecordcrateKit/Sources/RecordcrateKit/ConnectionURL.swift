@@ -16,6 +16,7 @@ public nonisolated struct ConnectionURL: Equatable, Sendable {
     private static let mysqlModes: [TLSMode: String] = [.disable: "DISABLED", .prefer: "PREFERRED", .require: "REQUIRED", .verifyCA: "VERIFY_CA", .verifyFull: "VERIFY_IDENTITY"]
     private static let fileSchemes = ["sqlite", "duckdb"]
     private static let duckDBExtensions: Set<String> = ["duckdb", "ddb"]
+    private static let searchEngines = ["elasticsearch", "opensearch"]
 
     public static func lastURL(in text: String) -> String {
         guard let separator = text.range(of: "://", options: .backwards) else { return text }
@@ -70,12 +71,15 @@ public nonisolated struct ConnectionURL: Equatable, Sendable {
             let items = components.queryItems ?? []
             let value = { (name: String) in items.first { $0.name.lowercased() == name.lowercased() }?.value }
             tlsMode = Self.sqlServerMode(encrypt: value("encrypt"), trust: value("trustServerCertificate"))
-        case "oracle":
-            engine = "oracle"
+        case "oracle", "elasticsearch", "opensearch":
+            engine = scheme
             database = String(components.path.dropFirst())
             tlsMode = components.queryItems?.first { $0.name == "sslmode" }?.value.flatMap(TLSMode.init(rawValue:)) ?? .disable
-        case "http" where selected == "clickhouse", "https" where selected == "clickhouse":
-            engine = "clickhouse"
+        // An http URL names no engine, so it takes the one picked, or Elasticsearch on its usual port.
+        case "http", "https":
+            let isHTTP = selected == "clickhouse" || Self.searchEngines.contains(selected ?? "")
+            guard let claimed = isHTTP ? selected : components.port == 9200 ? "elasticsearch" : nil else { return nil }
+            engine = claimed
             database = String(components.path.dropFirst())
             tlsMode = scheme == "https" ? .require : .disable
             impliedPort = scheme == "https" ? 443 : 80
@@ -127,7 +131,7 @@ public nonisolated struct ConnectionURL: Equatable, Sendable {
             case .require, .verifyCA: components.queryItems = [URLQueryItem(name: "encrypt", value: "true")]
             case .verifyFull: components.queryItems = [URLQueryItem(name: "encrypt", value: "true"), URLQueryItem(name: "trustServerCertificate", value: "false")]
             }
-        } else if engine == "oracle" {
+        } else if engine == "oracle" || Self.searchEngines.contains(engine) {
             components.scheme = engine
             if !database.isEmpty { components.path = "/" + database }
             if tlsMode != .disable { components.queryItems = [URLQueryItem(name: "sslmode", value: tlsMode.rawValue)] }

@@ -29,25 +29,26 @@ public nonisolated struct TypeGroup: Equatable, Sendable {
         name = name.prefix { $0 != "(" && $0 != ")" && $0 != " " }
 
         switch name {
-        case "character", "char", "varchar", "nchar", "nvarchar", "text", "ntext", "tinytext", "mediumtext", "longtext", "string", "fixedstring", "regex":
+        case "character", "char", "varchar", "nchar", "nvarchar", "text", "ntext", "tinytext", "mediumtext", "longtext", "string", "fixedstring", "regex", "keyword",
+            "constant_keyword", "wildcard", "match_only_text", "search_as_you_type":
             return .text
-        case "int", "integer", "tinyint", "smallint", "mediumint", "bigint", "serial", "smallserial", "bigserial", "long", "year":
+        case "int", "integer", "tinyint", "smallint", "mediumint", "bigint", "serial", "smallserial", "bigserial", "long", "year", "short", "byte", "unsigned_long":
             return .integer
         case _ where name.wholeMatch(of: /u?int\d+/) != nil:
             return .integer
-        case "decimal", "numeric", "real", "double", "float", "float32", "float64", "money", "smallmoney":
+        case "decimal", "numeric", "real", "double", "float", "float32", "float64", "money", "smallmoney", "half_float", "scaled_float":
             return .decimal
         case "bool", "boolean", "bit":
             return .boolean
-        case "date", "date32", "time", "datetime", "datetime2", "datetime64", "datetimeoffset", "smalldatetime", "timestamp", "timestamptz", "interval":
+        case "date", "date32", "time", "datetime", "datetime2", "datetime64", "datetimeoffset", "smalldatetime", "timestamp", "timestamptz", "interval", "date_nanos":
             return .date
         case "bytea", "blob", "tinyblob", "mediumblob", "longblob", "binary", "varbinary", "bindata", "image", "rowversion":
             return .binary
-        case "json", "jsonb", "xml", "array", "map", "tuple", "object":
+        case "json", "jsonb", "xml", "array", "map", "tuple", "object", "nested", "flattened":
             return .structured
         case "uuid", "uniqueidentifier", "objectid":
             return .identifier
-        case "inet", "cidr", "macaddr", "ipv4", "ipv6":
+        case "inet", "cidr", "macaddr", "ipv4", "ipv6", "ip":
             return .network
         default:
             return .other

@@ -24,7 +24,7 @@ public nonisolated struct SQLFormatter: Sendable {
     }
 
     public var isAvailable: Bool {
-        ![.redis, .mongo].contains(lexer.dialect)
+        ![.redis, .mongo, .console].contains(lexer.dialect)
     }
 
     public func format(_ text: String) -> String {

@@ -31,7 +31,8 @@ struct TypeGroupTests {
             bigint bigserial boolean bytea character cidr date inet integer interval json jsonb money numeric real serial smallint text uuid xml \
             binary(16) bit(1) blob char(36) datetime decimal(10,2) double float int longblob longtext mediumblob mediumint mediumtext time timestamp \
             tinyblob tinyint tinytext varbinary(255) varchar(255) year INTEGER TEXT REAL BLOB NUMERIC BOOLEAN DATE DATETIME JSON decimal(18,2) \
-            nvarchar(max) char(10) uniqueidentifier datetime2 datetimeoffset varbinary(max) UInt8 Int64 Float32 Bool String FixedString(16) UUID Date32
+            nvarchar(max) char(10) uniqueidentifier datetime2 datetimeoffset varbinary(max) UInt8 Int64 Float32 Bool String FixedString(16) UUID Date32 \
+            keyword match_only_text long short byte unsigned_long half_float scaled_float date_nanos nested flattened ip
             """.split(whereSeparator: \.isWhitespace).map(String.init)
         #expect(types.filter { TypeGroup.kind(of: $0) == .other } == [])
     }

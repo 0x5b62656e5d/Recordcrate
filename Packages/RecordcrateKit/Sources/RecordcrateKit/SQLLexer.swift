@@ -1,20 +1,20 @@
 import Foundation
 
 public nonisolated enum Dialect: String, Codable, Sendable {
-    case postgres, mysql, sqlite, tsql, clickhouse, redis, mongo, partiql, oracle
+    case postgres, mysql, sqlite, tsql, clickhouse, redis, mongo, partiql, oracle, console
 
     public func quote(_ identifier: String) -> String {
         switch self {
         case .mysql, .clickhouse: "`" + identifier.replacingOccurrences(of: "`", with: "``") + "`"
         case .tsql: "[" + identifier.replacingOccurrences(of: "]", with: "]]") + "]"
         case .mongo where identifier.wholeMatch(of: /[A-Za-z_$][A-Za-z0-9_$]*/) != nil: identifier
-        case .mongo: string(identifier)
+        case .mongo, .console: string(identifier)
         default: "\"" + identifier.replacingOccurrences(of: "\"", with: "\"\"") + "\""
         }
     }
 
     public func string(_ value: String) -> String {
-        if self == .mongo {
+        if self == .mongo || self == .console {
             let encoder = JSONEncoder()
             encoder.outputFormatting = .withoutEscapingSlashes
             return String(decoding: (try? encoder.encode(value)) ?? Data(), as: UTF8.self)
@@ -47,7 +47,11 @@ public nonisolated struct SQLLexer: Sendable {
 
     public func tokens(in text: String) -> [Token] {
         let units = Array(text.utf16)
-        return dialect == .redis ? redisTokens(units) : sqlTokens(units)
+        return switch dialect {
+        case .redis: redisTokens(units)
+        case .console: consoleTokens(units)
+        default: sqlTokens(units)
+        }
     }
 
     public func statements(in text: String) -> [NSRange] {
@@ -65,6 +69,10 @@ public nonisolated struct SQLLexer: Sendable {
         guard let first = words.first else { return false }
         guard dialect != .redis else { return !Self.redisReads.contains(first) }
         guard dialect != .mongo else { return isMongoWrite(statement) }
+        guard dialect != .console else {
+            let path = words.dropFirst().first?.split(separator: "?", omittingEmptySubsequences: false).first?.split(separator: "/").last ?? ""
+            return !["GET", "HEAD"].contains(first) && (first != "POST" || !Self.consoleReads.contains(String(path)))
+        }
         guard Self.reads[dialect]?.contains(first) == true else { return true }
 
         switch first {
@@ -77,6 +85,7 @@ public nonisolated struct SQLLexer: Sendable {
 
     // A T-SQL batch can hold a transaction anywhere in it, so there a COMMIT or ROLLBACK counts wherever it is.
     public func endsTransaction(_ statement: String) -> Bool {
+        guard dialect != .console else { return false }
         let words = tokens(in: statement).filter { $0.kind != .comment }.map { $0.kind == .keyword || $0.kind == .identifier ? (statement as NSString).substring(with: $0.range).uppercased() : "" }
         guard let first = words.first else { return false }
         if dialect == .tsql { return !["CREATE", "ALTER"].contains(first) && !Set(words).isDisjoint(with: ["COMMIT", "ROLLBACK"]) || words.starts(with: ["BEGIN", "TRAN"]) || words.starts(with: ["BEGIN", "TRANSACTION"]) }
@@ -112,6 +121,10 @@ public nonisolated struct SQLLexer: Sendable {
 
         if dialect == .mongo {
             return mongoSegments(s)
+        }
+
+        if dialect == .console {
+            return consoleSegments(s)
         }
 
         if dialect == .redis {
@@ -182,6 +195,22 @@ public nonisolated struct SQLLexer: Sendable {
             }
             if token.kind == .punctuation {
                 if Self.openers.contains(c) { depth += 1 } else if Self.closers.contains(c) { depth = max(depth - 1, 0) }
+            }
+            first = first ?? token
+            last = token
+        }
+        segments.append(Segment(end: s.count, statement: span(first, last)))
+        return segments
+    }
+
+    // A request runs from its method line to the next one, less the blank and comment lines that follow it.
+    private func consoleSegments(_ s: [UInt16]) -> [Segment] {
+        var segments: [Segment] = []
+        var first: Token?, last: Token?
+        for token in consoleTokens(s) where token.kind != .comment {
+            if first != nil, token.kind == .keyword, Self.httpMethods.contains(text(s, token).uppercased()) {
+                segments.append(Segment(end: s[..<token.range.location].lastIndex(of: .newline) ?? 0, statement: span(first, last)))
+                first = nil
             }
             first = first ?? token
             last = token
@@ -410,6 +439,78 @@ public nonisolated struct SQLLexer: Sendable {
         return tokens
     }
 
+    private func consoleTokens(_ s: [UInt16]) -> [Token] {
+        let n = s.count
+        var tokens: [Token] = []
+        var i = 0
+        var isLineStart = true
+
+        func at(_ j: Int) -> UInt16 {
+            j < n ? s[j] : 0
+        }
+
+        func isTriple(_ j: Int) -> Bool {
+            at(j) == .doubleQuote && at(j + 1) == .doubleQuote && at(j + 2) == .doubleQuote
+        }
+
+        func add(_ kind: Token.Kind, from start: Int) {
+            tokens.append(Token(kind: kind, range: NSRange(location: start, length: i - start)))
+        }
+
+        while i < n {
+            let c = s[i]
+            let start = i
+            if isSpace(c) {
+                isLineStart = isLineStart || c == .newline
+                i += 1
+                continue
+            }
+
+            let isFirst = isLineStart
+            isLineStart = false
+            if isFirst, c == .hash || (c == .slash && at(i + 1) == .slash) {
+                while i < n, s[i] != .newline, s[i] != .carriageReturn { i += 1 }
+                add(.comment, from: start)
+            } else if isFirst, let end = methodEnd(s, from: i) {
+                i = end
+                add(.keyword, from: start)
+                while i < n, s[i] == .space || s[i] == .tab { i += 1 }
+                let path = i
+                while i < n, !isSpace(s[i]) { i += 1 }
+                add(.identifier, from: path)
+            } else if isTriple(i) {
+                i += 3
+                while i < n, !isTriple(i) { i += 1 }
+                i = min(i + 3, n)
+                add(.string, from: start)
+            } else if c == .doubleQuote {
+                i += 1
+                while i < n, s[i] != .doubleQuote, s[i] != .newline { i += s[i] == .backslash && i + 1 < n && s[i + 1] != .newline ? 2 : 1 }
+                if i < n, s[i] == .doubleQuote { i += 1 }
+                add(s[i...].first { !isSpace($0) } == .colon ? .quotedIdentifier : .string, from: start)
+            } else if isDigit(c) || (c == .minus && isDigit(at(i + 1))) {
+                if c == .minus { i += 1 }
+                number(s, &i)
+                add(.number, from: start)
+            } else if isIdentifierStart(c) {
+                while i < n, isIdentifier(s[i]) { i += 1 }
+                add(Self.jsonLiterals.contains(String(decoding: s[start..<i], as: UTF16.self)) ? .keyword : .identifier, from: start)
+            } else {
+                i += 1
+                add(.punctuation, from: start)
+            }
+        }
+        return tokens
+    }
+
+    // A request line is a method, then a path on the same line.
+    private func methodEnd(_ s: [UInt16], from start: Int) -> Int? {
+        let end = s[start...].firstIndex { !isIdentifierStart($0) } ?? s.count
+        guard end - start <= 6, Self.httpMethods.contains(String(decoding: s[start..<end], as: UTF16.self).uppercased()) else { return nil }
+        guard end < s.count, s[end] == .space || s[end] == .tab, let path = s[end...].firstIndex(where: { $0 != .space && $0 != .tab }) else { return nil }
+        return isSpace(s[path]) ? nil : end
+    }
+
     private func isRegexStart(_ previous: Token?, _ s: [UInt16]) -> Bool {
         guard let previous else { return true }
         return previous.kind == .operator || (previous.kind == .punctuation && Self.regexPrefixes.contains(s[previous.range.location]))
@@ -535,6 +636,12 @@ public nonisolated struct SQLLexer: Sendable {
     private static let units: Set = ["FUNCTION", "PROCEDURE", "PACKAGE", "TRIGGER", "TYPE", "LIBRARY", "JAVA"]
 
     private static let unitModifiers: Set = ["OR", "REPLACE", "EDITIONABLE", "NONEDITIONABLE", "EDITIONING", "AND", "RESOLVE", "COMPILE", "NOFORCE"]
+
+    private static let httpMethods: Set = ["GET", "POST", "PUT", "DELETE", "HEAD", "PATCH"]
+
+    private static let consoleReads: Set = ["_SEARCH", "_COUNT", "_MSEARCH", "_MGET", "_SQL"]
+
+    private static let jsonLiterals: Set = ["true", "false", "null"]
 
     private static let mongoReads: Set = ["find", "findOne", "countDocuments", "distinct", "getCollectionNames"]
 

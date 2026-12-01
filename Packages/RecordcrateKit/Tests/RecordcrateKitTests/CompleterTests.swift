@@ -75,6 +75,32 @@ struct CompleterTests {
         #expect(labels("select id from users|").isEmpty)
     }
 
+    @Test func completesConsoleRequests() {
+        #expect(labels("ge|", .console) == ["GET"])
+        #expect(labels("GET _search\n{}\n\nPO|", .console) == ["POST"])
+        #expect(labels("GET |", .console).prefix(3) == ["users", "orders", "Odd Name"])
+        #expect(labels("GET us|", .console) == ["users", "_cluster/health"])
+        #expect(labels("GET /users/_se|", .console) == ["_search", "_settings"])
+        #expect(labels("GET /users/_sea|", .console) == ["_search"])
+        #expect(labels("GET _cat/in|", .console) == ["_cat/indices"])
+        let completer = Completer(lexer: SQLLexer(dialect: .console))
+        #expect(completer.context(in: "GET users,or", at: 12)?.range == NSRange(location: 10, length: 2))
+        #expect(completer.context(in: "GET /users/_se", at: 14)?.range == NSRange(location: 11, length: 3))
+        #expect(labels("GET users/_search?q|", .console).isEmpty)
+    }
+
+    @Test func completesConsoleBodies() {
+        #expect(labels("GET users/_search\n{\n  \"qu|", .console) == ["query", "query_string"])
+        #expect(complete("GET users/_search\n{\n  \"qu|\"\n}", .console)?.first?.insertion == "\"query\"")
+        #expect(complete("GET users/_search\n{\n  ma|", .console)?.first?.insertion == "\"match\"")
+        #expect(labels("GET users/_search\n{\"query\": {\"bool\": {}, em|", .console) == ["email"])
+        #expect(labels("GET users/_search\n{\"query\": {\"term\": {|", .console) == ["id", "email", "user_name"])
+        #expect(labels("GET users/_search\n{\"_source\": [\"id\", |", .console) == ["id", "email", "user_name"])
+        #expect(labels("GET users/_search\n{\"query\": {\"term\": {\"email\": \"a|", .console).isEmpty)
+        #expect(labels("GET users/_search\n{\"size\": 1|", .console).isEmpty)
+        #expect(labels("GET _search\n{\"query\": {\"term\": {|", .console).isEmpty)
+    }
+
     @Test func handlesMongoAndRedis() {
         #expect(labels("db.us|", .mongo) == ["users"])
         #expect(labels("db.users.fi|", .mongo) == ["find", "findOne"])
