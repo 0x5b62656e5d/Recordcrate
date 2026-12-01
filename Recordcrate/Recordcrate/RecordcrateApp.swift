@@ -6,7 +6,7 @@ import Truss
     @NSApplicationDelegateAdaptor private var delegate: AppDelegate
 
     var body: some Scene {
-        WindowGroup {
+        Window("Recordcrate", id: "main") {
             ContentView()
                 .environment(delegate.workspace)
                 .environment(delegate.shortcuts)
