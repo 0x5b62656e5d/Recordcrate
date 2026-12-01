@@ -792,10 +792,10 @@ async fn tls_server_name() {
 #[tokio::test]
 async fn bad_params() {
     let state: State = State::default();
-    let err: String = call(&state, "connect", json!({ "engine": "oracle" }))
+    let err: String = call(&state, "connect", json!({ "engine": "db2" }))
         .await
         .unwrap_err();
-    assert_eq!(err, "Unknown engine: oracle");
+    assert_eq!(err, "Unknown engine: db2");
 
     let err: String = call(&state, "connect", json!({ "host": "x" }))
         .await
