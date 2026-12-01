@@ -164,6 +164,19 @@ struct ConnectionURLTests {
         #expect(bare.tlsMode == .prefer)
     }
 
+    @Test func parsesOracle() throws {
+        let url = try #require(ConnectionURL("oracle://scott:t%40ger@db.example.com:1521/FREEPDB1"))
+
+        #expect(url.engine == "oracle")
+        #expect(url.user == "scott")
+        #expect(url.password == "t@ger")
+        #expect(url.host == "db.example.com")
+        #expect(url.port == 1521)
+        #expect(url.database == "FREEPDB1")
+        #expect(url.tlsMode == .disable)
+        #expect(try #require(ConnectionURL("oracle://db.example.com/x?sslmode=require")).tlsMode == .require)
+    }
+
     @Test(arguments: [
         ("?encrypt=false", TLSMode.disable),
         ("?encrypt=true", .require),
@@ -250,7 +263,7 @@ struct ConnectionURLTests {
         #expect(duckdb.url == "duckdb:///Users/me/sales%202026.duckdb")
     }
 
-    @Test(arguments: ["oracle://localhost/db", "not a url", "sqlite://relative.db", ""])
+    @Test(arguments: ["db2://localhost/db", "not a url", "sqlite://relative.db", ""])
     func rejectsUnsupportedURLs(string: String) {
         #expect(ConnectionURL(string) == nil)
     }
@@ -340,6 +353,8 @@ struct ConnectionURLTests {
         ("mongodb+srv://ada@cluster0.abc.mongodb.net/shop?appName=Cluster0&retryWrites=true", "mongodb"),
         ("mongodb://root@h1:27017,h2:27018/?replicaSet=rs0&tls=true", "mongodb"),
         ("mongodb://root@db.example.com/app?tls=false", "mongodb"),
+        ("oracle://recordcrate@db.example.com:1521/FREEPDB1", "oracle"),
+        ("oracle://system@db.example.com:2484/ORCLPDB1?sslmode=verify-full", "oracle"),
     ])
     func roundTripsThroughSavedConnections(string: String, engine: String) throws {
         var connection = SavedConnection(engine: "sqlite")

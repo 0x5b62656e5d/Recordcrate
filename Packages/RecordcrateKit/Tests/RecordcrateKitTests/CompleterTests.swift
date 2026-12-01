@@ -32,6 +32,12 @@ struct CompleterTests {
         #expect(labels("select * from audit.|") == ["events"])
     }
 
+    @Test func quotesOracleNamesThatArentUppercase() {
+        #expect(complete("select * from us|", .oracle)?.first?.insertion == "\"users\"")
+        #expect(labels("select nv| from users", .oracle).contains("NVL"))
+        #expect(labels("select sysd| from dual", .oracle) == ["SYSDATE"])
+    }
+
     @Test func offersColumnsOfTheTablesInScope() {
         #expect(labels("select | from users").prefix(3) == ["id", "email", "user_name"])
         #expect(labels("select em| from users").first == "email")

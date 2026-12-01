@@ -70,6 +70,10 @@ public nonisolated struct ConnectionURL: Equatable, Sendable {
             let items = components.queryItems ?? []
             let value = { (name: String) in items.first { $0.name.lowercased() == name.lowercased() }?.value }
             tlsMode = Self.sqlServerMode(encrypt: value("encrypt"), trust: value("trustServerCertificate"))
+        case "oracle":
+            engine = "oracle"
+            database = String(components.path.dropFirst())
+            tlsMode = components.queryItems?.first { $0.name == "sslmode" }?.value.flatMap(TLSMode.init(rawValue:)) ?? .disable
         case "http" where selected == "clickhouse", "https" where selected == "clickhouse":
             engine = "clickhouse"
             database = String(components.path.dropFirst())
@@ -123,6 +127,10 @@ public nonisolated struct ConnectionURL: Equatable, Sendable {
             case .require, .verifyCA: components.queryItems = [URLQueryItem(name: "encrypt", value: "true")]
             case .verifyFull: components.queryItems = [URLQueryItem(name: "encrypt", value: "true"), URLQueryItem(name: "trustServerCertificate", value: "false")]
             }
+        } else if engine == "oracle" {
+            components.scheme = engine
+            if !database.isEmpty { components.path = "/" + database }
+            if tlsMode != .disable { components.queryItems = [URLQueryItem(name: "sslmode", value: tlsMode.rawValue)] }
         } else if ["mysql", "mariadb"].contains(engine) {
             components.scheme = engine
             if !database.isEmpty { components.path = "/" + database }

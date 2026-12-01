@@ -157,9 +157,11 @@ nonisolated extension Filter.Comparison {
         default: "%\(escaped)%"
         }
         let keyword = [.postgres, .clickhouse].contains(dialect) ? "ILIKE" : "LIKE"
-        let escape = escaped != value && [.sqlite, .tsql].contains(dialect) ? " ESCAPE '\\'" : ""
+        let escape = escaped != value && [.sqlite, .tsql, .oracle].contains(dialect) ? " ESCAPE '\\'" : ""
+        // Oracle's LIKE matches case, so both sides are lowered to match the way the other engines do.
+        let (subject, literal) = dialect == .oracle ? ("LOWER(\(text(dialect)))", "LOWER(\(dialect.string(pattern)))") : (text(dialect), dialect.string(pattern))
 
-        return "\(text(dialect)) \(op == .notContains ? "NOT " : "")\(keyword) \(dialect.string(pattern))\(escape)"
+        return "\(subject) \(op == .notContains ? "NOT " : "")\(keyword) \(literal)\(escape)"
     }
 
     private func text(_ dialect: Dialect) -> String {
@@ -168,6 +170,8 @@ nonisolated extension Filter.Comparison {
         case .postgres where !column.type.hasPrefix("text") && !column.type.hasPrefix("character"): "\(name)::text"
         case .clickhouse where column.type != "String": "toString(\(name))"
         case .tsql where column.kind != .text: "CAST(\(name) AS nvarchar(max))"
+        case .oracle where column.kind == .json: "JSON_SERIALIZE(\(name))"
+        case .oracle where column.kind != .text: "TO_CHAR(\(name))"
         default: name
         }
     }

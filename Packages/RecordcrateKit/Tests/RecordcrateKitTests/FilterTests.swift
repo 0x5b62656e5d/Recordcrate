@@ -49,6 +49,15 @@ struct FilterTests {
         #expect(sql(name, .notContains, ["a"], .partiql) == #"NOT contains("name", 'a')"#)
     }
 
+    @Test func matchesOracleTextIgnoringCase() {
+        let document = Page.Column(name: "DOC", type: "JSON", kind: .json)
+        #expect(sql(name, .contains, ["A"], .oracle) == #"LOWER("name") LIKE LOWER('%A%')"#)
+        #expect(sql(age, .begins, ["1"], .oracle) == #"LOWER(TO_CHAR("age")) LIKE LOWER('1%')"#)
+        #expect(sql(name, .notContains, ["5%"], .oracle) == #"LOWER("name") NOT LIKE LOWER('%5\%%') ESCAPE '\'"#)
+        #expect(sql(document, .contains, ["k"], .oracle) == #"LOWER(JSON_SERIALIZE("DOC")) LIKE LOWER('%k%')"#)
+        #expect(sql(age, .between, ["3", "9"], .oracle) == #""age" BETWEEN 3 AND 9"#)
+    }
+
     @Test func escapesWildcards() {
         #expect(sql(name, .contains, ["5%_"]) == #""name" ILIKE '%5\%\_%'"#)
         #expect(sql(name, .contains, ["5%"], .mysql) == #"`name` LIKE '%5\\%%'"#)

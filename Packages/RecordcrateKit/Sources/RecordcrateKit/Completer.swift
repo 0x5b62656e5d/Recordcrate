@@ -173,7 +173,7 @@ public nonisolated struct Completer: Sendable {
     }
 
     private func keywords(_ context: Context) -> [Completion] {
-        Self.keywords.map { Completion(label: $0, insertion: cased($0, like: context.prefix), kind: .keyword) }
+        (Self.keywords + (Self.dialectKeywords[lexer.dialect] ?? [])).map { Completion(label: $0, insertion: cased($0, like: context.prefix), kind: .keyword) }
     }
 
     private func functions(_ context: Context) -> [Completion] {
@@ -182,7 +182,11 @@ public nonisolated struct Completer: Sendable {
 
     private func name(_ name: String, _ context: Context) -> String {
         guard lexer.dialect != .mongo else { return name.wholeMatch(of: /[A-Za-z_$][A-Za-z0-9_$]*/) == nil ? lexer.dialect.string(name) : name }
-        let isPlain = lexer.dialect == .postgres ? name.wholeMatch(of: /[a-z_][a-z0-9_$]*/) != nil : name.wholeMatch(of: /[A-Za-z_][A-Za-z0-9_]*/) != nil
+        let isPlain = switch lexer.dialect {
+        case .postgres: name.wholeMatch(of: /[a-z_][a-z0-9_$]*/) != nil
+        case .oracle: name.wholeMatch(of: /[A-Z][A-Z0-9_$#]*/) != nil
+        default: name.wholeMatch(of: /[A-Za-z_][A-Za-z0-9_]*/) != nil
+        }
         return context.isQuoted || !isPlain || lexer.isKeyword(name) ? lexer.dialect.quote(name) : name
     }
 
@@ -441,6 +445,19 @@ private nonisolated extension Completer {
         .tsql: ["GETDATE", "SYSUTCDATETIME", "DATEADD", "DATEDIFF", "DATEPART", "FORMAT", "CONVERT", "TRY_CAST", "ISNULL", "IIF", "LEN", "SUBSTRING", "CHARINDEX", "CONCAT", "STRING_AGG", "NEWID", "JSON_VALUE"],
         .clickhouse: ["now", "today", "toDate", "toDateTime", "toStartOfDay", "toStartOfHour", "toStartOfMonth", "toString", "toInt64", "toFloat64", "uniq", "uniqExact", "countIf", "sumIf", "quantile", "groupArray", "arrayJoin", "argMax", "argMin", "if", "multiIf", "ifNull", "length", "substring", "position", "formatDateTime"],
         .partiql: ["begins_with", "contains", "attribute_type", "size"],
+        .oracle: [
+            "NVL", "NVL2", "DECODE", "TO_CHAR", "TO_DATE", "TO_NUMBER", "TO_TIMESTAMP", "TO_TIMESTAMP_TZ", "TRUNC", "ADD_MONTHS", "MONTHS_BETWEEN", "LAST_DAY", "EXTRACT",
+            "LISTAGG", "REGEXP_LIKE", "REGEXP_SUBSTR", "REGEXP_REPLACE", "REGEXP_INSTR", "INSTR", "SUBSTR", "LENGTH", "INITCAP", "LPAD", "RPAD", "CONCAT", "GREATEST", "LEAST",
+            "JSON_VALUE", "JSON_QUERY", "JSON_OBJECT", "JSON_ARRAYAGG", "JSON_SERIALIZE", "SYS_GUID", "TO_CLOB",
+        ],
+    ]
+
+    // Oracle's date functions and pseudocolumns take no parentheses, so they complete as keywords.
+    static let dialectKeywords: [Dialect: [String]] = [
+        .oracle: [
+            "FETCH FIRST", "ROWS ONLY", "CONNECT BY", "START WITH", "PRIOR", "MINUS", "MERGE INTO", "DUAL", "ROWNUM", "ROWID", "SYSDATE", "SYSTIMESTAMP", "CURRENT_DATE", "USER",
+            "DECLARE", "EXCEPTION",
+        ],
     ]
 
     static let mongoDatabaseMethods = ["getCollection", "getCollectionNames", "runCommand"]

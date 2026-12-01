@@ -1,7 +1,7 @@
 import Foundation
 
 public nonisolated enum Dialect: String, Codable, Sendable {
-    case postgres, mysql, sqlite, tsql, clickhouse, redis, mongo, partiql
+    case postgres, mysql, sqlite, tsql, clickhouse, redis, mongo, partiql, oracle
 
     public func quote(_ identifier: String) -> String {
         switch self {
@@ -80,6 +80,7 @@ public nonisolated struct SQLLexer: Sendable {
         let words = tokens(in: statement).filter { $0.kind != .comment }.map { $0.kind == .keyword || $0.kind == .identifier ? (statement as NSString).substring(with: $0.range).uppercased() : "" }
         guard let first = words.first else { return false }
         if dialect == .tsql { return !["CREATE", "ALTER"].contains(first) && !Set(words).isDisjoint(with: ["COMMIT", "ROLLBACK"]) || words.starts(with: ["BEGIN", "TRAN"]) || words.starts(with: ["BEGIN", "TRANSACTION"]) }
+        if dialect == .oracle { return ["COMMIT", "ROLLBACK"].contains(first) || words.starts(with: ["SET", "TRANSACTION"]) }
         return ["BEGIN", "COMMIT", "ROLLBACK", "END", "ABORT"].contains(first) || words.starts(with: ["START", "TRANSACTION"])
     }
 
@@ -125,14 +126,16 @@ public nonisolated struct SQLLexer: Sendable {
 
         var first: Token?, last: Token?
         var isTrigger = false, isRoutine = false, depth = 0
+        var lead: [String] = []
         for token in sqlTokens(s) {
-            let isBatchEnd = dialect == .tsql && isBatchSeparator(s, token)
+            let isBatchEnd = dialect == .tsql && isBatchSeparator(s, token) || dialect == .oracle && isSlashLine(s, token)
             if isBatchEnd || (token.kind == .punctuation && s[token.range.location] == .semicolon && depth == 0 && !isRoutine) {
                 segments.append(Segment(end: NSMaxRange(token.range), statement: span(first, last)))
                 first = nil
                 last = nil
                 isTrigger = false
                 isRoutine = false
+                lead = []
             } else if token.kind != .comment {
                 // A SQLite trigger body is BEGIN … END with semicolons inside, so it stays one statement.
                 if dialect == .sqlite, token.kind == .keyword {
@@ -146,6 +149,11 @@ public nonisolated struct SQLLexer: Sendable {
                 // T-SQL makes a procedure, function or trigger the whole batch, so its body runs to the next GO.
                 if dialect == .tsql, let first, ["CREATE", "ALTER"].contains(text(s, first).uppercased()), Self.routines.contains(text(s, token).uppercased()) {
                     isRoutine = true
+                }
+                // A PL/SQL unit has semicolons inside, so like SQL*Plus it runs to a line holding only a slash.
+                if dialect == .oracle, lead.count < 8 {
+                    lead.append(text(s, token).uppercased())
+                    isRoutine = isRoutine || Self.isUnit(lead)
                 }
                 first = first ?? token
                 last = token
@@ -194,10 +202,23 @@ public nonisolated struct SQLLexer: Sendable {
     }
 
     private func isBatchSeparator(_ s: [UInt16], _ token: Token) -> Bool {
-        guard isGo(s[token.range.location..<NSMaxRange(token.range)]) else { return false }
+        isGo(s[token.range.location..<NSMaxRange(token.range)]) && isAlone(s, token)
+    }
+
+    private func isSlashLine(_ s: [UInt16], _ token: Token) -> Bool {
+        token.range.length == 1 && s[token.range.location] == .slash && isAlone(s, token)
+    }
+
+    private func isAlone(_ s: [UInt16], _ token: Token) -> Bool {
         let before = s[..<token.range.location].lastIndex { !isSpace($0) || $0 == .newline }
         let after = s[NSMaxRange(token.range)...].firstIndex { !isSpace($0) || $0 == .newline }
         return before.map { s[$0] == .newline } != false && after.map { s[$0] == .newline } != false
+    }
+
+    private static func isUnit(_ words: [String]) -> Bool {
+        guard let first = words.first else { return false }
+        guard first == "CREATE" else { return ["DECLARE", "BEGIN"].contains(first) }
+        return words.dropFirst().first { !unitModifiers.contains($0) }.map(units.contains) == true
     }
 
     private func isGo(_ word: ArraySlice<UInt16>) -> Bool {
@@ -326,7 +347,13 @@ public nonisolated struct SQLLexer: Sendable {
                 kind = .number
             } else if isIdentifierStart(c) {
                 skip(isIdentifier)
-                if i - start == 1, at(i) == .apostrophe, Self.stringPrefixes.contains(c) {
+                if dialect == .oracle, at(i) == .apostrophe, isQuotePrefix(s[start..<i]) {
+                    let close = Self.closingDelimiters[at(i + 1)] ?? at(i + 1)
+                    i += 2
+                    while i < n, !(s[i] == close && at(i + 1) == .apostrophe) { i += 1 }
+                    i = min(i + 2, n)
+                    kind = .string
+                } else if i - start == 1, at(i) == .apostrophe, Self.stringPrefixes.contains(c) {
                     i += 1
                     quoted(close: .apostrophe, backslashes: dialect.hasBackslashEscapes || (dialect == .postgres && c | 0x20 == 0x65))
                     kind = .string
@@ -459,7 +486,12 @@ public nonisolated struct SQLLexer: Sendable {
     }
 
     private func isIdentifier(_ c: UInt16) -> Bool {
-        isIdentifierStart(c) || isDigit(c) || c == .dollar
+        isIdentifierStart(c) || isDigit(c) || c == .dollar || (c == .hash && dialect == .oracle)
+    }
+
+    private func isQuotePrefix(_ word: ArraySlice<UInt16>) -> Bool {
+        let lower = word.map { $0 | 0x20 }
+        return lower == [0x71] || lower == [0x6E, 0x71]
     }
 
     private func isOperator(_ c: UInt16) -> Bool {
@@ -471,6 +503,7 @@ public nonisolated struct SQLLexer: Sendable {
     private static let closers = Set(")]}".utf16)
     private static let regexPrefixes = Set("([{,:".utf16)
     private static let stringPrefixes = Set("eEbBxXnN".utf16)
+    private static let closingDelimiters: [UInt16: UInt16] = [0x5B: 0x5D, 0x7B: 0x7D, 0x28: 0x29, 0x3C: 0x3E]
 
     private static let keywords = """
         ABORT ACTION ADD AFTER ALL ALTER ALWAYS ANALYZE AND ANY ARRAY AS ASC ATTACH AUTOINCREMENT BEFORE BEGIN BETWEEN BIGINT BIGSERIAL \
@@ -494,9 +527,14 @@ public nonisolated struct SQLLexer: Sendable {
         .tsql: ["SELECT", "WITH"],
         .clickhouse: ["SELECT", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "EXISTS", "WITH"],
         .partiql: ["SELECT"],
+        .oracle: ["SELECT", "EXPLAIN", "WITH"],
     ]
 
     private static let routines: Set = ["PROCEDURE", "PROC", "FUNCTION", "TRIGGER"]
+
+    private static let units: Set = ["FUNCTION", "PROCEDURE", "PACKAGE", "TRIGGER", "TYPE", "LIBRARY", "JAVA"]
+
+    private static let unitModifiers: Set = ["OR", "REPLACE", "EDITIONABLE", "NONEDITIONABLE", "EDITIONING", "AND", "RESOLVE", "COMPILE", "NOFORCE"]
 
     private static let mongoReads: Set = ["find", "findOne", "countDocuments", "distinct", "getCollectionNames"]
 

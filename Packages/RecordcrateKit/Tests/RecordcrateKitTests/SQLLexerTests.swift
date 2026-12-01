@@ -11,6 +11,7 @@ struct SQLLexerTests {
     private let clickhouse = SQLLexer(dialect: .clickhouse)
     private let partiql = SQLLexer(dialect: .partiql)
     private let mongo = SQLLexer(dialect: .mongo)
+    private let oracle = SQLLexer(dialect: .oracle)
 
     @Test func findsTransactionsInAScript() {
         let postgres = SQLLexer(dialect: .postgres), tsql = SQLLexer(dialect: .tsql)
@@ -18,6 +19,27 @@ struct SQLLexerTests {
         #expect(!["select 'commit'", "insert into t values ('BEGIN')", "create table commits (id int)"].contains(where: postgres.endsTransaction))
         #expect(["set nocount on begin tran insert t values (1) commit", "BEGIN TRANSACTION"].allSatisfy(tsql.endsTransaction))
         #expect(!["begin insert t values (1) end", "create procedure p as begin tran; commit"].contains(where: tsql.endsTransaction))
+        #expect(["COMMIT", "rollback", "set transaction read only"].allSatisfy(oracle.endsTransaction))
+        #expect(!["BEGIN NULL; END;", "declare n number; begin null; end;", "select 'commit' from dual"].contains(where: oracle.endsTransaction))
+    }
+
+    @Test func splitsOraclePLSQLUnitsOnSlashLines() {
+        let block = "DECLARE\n  n NUMBER := 10 / 2;\nBEGIN\n  UPDATE t SET a = n;\n  COMMIT;\nEND;"
+        let body = "CREATE OR REPLACE PACKAGE BODY p AS\n  PROCEDURE go IS BEGIN NULL; END;\nEND p;"
+        let text = "SELECT a\n/ 2 FROM t;\nSELECT 1 FROM dual\n/\n\(block)\n  /  \n\(body)\n/\nINSERT INTO t VALUES (1);\nbegin\n  null;\nend;"
+        #expect(substrings(text, oracle.statements(in: text)) == ["SELECT a\n/ 2 FROM t", "SELECT 1 FROM dual", block, body, "INSERT INTO t VALUES (1)", "begin\n  null;\nend;"])
+        let view = "CREATE OR REPLACE VIEW v AS SELECT 1 AS n FROM dual; CREATE EDITIONABLE TRIGGER tr BEFORE INSERT ON t BEGIN NULL; END;"
+        #expect(substrings(view, oracle.statements(in: view)) == ["CREATE OR REPLACE VIEW v AS SELECT 1 AS n FROM dual", "CREATE EDITIONABLE TRIGGER tr BEFORE INSERT ON t BEGIN NULL; END;"])
+    }
+
+    @Test func lexesOracle() {
+        #expect(lex(oracle, "SELECT q'[it's; a]' , nq'!x!' FROM t# WHERE v = :id") == [
+            .keyword("SELECT"), .string("q'[it's; a]'"), .punctuation(","), .string("nq'!x!'"), .keyword("FROM"), .identifier("t#"), .keyword("WHERE"),
+            .identifier("v"), .operator("="), .parameter(":id"),
+        ])
+        #expect(!oracle.isWrite("WITH a AS (SELECT 1 n FROM dual) SELECT n FROM a"))
+        #expect(oracle.isWrite("BEGIN NULL; END;"))
+        #expect(oracle.isWrite("MERGE INTO t USING s ON (t.id = s.id) WHEN MATCHED THEN UPDATE SET a = 1"))
     }
 
     @Test func classifiesReads() {
