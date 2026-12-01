@@ -47,12 +47,12 @@ public nonisolated struct ConnectionURL: Equatable, Sendable {
         guard let components = URLComponents(string: string), let scheme = components.scheme?.lowercased() else { return nil }
         var impliedPort: Int?
         switch scheme {
-        case "postgres", "postgresql", "cockroachdb":
-            engine = scheme == "cockroachdb" ? scheme : "postgres"
+        case "postgres", "postgresql", "cockroachdb", "yugabytedb":
+            engine = ["cockroachdb", "yugabytedb"].contains(scheme) ? scheme : "postgres"
             database = String(components.path.dropFirst())
             let sslmode = components.queryItems?.first { $0.name == "sslmode" }?.value
             tlsMode = sslmode == "allow" ? .prefer : sslmode.flatMap(TLSMode.init(rawValue:)) ?? .prefer
-        case "mysql", "mariadb":
+        case "mysql", "mariadb", "tidb":
             engine = scheme
             database = String(components.path.dropFirst())
             let sslmode = components.queryItems?.first { ["ssl-mode", "sslmode"].contains($0.name.lowercased()) }?.value
@@ -135,7 +135,7 @@ public nonisolated struct ConnectionURL: Equatable, Sendable {
             components.scheme = engine
             if !database.isEmpty { components.path = "/" + database }
             if tlsMode != .disable { components.queryItems = [URLQueryItem(name: "sslmode", value: tlsMode.rawValue)] }
-        } else if ["mysql", "mariadb"].contains(engine) {
+        } else if ["mysql", "mariadb", "tidb"].contains(engine) {
             components.scheme = engine
             if !database.isEmpty { components.path = "/" + database }
             if tlsMode != .prefer { components.queryItems = [URLQueryItem(name: "ssl-mode", value: Self.mysqlModes[tlsMode])] }

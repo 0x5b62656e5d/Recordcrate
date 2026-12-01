@@ -374,6 +374,8 @@ struct ConnectionURLTests {
         ("mysql://root@db.example.com:3306/shop?ssl-mode=VERIFY_CA", "mysql"),
         ("mariadb://railway@db.example.com/railway?ssl-mode=DISABLED", "mariadb"),
         ("cockroachdb://root@db.example.com:26257/defaultdb?sslmode=disable", "cockroachdb"),
+        ("yugabytedb://yugabyte@db.example.com:5433/yugabyte?sslmode=require", "yugabytedb"),
+        ("tidb://root@db.example.com:4000/test", "tidb"),
         ("clickhouse://default@ch.example.com:8123/analytics", "clickhouse"),
         ("clickhouses://default@ch.example.com:8443/analytics", "clickhouse"),
         ("sqlserver://sa@sql.example.com:1433/master?encrypt=true", "mssql"),
