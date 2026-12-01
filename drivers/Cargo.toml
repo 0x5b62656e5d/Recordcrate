@@ -16,6 +16,7 @@ aws-config = { version = "1.13.3", default-features = false, features = ["defaul
 aws-sdk-dynamodb = { version = "1.140.0", default-features = false, features = ["default-https-client", "rt-tokio", "behavior-version-latest"] }
 base64 = "0.22.1"
 bson = { version = "3.1.0", features = ["serde_json-1"] }
+duckdb = { version = "1.20001.0", features = ["bundled", "json", "parquet"] }
 futures-util = "0.3.34"
 log = "0.4.35"
 mongodb = { version = "3.10.2", default-features = false, features = ["bson-3", "compat-3-3-0", "dns-resolver", "rustls-tls-aws-lc"] }

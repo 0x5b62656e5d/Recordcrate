@@ -41,7 +41,7 @@ MongoDB's client library reconnects by itself and retries a read once; a write t
 
 Amazon DynamoDB's SDK retries reads and transactions, which carry an idempotency token, by itself. Other PartiQL writes are sent once.
 
-SQLite has no connection to lose.
+SQLite and DuckDB have no connection to lose.
 
 ## Methods
 
@@ -150,6 +150,8 @@ Cloudflare D1 allows no `PRAGMA query_only`. There `read_only` refuses `apply`, 
 
 Amazon DynamoDB has no read-only session. There `read_only` refuses `apply`, `import` and `alter`, and `execute` runs only `SELECT` statements; a script with anything else is refused whole.
 
+DuckDB opens the file with DuckDB's read-only access mode, so DuckDB itself refuses every write, query tabs included, and `apply`, `import` and `alter` fail with the message above. `COPY … TO` can still write other files.
+
 Turso refuses `apply`, `import` and `alter` when read-only, and sends `PRAGMA query_only = 1` ahead of every `execute` in the same request, turning it off again after. If the server doesn't honour the pragma, which `connect` checks, it falls back to Cloudflare D1's check of the statement's plan. libsql-server, the self-hosted server, refuses the pragma, so it always gets the plan check.
 
 MongoDB has no read-only session either. There `read_only` refuses `apply`, `import` and `alter`, and `execute` runs only reads: `find`, `findOne`, `countDocuments`, `distinct`, `aggregate` without `$out` or `$merge`, `getCollectionNames`, `show`, and `runCommand` with a command known to only read, such as `ping`, `hello`, `dbStats`, `collStats`, `listIndexes` or `explain`.
@@ -182,6 +184,8 @@ Amazon DynamoDB reports its server as `Amazon DynamoDB` and lands on a database 
 
 Turso talks to the database over libSQL's HTTP protocol, Hrana 3 (`POST /v3/pipeline`), with the token as a bearer token. Its one database is named after the first label of the URL's host, such as `shop-acme` for `libsql://shop-acme.turso.io`, and its server is `Turso (SQLite 3.45.1)`. Errors are libSQL's own messages, without their `SQLite error:` or `SQL string could not be parsed:` prefix or offset suffix.
 
+DuckDB opens the file at `path`, which must exist; a missing one fails with `"No such file: …"` instead of being created. A file another process has open for writing can't be opened, by DuckDB's own lock. The server is `DuckDB 2.0.1`, and the connection lands on the file's own database, named after the file without its extension, such as `shop` for `shop.duckdb`. Parquet and JSON support is built in; other extensions DuckDB loads by itself, which may download them.
+
 Cloudflare D1 talks to the Cloudflare API over HTTPS. Its databases are the account's D1 databases, named as in the dashboard. Without a database in `connect` it lands on the first by name, and it fails when the account has none. Cloudflare's own error messages are passed on, without SQLite's result code suffix. A request that Cloudflare rate limits is retried once, after the wait Cloudflare asks for, up to 10 seconds.
 
 ### `databases`
@@ -189,6 +193,8 @@ Cloudflare D1 talks to the Cloudflare API over HTTPS. Its databases are the acco
 ```json
 [{ "name": "omnivault" }, { "name": "shop" }]
 ```
+
+DuckDB lists the databases attached to it, without `system` and `temp`, so an `ATTACH` in a query tab adds one. Its schemas are each database's own, such as `main`.
 
 MongoDB leaves out `admin`, `config` and `local`, except for the connection's own database, and lists only that one when the user may not list databases. Without a database in `connect` it lands on the first other database, or `test`.
 
@@ -235,6 +241,7 @@ What each engine lists besides tables and views:
 | MySQL | – | `information_schema.ROUTINES`; `signature` lists each parameter's type, with `OUT` or `INOUT` before those that aren't `IN`, e.g. `int, OUT int` | – | – |
 | MariaDB | – | as MySQL, e.g. `int(11), OUT int(11)` | yes | – |
 | Microsoft SQL Server | – | scalar, inline and table-valued functions and procedures; `signature` lists each parameter's type, with `OUTPUT` after output parameters, e.g. `int, decimal(10,2) OUTPUT` | yes | alias and table types |
+| DuckDB | – | scalar and table macros, with their parameter names as `signature`, e.g. `w, h`; overloads share a name | yes | types made with `CREATE TYPE` |
 | ClickHouse | yes | SQL user-defined functions, with the lambda's parameters as `signature`, e.g. `a, b`. They belong to the server rather than a database, so every database lists them | – | – |
 
 Dictionaries in ClickHouse stay `table`, since they are read like tables. SQLite, Cloudflare D1, Turso, MongoDB, Redis and Amazon DynamoDB list nothing new.
@@ -309,6 +316,8 @@ An Amazon DynamoDB page runs `SELECT * FROM "table"`, with `WHERE` and the filte
 
 `primary_key` is the key schema. `total` is DescribeTable's `ItemCount`, which DynamoDB updates about every six hours, so `exact` is false; with a filter it is null.
 
+DuckDB renders a cell the way its own cast to `VARCHAR` does: lists as `[1, 2, NULL]`, structs as `{'a': 1, 'b c': x y}`, maps as `{k=1}`, a union as its member's value, intervals as `1 year 2 months 3 days 04:05:06.789`, `TIMESTAMP WITH TIME ZONE` in UTC with `+00`, and `HUGEINT`, `UHUGEINT`, `DECIMAL` and `BIGNUM` in full. Strings inside a list, struct or map are quoted only when they need it. `TIME WITH TIME ZONE` shows the time without its offset, which DuckDB doesn't hand over. An `ENUM` column's labels are its `values`.
+
 A MongoDB page's rows are its documents. The columns are `_id`, then every top-level field in the order it first appears on the page, and a missing field is null. `type` lists the BSON types seen on the page, such as `int | double`, and `kind` follows from them: mixed numbers share a numeric kind, and any object or array makes the column `json`. Scalars are text (an ObjectId as hex, a date as `2026-11-10 10:00:12.500+00:00`); objects and arrays are relaxed Extended JSON. `_id` is the primary key, with the default `ObjectId()`.
 
 ### `apply`
@@ -336,6 +345,8 @@ Saves edited rows in one transaction. Either every change lands or none do.
 - Values are always sent to the server as parameters, never pasted into SQL.
 
 Cloudflare D1 has no `BEGIN`, so it sends the changes as one batch, which D1 runs as a transaction. After each update and delete comes a check that fails the batch unless it hit exactly one row. Other errors can't say which change failed.
+
+DuckDB runs the changes in one transaction, each value cast to its column's type, as in `CAST($1 AS DECIMAL(10,2))`. A table without a primary key matches on every column, so one of several identical rows can't be changed alone. DuckDB checks foreign keys eagerly, so an update to any column of a row that another table references fails.
 
 Turso sends the changes as one Hrana batch between `BEGIN IMMEDIATE` and `COMMIT`, each step running only if the one before it succeeded and a `ROLLBACK` if any failed, with D1's check after each update and delete. Its step errors say which change failed, e.g. `"Change 2: UNIQUE constraint failed: books.id"`.
 
@@ -392,6 +403,8 @@ Result:
 
 Turso runs one statement per `execute`; a string holding several is refused with libSQL's own error. A column's `type` is its declared type, or, for an expression, the storage class of its values as for Cloudflare D1. Integers arrive as text, so they stay exact. A `session` is a Hrana stream, which keeps transactions and settings between statements. libsql-server refuses temporary tables. Turso closes a stream after 10 seconds without a request: the next statement then runs on a new stream, unless the old one had a transaction open, which Turso has rolled back; that statement fails with `"Turso closed this session after it sat idle, rolling back its transaction"` and the one after starts afresh.
 
+DuckDB runs `statement` as given, so it may hold several statements; the result is the last one's. A `session` is a connection of its own to the same database, with its own transaction, temporary tables, settings and `USE`. Before each statement the driver runs `USE` when the connection's current database isn't `database`. A column's `type` is DuckDB's type name, but an `ENUM` in a query result is just `ENUM`. `affected` is reported for `INSERT`, `UPDATE`, `DELETE` and `MERGE`. An error inside a transaction aborts it until `ROLLBACK`, as DuckDB does.
+
 Cloudflare D1 runs `statement` as given, so it may hold several statements; the result is the last one's. Its results carry no declared types, so a column's `type` is the storage class of its values (`INTEGER`, `REAL`, `TEXT` or `BLOB`): `REAL` when any value has a fraction, otherwise that of the first non-null value. D1 sends numbers as JSON, so integers beyond 2^53 lose precision, and a whole `REAL` reads as an integer unless its column is `REAL`.
 
 A key-value reply becomes rows: a list is one row per item in a `value` column, a map is `field` and `value` columns, and anything else is a single row. Nested replies are rendered as JSON text.
@@ -437,6 +450,8 @@ CockroachDB never uses a cursor here: it ignores both cancel requests and `CANCE
 MySQL and MariaDB keep the result on the session's connection the same way, again only with a `session`, and release it like a result cut off at `limit`: stopped with `KILL QUERY`, which inside a transaction ends only the statement, not the transaction. Rows already on their way are read and discarded. Inside a transaction, a statement that isn't a single `SELECT`, `SHOW`, `TABLE`, `VALUES` or `WITH` is read to the end instead, since stopping it would undo what it changed. The server drops a client that stops reading for `net_write_timeout`, so the first `keep` on a connection raises the session's `net_write_timeout` to at least 630 seconds, and it stays raised for that connection.
 
 SQLite keeps the statement on its one connection, so any other request, from any tab, releases it first: `browse`, `structure`, another `execute` and the rest. A kept statement holds its read transaction until it is released, which stops other processes from writing to a file in rollback journal mode.
+
+DuckDB keeps the streaming result on the connection that ran it, the session's or, without a session, the one `browse` uses. That connection can do nothing else until the result is released, so the session's next statement releases it first, and a result kept without a session is released by any other request on that connection, such as `browse` or `structure`.
 
 Microsoft SQL Server keeps the result stream on the session's connection, which can do nothing else until the result is released, so only a statement with a `session` is kept. Releasing it works like a result cut off at `limit`: read to the end inside a transaction, otherwise read for up to a second and then cancelled with an attention, which can close the connection. A read-only connection rolls back its transaction once the result is released.
 
@@ -508,6 +523,8 @@ MySQL uses `EXPLAIN FORMAT=TREE`. Servers before 8.0.16 and statements that can'
 
 SQLite, Cloudflare D1 and Turso use `EXPLAIN QUERY PLAN`, which has no numbers.
 
+DuckDB uses `EXPLAIN (FORMAT JSON)` and `EXPLAIN ANALYZE (FORMAT JSON)`. `rows` is DuckDB's estimated cardinality and `actual_rows` the rows an operator produced. `time` adds up the operators' own timings below a node, and the root carries the query's total time. DuckDB reports no cost. The statement must be a single one, so nothing after a `;` can run.
+
 ClickHouse uses `EXPLAIN json = 1, indexes = 1`, which explains only `SELECT` and has no numbers. Index use is listed in `details`, with the parts and granules selected out of all.
 
 Microsoft SQL Server uses `SET SHOWPLAN_ALL` and `SET STATISTICS PROFILE`, which need the `SHOWPLAN` permission, and reports no times. The driver turns them off again before the connection is used for anything else, or closes it.
@@ -552,6 +569,8 @@ With the `import_transaction` feature, several calls can share one transaction:
 - A transaction left open ends with the connection or the driver, and nothing is committed.
 - Without the feature a non-null `transaction` is an error.
 
+DuckDB inserts many rows to a statement, each value cast to its column's type. A failed statement aborts DuckDB's whole transaction, so to name the row the driver rolls back and replays ever shorter runs of the call's rows in transactions it always rolls back. With a `transaction`, the rows of earlier calls are gone by then and aren't part of the replay. An import transaction is a connection of its own; DuckDB lets other connections write meanwhile and fails whichever commits a conflicting change second.
+
 SQLite can't write through another connection while an import transaction is open; such a write fails as locked after five seconds. Reads go on.
 
 Microsoft SQL Server makes readers of the imported table wait until the transaction ends, unless the database has `READ_COMMITTED_SNAPSHOT` on. Inserting into an identity column fails, as in `apply`.
@@ -579,6 +598,8 @@ PostgreSQL and CockroachDB cancel with the protocol's cancel request, sent on a 
 MongoDB tags each statement with the comment `recordcrate:<query_id>`. Cancelling abandons the request and kills the server operation carrying that comment with `killOp`.
 
 Microsoft SQL Server cancels with a TDS attention, after which its client library can't reuse the connection, so the driver closes it and the session's next statement reconnects. The session loses its temporary tables, `SET` options and open transaction. A result cut off at `limit` is read to the end inside a transaction, and otherwise for up to a second before it is cancelled the same way.
+
+DuckDB interrupts the connection running the statement.
 
 Cloudflare D1 can't cancel: its HTTP requests run to the end on the server, so it leaves out `cancel`. Turso's Hrana protocol has no way to stop a statement either, so it leaves out `cancel` too.
 
@@ -634,6 +655,8 @@ Params `{ "database": "omnivault", "schema": "public", "object": "file_urls" }`.
 
 Amazon DynamoDB lists the key attributes, then the other declared attributes (the keys of its indexes), then the attributes in a sample of about 100 items, each `type` a DynamoDB type such as `S` or `N | S`, and `nullable` unless the attribute is in the table's key or in every sampled item. They are read-only and `sections` is empty. `primary_key` is the key schema. Each global and local secondary index is listed with its keys as `columns`, `method` `global` or `local`, and `condition` its projection and, for a global index, its status, such as `projection INCLUDE (note), status ACTIVE`. `ddl` is the table's `CreateTable` request as JSON, usable with `aws dynamodb create-table --cli-input-json`. `size` is the table's size and its indexes' sizes as DynamoDB reports them.
 
+DuckDB lists the primary key and each `UNIQUE` constraint as an index, then the indexes made with `CREATE INDEX`, whose expressions stay as written. `size` is null, foreign key actions are always `no action`, the only one DuckDB has, and `ddl` is DuckDB's own `CREATE TABLE`, the table's `CREATE INDEX` statements and its comments. `sections` is `columns`, `primary_key` and `indexes`.
+
 MongoDB infers `columns` from a sample of about 100 documents: every top-level field, its `type` the BSON types seen, and `nullable` when a sampled document lacks the field or holds null. They are read-only, so `sections` is `["indexes"]`. An index's `columns` are its fields and `method` their key type, one of `ascending`, `descending`, `hashed`, `text`, `2dsphere` and `2d`; when the keys mix types, `method` is null and each column reads `field type`, a form `add_index` also accepts. `condition` holds the index's other options as a mongosh document, such as `{ sparse: true }`, `{ expireAfterSeconds: 3600 }` or `{ partialFilterExpression: { … } }`. `_id_` is the primary index. `ddl` is mongosh: `db.createCollection` with the collection's options, such as its validator, and a `createIndex` call for each index, or `db.createView` for a view.
 
 ### `alter`
@@ -676,9 +699,10 @@ Changes a table's structure in one go, in the order given. With `"preview": true
   - MySQL and MariaDB run `CREATE TABLE … LIKE …`, then `INSERT … SELECT` over every column that isn't generated.
   - Microsoft SQL Server runs `SELECT * INTO`, with `WHERE 1 = 0` when `data` is false, which keeps identity columns but turns computed columns into plain ones. It then adds the primary key, indexes other than columnstore, defaults and checks, letting the server name the constraints, since constraint names are unique per schema. Unique constraints come back as unique indexes.
   - SQLite, Cloudflare D1 and Turso run the table's own `CREATE TABLE` under the new name, then each of its explicit indexes, renamed by swapping a leading table name for the new one or else prefixing the new name, e.g. `items_label` becomes `copy_label` and `by_label` becomes `copy_by_label`, then `INSERT … SELECT` over every column that isn't generated. A foreign key that references the table itself still references the original.
+  - DuckDB runs the table's own `CREATE TABLE` under the new name without its foreign keys, then each of its `CREATE INDEX` statements, renamed as on SQLite, then `INSERT … SELECT` over every column that isn't generated. A sequence in a default is shared with the original.
   - ClickHouse runs `CREATE TABLE … AS …`, which copies the engine, ordering key and indexes, then `INSERT … SELECT *`.
   - MongoDB creates the collection with the original's options, such as its validator, creates each index but `_id_`, then copies the documents with `aggregate([{ $out: … }])`. Views can't be copied.
-- How each engine renames a table: `ALTER TABLE … RENAME TO …` on PostgreSQL, CockroachDB, SQLite, Cloudflare D1 and Turso, `RENAME TABLE … TO …` on MySQL, MariaDB and ClickHouse, `EXEC sp_rename` on Microsoft SQL Server, and `renameCollection` on MongoDB. CockroachDB refuses to rename a table a view depends on.
+- How each engine renames a table: `ALTER TABLE … RENAME TO …` on PostgreSQL, CockroachDB, SQLite, Cloudflare D1, Turso and DuckDB, `RENAME TABLE … TO …` on MySQL, MariaDB and ClickHouse, `EXEC sp_rename` on Microsoft SQL Server, and `renameCollection` on MongoDB. CockroachDB refuses to rename a table a view depends on.
 - Identifiers are always quoted. Types, defaults, check expressions and index conditions are SQL the user wrote and go in as written. Types are checked against a plain pattern (words, digits, spaces, dots, quotes, brackets, parentheses and commas) so a type can't smuggle in another statement.
 - Postgres runs everything in one transaction. Engines whose `ALTER TABLE` can't make a change directly (SQLite, for most changes) rebuild the table: create a new one, copy the rows, swap it in, and recreate indexes and triggers, all in one transaction with foreign keys checked at the end.
 - MySQL and MariaDB can't roll back DDL, so they put every change except trigger drops into one `ALTER TABLE` statement, which InnoDB applies as a whole. Trigger drops run after it, and if one fails the error also says what already applied, e.g. `"Change 3: … (changes 1, 2 already applied)"`.
@@ -686,6 +710,7 @@ Changes a table's structure in one go, in the order given. With `"preview": true
 - ClickHouse can't roll back DDL either. It puts column changes into one `ALTER TABLE`, except renames, which run as statements of their own because ClickHouse won't rename and change a column at once; an error says what already applied, as for MySQL. Nullability is part of a ClickHouse type, so `nullable` wraps or unwraps `Nullable(…)`. An index's single `columns` entry is its expression and `method` its type. ClickHouse has no foreign keys, checks or triggers, can't change a primary key, and `create_table` makes a `MergeTree` ordered by the primary key.
 - Cloudflare D1 shares SQLite's plan but can't run `BEGIN` or turn foreign keys off, so it sends every statement as one batch, which D1 runs as a transaction. A rebuild starts with `PRAGMA defer_foreign_keys = ON` instead of turning foreign keys off, and D1 checks them when the batch ends. Dropping the old table would still fire the foreign keys that reference it, deleting or nulling rows through `ON DELETE` actions, so D1 refuses to rebuild a table any foreign key references, its own included. Errors can't name the change, and a rebuild's error names the table. `structure` reports no `size`.
 - Turso builds the same statements as Cloudflare D1, with the same limits, and runs them as one Hrana batch between `BEGIN IMMEDIATE` and `COMMIT`. libsql-server refuses `PRAGMA legacy_alter_table`, so a rebuild leaves it out, and rebuilding a table that a view or another table's trigger names fails and rolls back. `structure` reports no `size`.
+- DuckDB runs everything in one transaction with its own `ALTER TABLE`: columns are added, renamed, retyped with `SET DATA TYPE`, given or stripped of defaults and `NOT NULL`, and dropped, comments are set with `COMMENT ON`, and indexes are made without a condition or method. A primary key can be added to a table without one, but DuckDB can't change or drop one, can't add or drop foreign keys or checks on an existing table and has no triggers, so those are refused. DuckDB itself refuses to rename or drop a column, change its type, or rename the table while an index or another table's foreign key depends on it, and the error names the change. A default that would end the statement and start another is refused.
 - Microsoft SQL Server runs everything in one transaction. Defaults are named constraints: changing or dropping one drops the existing constraint by its real name, and new ones are named `DF_<table>_<column>`. A new nullable column with a default fills existing rows. An identity column reports its default as `IDENTITY(seed,increment)`; it can be given when a column is created but not added to or removed from an existing one. Comments are `MS_Description` extended properties.
 - MongoDB takes `add_index`, whose `condition` is passed on as index options, `drop_index` and the five whole-table ops: `create_table` makes an empty collection and ignores its columns, and `truncate_table` deletes every document. `statements` are mongosh calls. Index changes can't be rolled back, so they run in order and an error says what already applied, as for MySQL.
 - Amazon DynamoDB takes only `create_table` and `drop_table`, and refuses `rename_table` and `copy_table`. `create_table` makes a table keyed on `primary_key`, a partition key and an optional sort key, whose columns' types must be `S`, `N` or `B`; other columns are ignored, billing is `PAY_PER_REQUEST`, and it waits up to 30 seconds for the table to become active. `truncate_table` is refused. `statements` are the API request as JSON after its name, `CreateTable {…}` or `DeleteTable {…}`.
@@ -723,6 +748,7 @@ Result:
 | Microsoft SQL Server | the module's own text, made `CREATE OR ALTER` | – | the module's own text, made `CREATE OR ALTER` | `CREATE SEQUENCE` with its type, start, increment, bounds, cycle and cache | `CREATE TYPE … FROM` for an alias type, `CREATE TYPE … AS TABLE` with its columns and primary key for a table type |
 | ClickHouse | `SHOW CREATE TABLE`, made `CREATE OR REPLACE` | `SHOW CREATE TABLE` | `CREATE OR REPLACE FUNCTION` | – | – |
 | SQLite, Cloudflare D1, Turso | the view's own `CREATE VIEW` | – | – | – | – |
+| DuckDB | the view's own `CREATE VIEW`, made `CREATE OR REPLACE` | – | `CREATE OR REPLACE MACRO` with every overload of the name, since replacing one replaces them all; parameter defaults are lost, as DuckDB doesn't report them | `CREATE SEQUENCE` with its increment and bounds, starting where it would continue | `CREATE TYPE … AS` with the type DuckDB reports, such as `ENUM('happy', 'sad')` |
 | MongoDB | `db.runCommand({ collMod: …, viewOn: …, pipeline: […] })`, which `execute` runs to change the view in place | – | – | – | – |
 
 MySQL, MariaDB and Microsoft SQL Server show a routine's definer and other clauses as the server stores them. A routine the user may not read on MySQL or MariaDB, or an encrypted module on Microsoft SQL Server, is an error. A trailing `;` is left off. Microsoft SQL Server forgets `OR ALTER` once a module is created, so a module made with it reads back the same. CLR types on Microsoft SQL Server can't be shown. Redis and Amazon DynamoDB have no `definition`.

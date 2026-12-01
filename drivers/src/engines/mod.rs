@@ -1,6 +1,7 @@
 pub mod changes;
 pub mod clickhouse;
 pub mod d1;
+pub mod duckdb;
 pub mod dynamodb;
 pub mod graph;
 pub mod import;
@@ -51,6 +52,7 @@ type Attempt<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>
 pub enum Session {
     Clickhouse(clickhouse::Session),
     D1(d1::Session),
+    Duckdb(duckdb::Session),
     Dynamodb(dynamodb::Session),
     Mongodb(mongodb::Session),
     Mssql(mssql::Session),
@@ -182,6 +184,11 @@ impl Session {
 
                 Ok((Session::D1(session), connected))
             }
+            "duckdb" => {
+                let (session, connected) = duckdb::Session::connect(params).await?;
+
+                Ok((Session::Duckdb(session), connected))
+            }
             "dynamodb" => {
                 let (session, connected) = dynamodb::Session::connect(params).await?;
 
@@ -236,6 +243,7 @@ impl Session {
                 match self {
                     Session::Clickhouse(session) => session.databases().await,
                     Session::D1(session) => session.databases().await,
+                    Session::Duckdb(session) => session.databases().await,
                     Session::Dynamodb(session) => Ok(session.databases()),
                     Session::Mongodb(session) => session.databases().await.map_err(mongodb::clean),
                     Session::Mssql(session) => session.databases().await,
@@ -259,6 +267,7 @@ impl Session {
                 match self {
                     Session::Clickhouse(_) => Err("ClickHouse has no schemas".into()),
                     Session::D1(_) => Err("Cloudflare D1 has no schemas".into()),
+                    Session::Duckdb(session) => session.schemas(&params.database).await,
                     Session::Dynamodb(_) => Err("DynamoDB has no schemas".into()),
                     Session::Mongodb(_) => Err("MongoDB has no schemas".into()),
                     Session::Mssql(session) => session.schemas(&params.database).await,
@@ -283,6 +292,7 @@ impl Session {
                     match self {
                         Session::Clickhouse(session) => session.objects(params).await,
                         Session::D1(session) => session.objects(&params.database).await,
+                        Session::Duckdb(session) => session.objects(params).await,
                         Session::Dynamodb(session) => session.objects().await,
                         Session::Mongodb(session) => session
                             .objects(&params.database)
@@ -316,6 +326,7 @@ impl Session {
                 match self {
                     Session::Clickhouse(session) => session.browse(params).await,
                     Session::D1(session) => session.browse(params).await,
+                    Session::Duckdb(session) => session.browse(params).await,
                     Session::Dynamodb(session) => session.browse(params).await,
                     Session::Mongodb(session) => {
                         session.browse(params).await.map_err(mongodb::clean)
@@ -347,6 +358,7 @@ impl Session {
                 match self {
                     Session::Clickhouse(_) => Err("ClickHouse row editing isn't supported".into()),
                     Session::D1(session) => session.apply(params).await,
+                    Session::Duckdb(session) => session.apply(params).await,
                     Session::Dynamodb(session) => session.apply(params).await,
                     Session::Mongodb(session) => {
                         session.apply(params).await.map_err(mongodb::clean)
@@ -372,6 +384,7 @@ impl Session {
                 match self {
                     Session::Clickhouse(session) => session.structure(params).await,
                     Session::D1(session) => session.structure(params).await,
+                    Session::Duckdb(session) => session.structure(params).await,
                     Session::Dynamodb(session) => session.structure(params).await,
                     Session::Mongodb(session) => {
                         session.structure(params).await.map_err(mongodb::clean)
@@ -403,6 +416,7 @@ impl Session {
                 match self {
                     Session::Clickhouse(session) => session.alter(params).await,
                     Session::D1(session) => session.alter(params).await,
+                    Session::Duckdb(session) => session.alter(params).await,
                     Session::Dynamodb(session) => session.alter(params).await,
                     Session::Mongodb(session) => {
                         session.alter(params).await.map_err(mongodb::clean)
@@ -441,6 +455,7 @@ impl Session {
                     match self {
                         Session::Clickhouse(session) => session.definition(params).await,
                         Session::D1(session) => session.definition(params).await,
+                        Session::Duckdb(session) => session.definition(params).await,
                         Session::Dynamodb(_) => Err(unrenderable("Amazon DynamoDB", &params.kind)),
                         Session::Mongodb(session) => {
                             session.definition(params).await.map_err(mongodb::clean)
@@ -468,6 +483,7 @@ impl Session {
                 match self {
                     Session::Clickhouse(_) => Err("ClickHouse has no relationship graph".into()),
                     Session::D1(session) => session.graph(&params.database).await,
+                    Session::Duckdb(session) => session.graph(params).await,
                     Session::Dynamodb(_) => Err("DynamoDB has no relationship graph".into()),
                     Session::Mongodb(_) => Err("MongoDB has no relationship graph".into()),
                     Session::Mssql(session) => session.graph(params).await,
@@ -501,6 +517,7 @@ impl Session {
                     match self {
                         Session::Clickhouse(session) => session.execute(params).await,
                         Session::D1(session) => session.execute(params).await,
+                        Session::Duckdb(session) => session.execute(params).await,
                         Session::Dynamodb(session) => session.execute(params).await,
                         Session::Mongodb(session) => session.execute(params).await,
                         Session::Mssql(session) => session.execute(params).await,
@@ -533,6 +550,7 @@ impl Session {
         let keeper: Option<String> = self.keeper(id);
         let batch: Result<Batch, Error> = match self {
             Session::Clickhouse(session) => session.results.fetch(id, limit).await,
+            Session::Duckdb(session) => session.results.fetch(id, limit).await,
             Session::Dynamodb(session) => session.results.fetch(id, limit).await,
             Session::Mongodb(session) => session.results.fetch(id, limit).await,
             Session::Mssql(session) => session.results.fetch(id, limit).await,
@@ -565,6 +583,7 @@ impl Session {
         let id: &str = &params.query_id;
         match self {
             Session::Clickhouse(session) => session.results.release(id).await,
+            Session::Duckdb(session) => session.results.release(id).await,
             Session::Dynamodb(session) => session.results.release(id).await,
             Session::Mongodb(session) => session.results.release(id).await,
             Session::Mssql(session) => {
@@ -597,6 +616,7 @@ impl Session {
                 match self {
                     Session::Clickhouse(session) => session.explain(params).await,
                     Session::D1(session) => session.explain(params).await,
+                    Session::Duckdb(session) => session.explain(params).await,
                     Session::Dynamodb(_) => Err("DynamoDB can't explain statements".into()),
                     Session::Mongodb(session) => session.explain(params).await,
                     Session::Mssql(session) => session.explain(params).await,
@@ -615,7 +635,11 @@ impl Session {
         import::check(&params)?;
         let shares: bool = matches!(
             self,
-            Session::Mssql(_) | Session::Mysql(_) | Session::Postgres(_) | Session::Sqlite(_)
+            Session::Duckdb(_)
+                | Session::Mssql(_)
+                | Session::Mysql(_)
+                | Session::Postgres(_)
+                | Session::Sqlite(_)
         );
         if params.transaction.is_some() && !shares {
             return Err("This database can't keep a transaction open between imports".into());
@@ -630,6 +654,7 @@ impl Session {
                     match self {
                         Session::Clickhouse(session) => session.import(params).await,
                         Session::D1(session) => session.import(params).await,
+                        Session::Duckdb(session) => session.import(params).await,
                         Session::Dynamodb(session) => session.import(params).await,
                         Session::Mongodb(session) => {
                             session.import(params).await.map_err(mongodb::clean)
@@ -659,6 +684,11 @@ impl Session {
         let outcome: Result<(), Error> = match self {
             Session::Clickhouse(session) => session.cancel(&params.query_id).await,
             Session::D1(_) => Err("Cloudflare D1 can't cancel queries".into()),
+            Session::Duckdb(session) => {
+                session.cancel(&params.query_id);
+
+                Ok(())
+            }
             Session::Dynamodb(session) => session.cancel(&params.query_id).await,
             Session::Mongodb(session) => session.cancel(&params.query_id).await,
             Session::Mssql(session) => session.cancel(&params.query_id).await,
@@ -686,6 +716,7 @@ impl Session {
             Session::Mysql(session) => session.end_session(&params.session).await,
             Session::Postgres(session) => session.end_session(&params.session).await,
             Session::Clickhouse(session) => session.end_session(&params.session).await,
+            Session::Duckdb(session) => session.end_session(&params.session).await,
             Session::Mssql(session) => session.end_session(&params.session).await,
             Session::Turso(session) => session.end_session(&params.session).await,
             Session::D1(_)
@@ -699,6 +730,7 @@ impl Session {
     async fn release_session(&self, name: Option<&str>) {
         match self {
             Session::Clickhouse(session) => session.results.release_session(name).await,
+            Session::Duckdb(session) => session.results.release_session(name).await,
             Session::Dynamodb(session) => session.results.release_session(name).await,
             Session::Mongodb(session) => session.results.release_session(name).await,
             Session::Mssql(session) => {
@@ -715,6 +747,7 @@ impl Session {
     fn holds(&self, id: &str) -> bool {
         match self {
             Session::Clickhouse(session) => session.results.holds(id),
+            Session::Duckdb(session) => session.results.holds(id),
             Session::Dynamodb(session) => session.results.holds(id),
             Session::Mongodb(session) => session.results.holds(id),
             Session::Mssql(session) => session.results.holds(id),
@@ -732,6 +765,7 @@ impl Session {
             Session::Postgres(engine) => engine.end_session(session).await,
             Session::Clickhouse(_)
             | Session::D1(_)
+            | Session::Duckdb(_)
             | Session::Dynamodb(_)
             | Session::Mongodb(_)
             | Session::Redis(_)
@@ -745,6 +779,7 @@ impl Session {
     fn keeper(&self, id: &str) -> Option<String> {
         match self {
             Session::Clickhouse(session) => session.results.session(id),
+            Session::Duckdb(session) => session.results.session(id),
             Session::Dynamodb(session) => session.results.session(id),
             Session::Mongodb(session) => session.results.session(id),
             Session::Mssql(session) => session.results.session(id),
@@ -826,9 +861,11 @@ impl Session {
 
                 Ok(())
             }
-            Session::D1(_) | Session::Dynamodb(_) | Session::Mongodb(_) | Session::Sqlite(_) => {
-                Ok(())
-            }
+            Session::D1(_)
+            | Session::Duckdb(_)
+            | Session::Dynamodb(_)
+            | Session::Mongodb(_)
+            | Session::Sqlite(_) => Ok(()),
         }
     }
 
@@ -838,6 +875,7 @@ impl Session {
             Session::Redis(engine) => engine.reads(statement).await,
             Session::Clickhouse(_)
             | Session::D1(_)
+            | Session::Duckdb(_)
             | Session::Dynamodb(_)
             | Session::Mssql(_)
             | Session::Mysql(_)
@@ -850,6 +888,7 @@ impl Session {
     fn session<'a>(&self, session: &'a Option<String>) -> Option<&'a str> {
         match self {
             Session::Clickhouse(_)
+            | Session::Duckdb(_)
             | Session::Mssql(_)
             | Session::Mysql(_)
             | Session::Postgres(_)
