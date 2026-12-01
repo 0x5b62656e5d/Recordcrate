@@ -101,7 +101,7 @@ public nonisolated enum AppCommand: String, CaseIterable, Sendable {
         switch self {
         case .openQuickly: ("Open Quickly…", "General", Shortcut("p"))
         case .commandPalette: ("Command Palette…", "General", Shortcut("p", [.shift, .command]))
-        case .newConnection: ("New Connection…", "Connections", Shortcut("n", [.shift, .command]))
+        case .newConnection: ("New Connection…", "Connections", Shortcut("n"))
         case .editConnection: ("Edit Connection…", "Connections", Shortcut("i"))
         case .disconnect: ("Disconnect", "Connections", nil)
         case .reload: ("Reload", "Connections", Shortcut("r"))
