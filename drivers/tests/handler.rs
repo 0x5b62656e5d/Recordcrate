@@ -34,6 +34,7 @@ async fn describe() {
                 {
                     "id": "postgres",
                     "name": "PostgreSQL",
+                    "category": "relational",
                     "connection": "network",
                     "default_port": 5432,
                     "tls": true,
@@ -64,6 +65,7 @@ async fn describe() {
                 {
                     "id": "cockroachdb",
                     "name": "CockroachDB",
+                    "category": "relational",
                     "connection": "network",
                     "default_port": 26257,
                     "tls": true,
@@ -93,6 +95,7 @@ async fn describe() {
                 {
                     "id": "mysql",
                     "name": "MySQL",
+                    "category": "relational",
                     "connection": "network",
                     "default_port": 3306,
                     "tls": true,
@@ -122,6 +125,7 @@ async fn describe() {
                 {
                     "id": "mariadb",
                     "name": "MariaDB",
+                    "category": "relational",
                     "connection": "network",
                     "default_port": 3306,
                     "tls": true,
@@ -151,6 +155,7 @@ async fn describe() {
                 {
                     "id": "sqlite",
                     "name": "SQLite",
+                    "category": "relational",
                     "connection": "file",
                     "default_port": null,
                     "tls": false,
@@ -178,6 +183,7 @@ async fn describe() {
                 {
                     "id": "duckdb",
                     "name": "DuckDB",
+                    "category": "analytical",
                     "connection": "file",
                     "default_port": null,
                     "tls": false,
@@ -208,6 +214,7 @@ async fn describe() {
                 {
                     "id": "d1",
                     "name": "Cloudflare D1",
+                    "category": "relational",
                     "connection": "fields",
                     "fields": [
                         {
@@ -257,6 +264,7 @@ async fn describe() {
                 {
                     "id": "turso",
                     "name": "Turso",
+                    "category": "relational",
                     "connection": "fields",
                     "fields": [
                         { "id": "url", "label": "URL", "kind": "text", "placeholder": "libsql://<db>-<org>.turso.io", "required": true, "default": null },
@@ -285,6 +293,7 @@ async fn describe() {
                 {
                     "id": "redis",
                     "name": "Redis",
+                    "category": "key_value",
                     "connection": "network",
                     "default_port": 6379,
                     "tls": true,
@@ -295,6 +304,7 @@ async fn describe() {
                 {
                     "id": "clickhouse",
                     "name": "ClickHouse",
+                    "category": "analytical",
                     "connection": "network",
                     "default_port": 8123,
                     "tls": true,
@@ -320,6 +330,7 @@ async fn describe() {
                 {
                     "id": "mssql",
                     "name": "Microsoft SQL Server",
+                    "category": "relational",
                     "connection": "network",
                     "default_port": 1433,
                     "tls": true,
@@ -350,6 +361,7 @@ async fn describe() {
                 {
                     "id": "oracle",
                     "name": "Oracle Database",
+                    "category": "relational",
                     "connection": "network",
                     "default_port": 1521,
                     "tls": true,
@@ -379,6 +391,7 @@ async fn describe() {
                 {
                     "id": "mongodb",
                     "name": "MongoDB",
+                    "category": "document",
                     "connection": "network",
                     "default_port": 27017,
                     "tls": true,
@@ -404,6 +417,7 @@ async fn describe() {
                 {
                     "id": "dynamodb",
                     "name": "Amazon DynamoDB",
+                    "category": "key_value",
                     "connection": "fields",
                     "fields": [
                         { "id": "region", "label": "Region", "kind": "text", "placeholder": "The profile's region when empty", "required": false, "default": "us-east-1" },

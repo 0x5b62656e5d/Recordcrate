@@ -60,6 +60,7 @@ fn describe() -> Value {
             {
                 "id": "postgres",
                 "name": "PostgreSQL",
+                "category": "relational",
                 "connection": "network",
                 "default_port": postgres::DEFAULT_PORT,
                 "tls": true,
@@ -91,6 +92,7 @@ fn describe() -> Value {
             {
                 "id": "cockroachdb",
                 "name": "CockroachDB",
+                "category": "relational",
                 "connection": "network",
                 "default_port": postgres::COCKROACH_PORT,
                 "tls": true,
@@ -121,6 +123,7 @@ fn describe() -> Value {
             {
                 "id": "mysql",
                 "name": "MySQL",
+                "category": "relational",
                 "connection": "network",
                 "default_port": mysql::DEFAULT_PORT,
                 "tls": true,
@@ -151,6 +154,7 @@ fn describe() -> Value {
             {
                 "id": "mariadb",
                 "name": "MariaDB",
+                "category": "relational",
                 "connection": "network",
                 "default_port": mysql::DEFAULT_PORT,
                 "tls": true,
@@ -181,6 +185,7 @@ fn describe() -> Value {
             {
                 "id": "sqlite",
                 "name": "SQLite",
+                "category": "relational",
                 "connection": "file",
                 "default_port": null,
                 "tls": false,
@@ -209,6 +214,7 @@ fn describe() -> Value {
             {
                 "id": "duckdb",
                 "name": "DuckDB",
+                "category": "analytical",
                 "connection": "file",
                 "default_port": null,
                 "tls": false,
@@ -240,6 +246,7 @@ fn describe() -> Value {
             {
                 "id": "d1",
                 "name": "Cloudflare D1",
+                "category": "relational",
                 "connection": "fields",
                 "fields": [
                     {
@@ -290,6 +297,7 @@ fn describe() -> Value {
             {
                 "id": "turso",
                 "name": "Turso",
+                "category": "relational",
                 "connection": "fields",
                 "fields": [
                     {
@@ -333,6 +341,7 @@ fn describe() -> Value {
             {
                 "id": "redis",
                 "name": "Redis",
+                "category": "key_value",
                 "connection": "network",
                 "default_port": redis::DEFAULT_PORT,
                 "tls": true,
@@ -344,6 +353,7 @@ fn describe() -> Value {
             {
                 "id": "clickhouse",
                 "name": "ClickHouse",
+                "category": "analytical",
                 "connection": "network",
                 "default_port": clickhouse::DEFAULT_PORT,
                 "tls": true,
@@ -370,6 +380,7 @@ fn describe() -> Value {
             {
                 "id": "mssql",
                 "name": "Microsoft SQL Server",
+                "category": "relational",
                 "connection": "network",
                 "default_port": mssql::DEFAULT_PORT,
                 "tls": true,
@@ -401,6 +412,7 @@ fn describe() -> Value {
             {
                 "id": "oracle",
                 "name": "Oracle Database",
+                "category": "relational",
                 "connection": "network",
                 "default_port": oracle::DEFAULT_PORT,
                 "tls": true,
@@ -431,6 +443,7 @@ fn describe() -> Value {
             {
                 "id": "mongodb",
                 "name": "MongoDB",
+                "category": "document",
                 "connection": "network",
                 "default_port": mongodb::DEFAULT_PORT,
                 "tls": true,
@@ -457,6 +470,7 @@ fn describe() -> Value {
             {
                 "id": "dynamodb",
                 "name": "Amazon DynamoDB",
+                "category": "key_value",
                 "connection": "fields",
                 "fields": [
                     {

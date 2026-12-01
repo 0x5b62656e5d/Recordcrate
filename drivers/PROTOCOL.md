@@ -63,6 +63,7 @@ What the driver can connect to.
     {
       "id": "postgres",
       "name": "PostgreSQL",
+      "category": "relational",
       "connection": "network",
       "default_port": 5432,
       "tls": true,
@@ -75,6 +76,7 @@ What the driver can connect to.
 }
 ```
 
+- `category` groups the engine in the app's engine lists: `relational`, `analytical`, `document` or `key_value`. Anything else, or none, shows under Other.
 - `connection` is `"network"` (host, port, user, password, database), `"file"` (path) or `"fields"` (the engine's own `fields`).
 - `fields` is present only with `"connection": "fields"`. It lists what the connection sheet asks for instead of host, port, user and password:
 
