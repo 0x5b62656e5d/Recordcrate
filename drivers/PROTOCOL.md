@@ -43,6 +43,8 @@ Oracle Database's client library exposes no socket to configure, so the driver r
 
 Amazon DynamoDB's SDK retries reads and transactions, which carry an idempotency token, by itself. Other PartiQL writes are sent once.
 
+Elasticsearch and OpenSearch talk HTTP, so like ClickHouse they open new connections after an idle spell. A request counts as a read when `read_only` would allow it, see `connect`, so only those run again after a lost connection.
+
 SQLite and DuckDB have no connection to lose.
 
 ## Methods
@@ -90,7 +92,7 @@ What the driver can connect to.
 - `tls` says whether the SSL tab applies.
 - `schemas` says whether a database contains schemas. Without them, objects sit directly under the database.
 - `types` lists the engine's common column types, offered when creating a table. `structure` adds the database's own types for existing tables.
-- `dialect` names the language the query editor speaks, which picks its highlighting, statement splitting and quoting: `postgres`, `mysql`, `sqlite`, `tsql`, `clickhouse`, `redis`, `mongo`, `partiql` or `oracle`.
+- `dialect` names the language the query editor speaks, which picks its highlighting, statement splitting and quoting: `postgres`, `mysql`, `sqlite`, `tsql`, `clickhouse`, `redis`, `mongo`, `partiql`, `oracle` or `console`, the Kibana Dev Tools console's requests.
 - `features` lists what the engine supports, and the app shows only those parts:
 
 | Feature | Meaning |
@@ -162,6 +164,8 @@ Turso refuses `apply`, `import` and `alter` when read-only, and sends `PRAGMA qu
 
 MongoDB has no read-only session either. There `read_only` refuses `apply`, `import` and `alter`, and `execute` runs only reads: `find`, `findOne`, `countDocuments`, `distinct`, `aggregate` without `$out` or `$merge`, `getCollectionNames`, `show`, and `runCommand` with a command known to only read, such as `ping`, `hello`, `dbStats`, `collStats`, `listIndexes` or `explain`.
 
+Elasticsearch and OpenSearch have no read-only session either. There `read_only` refuses `apply`, `import` and `alter`, and `execute` runs only `GET` and `HEAD` requests and a `POST` whose path ends in `_search`, `_count`, `_msearch`, `_mget` or `_sql`, such as `POST /logs/_search` or `POST /_plugins/_sql`. No `GET` writes, though a search still runs any script it holds, so it is a safeguard; a user or API key with only read privileges is the guarantee.
+
 TLS modes:
 
 | Mode | Behaviour |
@@ -196,6 +200,8 @@ DuckDB opens the file at `path`, which must exist; a missing one fails with `"No
 
 Oracle Database reports its server as `Oracle Database 23.26.4.0.0` and lands on its container, as `SYS_CONTEXT('USERENV', 'CON_NAME')` names it, such as `FREEPDB1`. Errors are the server's own, such as `ORA-00942: table or view "APP"."ITEMS" does not exist`.
 
+Elasticsearch and OpenSearch share one driver, which tells them apart by `version.distribution` in `GET /`, whichever of the two `engine` names. The server is `Elasticsearch 8.19.10` or `OpenSearch 2.19.1`, and the connection lands on its one database, named after `cluster_name`. `host` and `port`, 9200 by default, are reached over `https` unless the TLS mode is `disable`; `prefer` falls back to `http` when the `https` connection fails. A `user` sends basic authentication with `password`; an empty `user` with a `password` sends the password as an API key, `Authorization: ApiKey <password>`, in the encoded form Elasticsearch and OpenSearch hand out. Errors are the server's own, written as the root cause's type and reason, such as `index_not_found_exception: no such index [logs]`.
+
 Cloudflare D1 talks to the Cloudflare API over HTTPS. Its databases are the account's D1 databases, named as in the dashboard. Without a database in `connect` it lands on the first by name, and it fails when the account has none. Cloudflare's own error messages are passed on, without SQLite's result code suffix. A request that Cloudflare rate limits is retried once, after the wait Cloudflare asks for, up to 10 seconds.
 
 ### `databases`
@@ -207,6 +213,8 @@ Cloudflare D1 talks to the Cloudflare API over HTTPS. Its databases are the acco
 DuckDB lists the databases attached to it, without `system` and `temp`, so an `ATTACH` in a query tab adds one. Its schemas are each database's own, such as `main`.
 
 MongoDB leaves out `admin`, `config` and `local`, except for the connection's own database, and lists only that one when the user may not list databases. Without a database in `connect` it lands on the first other database, or `test`.
+
+Elasticsearch and OpenSearch list their indices as tables and their aliases and data streams as views, leaving out names that start with `.`, which are system indices and data streams' backing indices, and closed indices.
 
 Switching database never needs a new process. Every method below names its database, and the driver keeps whatever server connections that requires.
 
@@ -257,7 +265,7 @@ What each engine lists besides tables and views:
 | Oracle Database | yes | standalone functions and procedures; `signature` lists each argument's type, with `OUT` or `IN OUT` before those that aren't `IN`, e.g. `NUMBER, IN OUT VARCHAR2`. A package is listed as a procedure whose `signature` is `package`, since no kind fits it | yes, without those an identity column owns | object and collection types |
 | ClickHouse | yes | SQL user-defined functions, with the lambda's parameters as `signature`, e.g. `a, b`. They belong to the server rather than a database, so every database lists them | – | – |
 
-Dictionaries in ClickHouse stay `table`, since they are read like tables. Oracle Database leaves out synonyms, since no kind fits them, and lists a materialized view's container table only as the materialized view. SQLite, Cloudflare D1, Turso, MongoDB, Redis and Amazon DynamoDB list nothing new.
+Dictionaries in ClickHouse stay `table`, since they are read like tables. Oracle Database leaves out synonyms, since no kind fits them, and lists a materialized view's container table only as the materialized view. SQLite, Cloudflare D1, Turso, MongoDB, Elasticsearch, OpenSearch, Redis and Amazon DynamoDB list nothing new.
 
 ### `browse`
 
@@ -276,7 +284,7 @@ One page of rows from a table, a view, or a key-value database.
 ```
 
 - `object` is null for key-value engines, which browse the whole database.
-- `filter` is a key pattern for key-value engines (`sessions:*`). For other engines it is a SQL boolean expression applied as the `WHERE` clause, such as `download AND created_at > now() - interval '1 day'`. It is the user's own SQL and runs as written; the driver only makes sure it can't end the statement and start another. For the `mongo` dialect it is a query document written the way mongosh accepts it: unquoted keys, single or double quotes, trailing commas, `ObjectId("…")`, `ISODate("…")`, `new Date(…)`, `NumberLong`, `NumberInt`, `NumberDecimal`, `/regex/flags`, `true`, `false` and `null`, such as `{ age: { $gt: 30 }, name: /^a/i }`.
+- `filter` is a key pattern for key-value engines (`sessions:*`). For other engines it is a SQL boolean expression applied as the `WHERE` clause, such as `download AND created_at > now() - interval '1 day'`. It is the user's own SQL and runs as written; the driver only makes sure it can't end the statement and start another. For the `mongo` dialect it is a query document written the way mongosh accepts it: unquoted keys, single or double quotes, trailing commas, `ObjectId("…")`, `ISODate("…")`, `new Date(…)`, `NumberLong`, `NumberInt`, `NumberDecimal`, `/regex/flags`, `true`, `false` and `null`, such as `{ age: { $gt: 30 }, name: /^a/i }`. For the `console` dialect it is a query: a JSON object is query DSL, such as `{"term": {"status": "active"}}`, optionally wrapped in `{"query": …}`, and anything else is a Lucene `query_string`, such as `status:active AND age:>30`.
 - `page` is null for the first page, then the `next_page` of the previous result. It is opaque to the app.
 - `sort` columns must be columns of the object; anything else is an error. MongoDB sorts by any field, adding `_id` last so pages stay stable. Engines without the `sort` feature take only an empty `sort`.
 
@@ -335,6 +343,8 @@ An Oracle Database page runs `SELECT … OFFSET … ROWS FETCH NEXT … ROWS ONL
 
 A MongoDB page's rows are its documents. The columns are `_id`, then every top-level field in the order it first appears on the page, and a missing field is null. `type` lists the BSON types seen on the page, such as `int | double`, and `kind` follows from them: mixed numbers share a numeric kind, and any object or array makes the column `json`. Scalars are text (an ObjectId as hex, a date as `2026-11-10 10:00:12.500+00:00`); objects and arrays are relaxed Extended JSON. `_id` is the primary key, with the default `ObjectId()`.
 
+An Elasticsearch or OpenSearch page runs `_search` with `track_total_hits`, so `total` is exact. The columns are `_id`, then the mapping's fields in its order, with an object's fields flattened into dotted paths such as `address.city`, then any top-level `_source` field the mapping doesn't cover, typed `unmapped`, in the order it first appears on the page. `nested`, `flattened`, `geo_point` and the like stay one column of kind `json`. `type` is the mapping type; `alias` fields and runtime fields aren't in `_source` and are left out. A cell is the `_source` value as JSON, a string as is, an array or object as compact JSON, and a path into an array of objects collects its values into an array. `_id` is the primary key, with the default `generated`; aliases and data streams have none. A text field sorts by its first `keyword` sub-field, and one without is an error. Pages within `index.max_result_window`, 10,000 by default, use `from` and `size` and read the index as it is now. Past it, the driver opens a point in time (`_pit` on Elasticsearch, `_search/point_in_time` on OpenSearch) kept alive for 5 minutes from its last use and pages with `search_after` and a `_shard_doc` tiebreaker, after the user's sort or `_score`; those pages read the index as it was when the point in time opened, and a page whose point in time expired fails and asks to go back to the first page. A page never holds more than `index.max_result_window` documents, which only matters when that is below `limit`.
+
 ### `apply`
 
 Saves edited rows in one transaction. Either every change lands or none do.
@@ -373,6 +383,8 @@ MongoDB turns each change into one operation on the document whose `_id` is in `
 
 Amazon DynamoDB turns each change into one PartiQL statement with its values as parameters: `UPDATE "table" SET "a" = ? … REMOVE "b" WHERE <full key>` for an update, where null removes the attribute, `INSERT INTO "table" VALUE {'a': ?, …}` for an insert, which leaves out null values and fails when the key exists, and `DELETE FROM "table" WHERE <full key>` for a delete. Key attributes can't be changed in place, and nothing has a default. A value keeps the type the attribute already has in that item, or else the declared type of a key or the type seen in a sample of about 100 items, and is a string when none is known: `N` must be a number, `BOOL` `true` or `false`, `B` base64, `M` a JSON object and `L` a JSON array, and `SS`, `NS` and `BS` a non-empty JSON array of strings, numbers or base64 strings. Inside `M` and `L`, JSON objects, arrays, strings, numbers, booleans and null become `M`, `L`, `S`, `N`, `BOOL` and `NULL`, with numbers kept exactly as written. An update or delete first reads the item, failing if it doesn't exist, since DynamoDB deletes a missing item without an error. The statements run with `ExecuteTransaction`, so they land together; a transaction holds at most 100, so more changes run as several, and an error then also says what already applied, e.g. `"Change 101: … (changes 1–100 already applied)"`. `statements` show the PartiQL with the values written in, sets as `<<…>>`.
 
+Elasticsearch and OpenSearch send every change in one `_bulk` request with `refresh=wait_for`, so the changes are searchable when it returns: `create` with the `_id` for an insert that gives one, `index` without one for an insert whose `_id` is in `defaults`, which lets the server make one, `update` with a partial `doc` for an update, and `delete`. A dotted column becomes nested objects, and a partial update merges into the existing ones. A value is read as its field's mapping type: numbers and booleans when they parse, JSON for object-like types, a JSON array for any field when the text is one, and a string otherwise; an unmapped field becomes a number, boolean, object or array when the text is one in JSON. `_id` can't be changed, and only `_id` has a default. `_bulk` has no transactions and runs every item, so an error lists each failed change and what applied, e.g. `"Change 2: matched no document (changes 1, 3 applied)"`. Aliases and data streams can't be edited. `statements` is the `_bulk` request in console syntax.
+
 Key-value browse returns the columns `key`, `type`, `ttl` (seconds, null when the key never expires) and `value` (a short preview).
 
 Key-value databases are named `db0`, `db1`, and so on. Keys can't be sorted, so key-value engines leave out the `sort` feature.
@@ -400,6 +412,7 @@ Runs one statement. The app splits scripts into statements and sends them one at
 - `keep` may be omitted and means false. With `keep: true` on an engine with the `fetch` feature, a result with more than `limit` rows stays open under `query_id`, so `fetch` can read the rest without running the statement again. See `fetch` for how long it stays open.
 - For key-value engines, `statement` is one command line, such as `HGETALL user:1`. Arguments are split on spaces, with single or double quotes around arguments that contain them.
 - For the `mongo` dialect, `statement` is one mongosh statement: `db.<collection>.find(filter, projection)` with optional `.sort()`, `.limit()` and `.skip()`, `findOne`, `aggregate([…])`, `countDocuments`, `distinct`, `insertOne`, `insertMany`, `updateOne`, `updateMany`, `replaceOne` (each with an optional `{ upsert: true }`), `deleteOne`, `deleteMany`, `createIndex`, `dropIndex` and `drop()`, or `db.aggregate([…])`, `db.runCommand({…})`, `db.getCollectionNames()`, `show collections` and `show dbs`. `db.getCollection("name")` reaches any collection. Arguments are written as in `browse` filters. Anything else is an error that lists what is supported.
+- For the `console` dialect, `statement` is one request as the Kibana Dev Tools console writes it: a line with the method (`GET`, `POST`, `PUT`, `DELETE`, `HEAD` or `PATCH`, in any case) and the path, with or without a leading `/` and with an optional query string, then an optional JSON body over any number of lines. Paths ending in `_bulk` or `_msearch` take several JSON documents and are sent as NDJSON. Lines starting with `#` or `//` are comments, and `"""…"""` is a string that may span lines, as in the console. A `_cat` request without a `format` gets `format=json`, so it comes back as a table.
 
 Result:
 
@@ -431,6 +444,8 @@ Amazon DynamoDB runs `statement` as PartiQL with `ExecuteStatement`. It may hold
 Oracle Database runs one statement per `execute`. A trailing `;` is dropped, except after the `END;` of a PL/SQL block or of a `CREATE` of a function, procedure, package, trigger, type, library or Java source, and so is a last line holding only `/`. Statements commit as they run, in a session as outside one, unless the session ran `SET TRANSACTION`; then nothing commits until `COMMIT`, `ROLLBACK` or a DDL statement, which Oracle commits itself. Outside such a transaction a `SELECT … FOR UPDATE` commits at once, so it holds no locks. Creating a PL/SQL unit with compilation errors fails with the errors from `ALL_ERRORS`, e.g. `"P was created with compilation errors:\nPROCEDURE line 1, column 22: PLS-00201: …"`, though the unit exists. Cells are rendered as in `browse`, except that the client converts a value with a time zone to UTC and drops the zone, so it reads `2026-11-10 09:00:12.500 +00:00`, and a `JSON` value's keys come in alphabetical order. The client reads `CLOB` and `BLOB` columns as `LONG` and `LONG RAW`, which the driver reports as `CLOB` and `BLOB`, so a real `LONG` column also reads as `CLOB`.
 
 MongoDB's `find`, `aggregate` and `distinct` return documents flattened as in `browse`. A write returns one row summing it up (`insertedId`, `insertedIds`, `matchedCount`, `modifiedCount` and `upsertedId`, or `deletedCount`) and sets `affected`. `runCommand` returns its reply as one row, and `createIndex` the new index's name.
+
+Elasticsearch and OpenSearch turn the response into rows by its shape: a search's `hits.hits` are rows of `_index` when the hits come from several indices, `_id`, `_score` when any hit has one, and the `_source` flattened into dotted columns, plus any `fields`; a search with no hits but `aggregations` has a row per bucket, with each bucket aggregation's key and `doc_count` and each metric's `value` (or its `value_as_string`, or its parts, such as `stats.max`) as columns, nested bucket aggregations making a row per inner bucket. `_sql` and OpenSearch's `_plugins/_sql` results keep their own columns and types. A found `GET …/_doc/…` and `_mget`'s found documents are rows like hits, `_count` is a `count` column, `_bulk` a row per item with its action, `_id`, status, result and error, and a JSON array, such as a `_cat` table, a row per item. Anything else is one `response` cell of pretty-printed JSON, or of text when the body isn't JSON, and `HEAD` returns its status. A response with an `error` fails with it. `affected` is the number of successful `_bulk` items, 1 for a document created, updated or deleted, or the documents a `_update_by_query`, `_delete_by_query` or `_reindex` changed. Column kinds follow the JSON values seen, and `type` lists their JSON types, such as `long | double`.
 
 ### `fetch`
 
@@ -483,6 +498,8 @@ MongoDB keeps the cursor of `find` and `aggregate`, including `db.aggregate`, an
 Amazon DynamoDB keeps the last `SELECT`'s `NextToken` and the items already read past `limit`; `fetch` continues with `ExecuteStatement`. `more` can be true when the remaining pages turn out to be empty, and the next `fetch` then returns no rows and `more: false`. Fetched rows use the first page's columns: an attribute that first appears later is left out. Releasing it only forgets the token.
 
 Cloudflare D1, Turso and Redis can't keep a result, so they leave out `fetch`, ignore `keep` and always report `more: false`.
+
+Elasticsearch and OpenSearch keep the rows of a response already received past `limit`. An `_sql` result with a `cursor`, from `fetch_size`, is read on with the cursor until `limit` is reached, and `fetch` reads on from there; releasing it closes the cursor with `…/_sql/close`.
 
 ### `close_result`
 
@@ -614,6 +631,8 @@ MongoDB builds one document per row. A value is read as the type its field has i
 
 Amazon DynamoDB inserts each row as `apply` does, 100 to a transaction, so a row whose key exists fails instead of replacing the item. Values follow MongoDB's rule, with the declared or sampled attribute type, and null leaves the attribute out. A throttled transaction is retried for a while. Transactions before the failing one stay.
 
+Elasticsearch and OpenSearch insert the rows with `_bulk` and `refresh=wait_for`, as `apply` inserts, up to about 10 MB to a request. A row with an `_id` is created and fails when that `_id` exists; one without gets a generated `_id`. `_bulk` keeps the rows that succeed, so an error after the first success is a result naming the first failed row, with how many stayed.
+
 ### `cancel`
 
 Params `{ "query_id": "9F2D…" }`, result `{}`. Stops that `execute` or `explain` if it is still running; its response is then the error `"Query cancelled"`. A result kept for `fetch` under that id is released. Cancelling something that already finished does nothing. Engines that can't cancel return an error.
@@ -631,6 +650,8 @@ Oracle Database's client library can't interrupt a call, so the relay sends the 
 Cloudflare D1 can't cancel: its HTTP requests run to the end on the server, so it leaves out `cancel`. Turso's Hrana protocol has no way to stop a statement either, so it leaves out `cancel` too.
 
 Amazon DynamoDB cancels by abandoning the request in flight and sending no more: no further pages of a `SELECT` and no further statements of a script. A single write already sent may still land.
+
+Elasticsearch and OpenSearch tag each `execute` request with the `X-Opaque-Id` header set to its `query_id`. Cancelling abandons the HTTP request, which makes the server cancel a search, then cancels every cancellable task carrying that header through the tasks API, which stops `_update_by_query`, `_delete_by_query` and `_reindex`. A request that isn't a task the server can cancel, such as a single document write already sent, may still land.
 
 ### `end_session`
 
@@ -688,6 +709,8 @@ Oracle Database reads the structure from the `ALL_*` views. A column's `type` is
 
 MongoDB infers `columns` from a sample of about 100 documents: every top-level field, its `type` the BSON types seen, and `nullable` when a sampled document lacks the field or holds null. They are read-only, so `sections` is `["indexes"]`. An index's `columns` are its fields and `method` their key type, one of `ascending`, `descending`, `hashed`, `text`, `2dsphere` and `2d`; when the keys mix types, `method` is null and each column reads `field type`, a form `add_index` also accepts. `condition` holds the index's other options as a mongosh document, such as `{ sparse: true }`, `{ expireAfterSeconds: 3600 }` or `{ partialFilterExpression: { … } }`. `_id_` is the primary index. `ddl` is mongosh: `db.createCollection` with the collection's options, such as its validator, and a `createIndex` call for each index, or `db.createView` for a view.
 
+Elasticsearch and OpenSearch list `_id`, then the mapping's fields as in `browse`, `type` the mapping type and `comment` its analyzer, normalizer, date format, sub-fields and disabled indexing or doc values, such as `analyzer english, fields raw (keyword)`. The table's `comment` sums up its settings, such as `1 shard, 1 replica, refresh every 30s`. There are no indexes, keys or checks, and `sections` is `["columns"]`. `ddl` is the `PUT /<index>` request that recreates the index with its aliases, mappings and settings, without the ones the server sets, such as its UUID and creation date. `size` is the primary shards' store size. An alias's or data stream's structure is its mapping, read-only.
+
 ### `alter`
 
 Changes a table's structure in one go, in the order given. With `"preview": true`, nothing runs.
@@ -744,6 +767,8 @@ Changes a table's structure in one go, in the order given. With `"preview": true
 - Microsoft SQL Server runs everything in one transaction. Defaults are named constraints: changing or dropping one drops the existing constraint by its real name, and new ones are named `DF_<table>_<column>`. A new nullable column with a default fills existing rows. An identity column reports its default as `IDENTITY(seed,increment)`; it can be given when a column is created but not added to or removed from an existing one. Comments are `MS_Description` extended properties.
 - MongoDB takes `add_index`, whose `condition` is passed on as index options, `drop_index` and the five whole-table ops: `create_table` makes an empty collection and ignores its columns, and `truncate_table` deletes every document. `statements` are mongosh calls. Index changes can't be rolled back, so they run in order and an error says what already applied, as for MySQL.
 - Amazon DynamoDB takes only `create_table` and `drop_table`, and refuses `rename_table` and `copy_table`. `create_table` makes a table keyed on `primary_key`, a partition key and an optional sort key, whose columns' types must be `S`, `N` or `B`; other columns are ignored, billing is `PAY_PER_REQUEST`, and it waits up to 30 seconds for the table to become active. `truncate_table` is refused. `statements` are the API request as JSON after its name, `CreateTable {…}` or `DeleteTable {…}`.
+
+- Elasticsearch and OpenSearch can't change or remove a mapped field, so `alter` takes only `add_column`, which adds new fields to the mapping in one `PUT /<index>/_mapping`, a dotted name as an object's field, and the whole-table ops: `create_table` creates the index with its columns as the mapping, `_id` aside, `drop_table` deletes it, `truncate_table` runs `_delete_by_query` over every document, and `copy_table` creates the new index with the original's mappings and settings and copies the documents with `_reindex`. Both read in batches no larger than the index's `max_result_window`. `rename_table` is refused, since an index can't be renamed. Fields have no defaults. `statements` are the requests in console syntax.
 - An error rolls everything back and names the change, e.g. `"Change 2: column \"url\" contains null values"`.
 - A rebuild that fails as a whole, such as on the final foreign key check, names the table instead, e.g. `"Rebuilding file_urls: foreign key check failed: …"`.
 
@@ -781,6 +806,7 @@ Result:
 | SQLite, Cloudflare D1, Turso | the view's own `CREATE VIEW` | – | – | – | – |
 | DuckDB | the view's own `CREATE VIEW`, made `CREATE OR REPLACE` | – | `CREATE OR REPLACE MACRO` with every overload of the name, since replacing one replaces them all; parameter defaults are lost, as DuckDB doesn't report them | `CREATE SEQUENCE` with its increment and bounds, starting where it would continue | `CREATE TYPE … AS` with the type DuckDB reports, such as `ENUM('happy', 'sad')` |
 | MongoDB | `db.runCommand({ collMod: …, viewOn: …, pipeline: […] })`, which `execute` runs to change the view in place | – | – | – | – |
+| Elasticsearch, OpenSearch | an alias's `POST /_aliases` request adding it to each of its indices with its filter and routing, or a data stream's `PUT /_data_stream/<name>`, after a comment naming the index template it needs | – | – | – | – |
 
 MySQL, MariaDB and Microsoft SQL Server show a routine's definer and other clauses as the server stores them. A routine the user may not read on MySQL or MariaDB, or an encrypted module on Microsoft SQL Server, is an error. A trailing `;` is left off. Microsoft SQL Server forgets `OR ALTER` once a module is created, so a module made with it reads back the same. CLR types on Microsoft SQL Server can't be shown. Where `DBMS_METADATA` fails, as on images without XML DB such as Oracle Database Free lite, or for another schema's object it may not read, Oracle Database builds the statement from `ALL_VIEWS`, `ALL_MVIEWS`, `ALL_SOURCE` and `ALL_SEQUENCES` instead, and a table's `ddl` from its structure. Redis and Amazon DynamoDB have no `definition`.
 

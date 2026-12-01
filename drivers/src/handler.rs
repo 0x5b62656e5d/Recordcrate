@@ -1,7 +1,7 @@
 use crate::Error;
 use crate::engines::{
-    Session, clickhouse, d1, duckdb, dynamodb, mongodb, mssql, mysql, oracle, postgres, redis,
-    sqlite, turso,
+    Session, clickhouse, d1, duckdb, dynamodb, elasticsearch, mongodb, mssql, mysql, oracle,
+    postgres, redis, sqlite, turso,
 };
 use crate::params::{
     self, Alter, Apply, Browse, Cancel, CloseResult, Connect, EndSession, Execute, Explain, Fetch,
@@ -12,6 +12,19 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 const PROTOCOL_VERSION: u32 = 11;
+const ELASTICSEARCH_FEATURES: [&str; 11] = [
+    "browse",
+    "sort",
+    "execute",
+    "fetch",
+    "cancel",
+    "apply",
+    "structure",
+    "alter",
+    "copy_table",
+    "definition",
+    "import",
+];
 
 pub type State = Arc<Mutex<Option<Arc<Session>>>>;
 
@@ -466,6 +479,30 @@ fn describe() -> Value {
                     "analyze",
                     "import",
                 ],
+            },
+            {
+                "id": "elasticsearch",
+                "name": "Elasticsearch",
+                "category": "document",
+                "connection": "network",
+                "default_port": elasticsearch::DEFAULT_PORT,
+                "tls": true,
+                "schemas": false,
+                "types": elasticsearch::ELASTICSEARCH_TYPES,
+                "dialect": "console",
+                "features": ELASTICSEARCH_FEATURES,
+            },
+            {
+                "id": "opensearch",
+                "name": "OpenSearch",
+                "category": "document",
+                "connection": "network",
+                "default_port": elasticsearch::DEFAULT_PORT,
+                "tls": true,
+                "schemas": false,
+                "types": elasticsearch::OPENSEARCH_TYPES,
+                "dialect": "console",
+                "features": ELASTICSEARCH_FEATURES,
             },
             {
                 "id": "dynamodb",

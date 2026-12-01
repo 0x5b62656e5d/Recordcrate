@@ -1,3 +1,4 @@
+use drivers::engines::{TlsMode, tls};
 use drivers::handler::{self, State};
 use reqwest::Url;
 use serde_json::{Value, json};
@@ -570,6 +571,80 @@ async fn targets(tunnelled: bool) -> Vec<Target> {
         });
     }
 
+    for (label, prefix) in [
+        ("elasticsearch", "ELASTICSEARCH"),
+        ("opensearch", "OPENSEARCH"),
+    ] {
+        let named = |suffix: &str| -> String { format!("{}_{}", prefix, suffix) };
+        let url: Url = match variable(&named("URL")).and_then(|url| Url::parse(&url).ok()) {
+            Some(url) => url,
+            None => continue,
+        };
+        let host: String = url.host_str().unwrap_or_default().to_string();
+        assert!(remote(&host), "refusing to test against a local server");
+        let secure: bool = url.scheme() == "https";
+        let port: u16 = url.port().unwrap_or(if secure { 443 } else { 9200 });
+        let user: Option<String> = variable(&named("USER"))
+            .or_else(|| Some(decoded(url.username())).filter(|user| !user.is_empty()));
+        let password: Option<String> =
+            variable("ELASTICSEARCH_PASSWORD").or_else(|| url.password().map(decoded));
+        let index: String = format!("recordcrate_test_{}", suffix);
+        let checked: bool = label == "opensearch"
+            || writable(&url, user.as_deref(), password.as_deref(), &index).await;
+        if checked {
+            let proxy: Proxy = Proxy::start(Upstream::Fixed(format!("{}:{}", host, port))).await;
+            let tls: Value = if secure {
+                tls("require", Some(&host))
+            } else {
+                tls("disable", None)
+            };
+            let seed: String = (1..=3)
+                .map(|n| format!("{}\n{}\n", json!({ "index": {} }), json!({ "id": n })))
+                .collect();
+            targets.push(Target {
+                connect: json!({
+                    "engine": label,
+                    "host": "127.0.0.1",
+                    "port": proxy.port(),
+                    "user": user,
+                    "password": password,
+                    "database": null,
+                    "tls": tls,
+                }),
+                database: String::new(),
+                hidden: vec![host],
+                label,
+                proxy,
+                schema: None,
+                script: Script {
+                    count: format!("GET /{}/_count", index),
+                    create: vec![
+                        format!("PUT /{}\n{{ \"mappings\": {{ \"properties\": {{ \"id\": {{ \"type\": \"long\" }} }} }} }}", index),
+                        format!("POST /{}/_bulk?refresh=true\n{}", index, seed),
+                    ],
+                    // The throttled update cut off in flight runs on, and its writes would recreate a dropped index.
+                    drop: vec![
+                        "GET /_cluster/health?wait_for_nodes=99&timeout=5s".to_string(),
+                        format!("DELETE /{}", index),
+                    ],
+                    object: index.clone(),
+                    read: format!("GET /{}/_count", index),
+                    slow_read: "GET /_cluster/health?wait_for_nodes=99&timeout=2s".to_string(),
+                    slow_write: format!(
+                        "POST /{}/_update_by_query?requests_per_second=0.5&scroll_size=1&conflicts=proceed",
+                        index
+                    ),
+                    write: format!("POST /{}/_doc?refresh=true\n{{ \"id\": 1 }}", index),
+                },
+            });
+        } else {
+            println!(
+                "skipping elasticsearch: the test user can't create and write {}",
+                index
+            );
+        }
+    }
+
     if let (true, Some(url), Some(token)) = (
         tunnelled,
         variable("TURSO_URL"),
@@ -596,6 +671,37 @@ async fn targets(tunnelled: bool) -> Vec<Target> {
     }
 
     targets
+}
+
+async fn writable(url: &Url, user: Option<&str>, password: Option<&str>, index: &str) -> bool {
+    let config = tls::config(TlsMode::VerifyFull, &None).expect("tls config");
+    let client: reqwest::Client = reqwest::Client::builder()
+        .tls_backend_preconfigured(config)
+        .build()
+        .expect("client");
+    let check: Value = json!({ "index": [{ "names": [index], "privileges": ["create_index", "delete_index", "write", "read"] }] });
+    let mut request = client
+        .post(
+            url.join("/_security/user/_has_privileges")
+                .expect("privileges url"),
+        )
+        .header("content-type", "application/json")
+        .body(check.to_string());
+    if let Some(user) = user {
+        request = request.basic_auth(user, password);
+    }
+    let reply: Value = match request.send().await {
+        Ok(response) => match response.bytes().await {
+            Ok(body) => serde_json::from_slice(&body).unwrap_or(Value::Null),
+            Err(_) => Value::Null,
+        },
+        Err(_) => Value::Null,
+    };
+    let disabled: bool = reply["error"]["reason"]
+        .as_str()
+        .is_some_and(|reason| reason.contains("Security must be explicitly enabled"));
+
+    reply["has_all_requested"] == true || disabled
 }
 
 async fn call(state: &State, method: &str, params: Value) -> Result<Value, String> {
@@ -808,8 +914,10 @@ impl Target {
             (
                 "redis",
                 "structure" | "objects" | "session execute" | "apply"
-            ) | ("mongodb", "session execute")
-                | ("clickhouse", "apply")
+            ) | (
+                "mongodb" | "elasticsearch" | "opensearch",
+                "session execute"
+            ) | ("clickhouse", "apply")
         )
     }
 

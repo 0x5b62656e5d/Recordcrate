@@ -3,6 +3,7 @@ pub mod clickhouse;
 pub mod d1;
 pub mod duckdb;
 pub mod dynamodb;
+pub mod elasticsearch;
 pub mod graph;
 pub mod import;
 pub mod mongodb;
@@ -55,6 +56,7 @@ pub enum Session {
     D1(d1::Session),
     Duckdb(duckdb::Session),
     Dynamodb(dynamodb::Session),
+    Elasticsearch(elasticsearch::Session),
     Mongodb(mongodb::Session),
     Mssql(mssql::Session),
     Mysql(mysql::Session),
@@ -196,6 +198,11 @@ impl Session {
 
                 Ok((Session::Dynamodb(session), connected))
             }
+            "elasticsearch" | "opensearch" => {
+                let (session, connected) = elasticsearch::Session::connect(params).await?;
+
+                Ok((Session::Elasticsearch(session), connected))
+            }
             "mongodb" => {
                 let (session, connected) = mongodb::Session::connect(params)
                     .await
@@ -252,6 +259,7 @@ impl Session {
                     Session::D1(session) => session.databases().await,
                     Session::Duckdb(session) => session.databases().await,
                     Session::Dynamodb(session) => Ok(session.databases()),
+                    Session::Elasticsearch(session) => Ok(session.databases()),
                     Session::Mongodb(session) => session.databases().await.map_err(mongodb::clean),
                     Session::Mssql(session) => session.databases().await,
                     Session::Mysql(session) => session.databases().await,
@@ -277,6 +285,7 @@ impl Session {
                     Session::D1(_) => Err("Cloudflare D1 has no schemas".into()),
                     Session::Duckdb(session) => session.schemas(&params.database).await,
                     Session::Dynamodb(_) => Err("DynamoDB has no schemas".into()),
+                    Session::Elasticsearch(_) => Err("Elasticsearch has no schemas".into()),
                     Session::Mongodb(_) => Err("MongoDB has no schemas".into()),
                     Session::Mssql(session) => session.schemas(&params.database).await,
                     Session::Mysql(_) => Err("MySQL has no schemas".into()),
@@ -303,6 +312,7 @@ impl Session {
                         Session::D1(session) => session.objects(&params.database).await,
                         Session::Duckdb(session) => session.objects(params).await,
                         Session::Dynamodb(session) => session.objects().await,
+                        Session::Elasticsearch(session) => session.objects().await,
                         Session::Mongodb(session) => session
                             .objects(&params.database)
                             .await
@@ -338,6 +348,7 @@ impl Session {
                     Session::D1(session) => session.browse(params).await,
                     Session::Duckdb(session) => session.browse(params).await,
                     Session::Dynamodb(session) => session.browse(params).await,
+                    Session::Elasticsearch(session) => session.browse(params).await,
                     Session::Mongodb(session) => {
                         session.browse(params).await.map_err(mongodb::clean)
                     }
@@ -371,6 +382,7 @@ impl Session {
                     Session::D1(session) => session.apply(params).await,
                     Session::Duckdb(session) => session.apply(params).await,
                     Session::Dynamodb(session) => session.apply(params).await,
+                    Session::Elasticsearch(session) => session.apply(params).await,
                     Session::Mongodb(session) => {
                         session.apply(params).await.map_err(mongodb::clean)
                     }
@@ -398,6 +410,7 @@ impl Session {
                     Session::D1(session) => session.structure(params).await,
                     Session::Duckdb(session) => session.structure(params).await,
                     Session::Dynamodb(session) => session.structure(params).await,
+                    Session::Elasticsearch(session) => session.structure(params).await,
                     Session::Mongodb(session) => {
                         session.structure(params).await.map_err(mongodb::clean)
                     }
@@ -431,6 +444,7 @@ impl Session {
                     Session::D1(session) => session.alter(params).await,
                     Session::Duckdb(session) => session.alter(params).await,
                     Session::Dynamodb(session) => session.alter(params).await,
+                    Session::Elasticsearch(session) => session.alter(params).await,
                     Session::Mongodb(session) => {
                         session.alter(params).await.map_err(mongodb::clean)
                     }
@@ -471,6 +485,7 @@ impl Session {
                         Session::D1(session) => session.definition(params).await,
                         Session::Duckdb(session) => session.definition(params).await,
                         Session::Dynamodb(_) => Err(unrenderable("Amazon DynamoDB", &params.kind)),
+                        Session::Elasticsearch(session) => session.definition(params).await,
                         Session::Mongodb(session) => {
                             session.definition(params).await.map_err(mongodb::clean)
                         }
@@ -500,6 +515,9 @@ impl Session {
                     Session::D1(session) => session.graph(&params.database).await,
                     Session::Duckdb(session) => session.graph(params).await,
                     Session::Dynamodb(_) => Err("DynamoDB has no relationship graph".into()),
+                    Session::Elasticsearch(_) => {
+                        Err("Elasticsearch has no relationship graph".into())
+                    }
                     Session::Mongodb(_) => Err("MongoDB has no relationship graph".into()),
                     Session::Mssql(session) => session.graph(params).await,
                     Session::Mysql(session) => session.graph(params).await,
@@ -535,6 +553,7 @@ impl Session {
                         Session::D1(session) => session.execute(params).await,
                         Session::Duckdb(session) => session.execute(params).await,
                         Session::Dynamodb(session) => session.execute(params).await,
+                        Session::Elasticsearch(session) => session.execute(params).await,
                         Session::Mongodb(session) => session.execute(params).await,
                         Session::Mssql(session) => session.execute(params).await,
                         Session::Mysql(session) => session.execute(params).await,
@@ -569,6 +588,7 @@ impl Session {
             Session::Clickhouse(session) => session.results.fetch(id, limit).await,
             Session::Duckdb(session) => session.results.fetch(id, limit).await,
             Session::Dynamodb(session) => session.results.fetch(id, limit).await,
+            Session::Elasticsearch(session) => session.results.fetch(id, limit).await,
             Session::Mongodb(session) => session.results.fetch(id, limit).await,
             Session::Mssql(session) => session.results.fetch(id, limit).await,
             Session::Mysql(session) => session.results.fetch(id, limit).await,
@@ -603,6 +623,7 @@ impl Session {
             Session::Clickhouse(session) => session.results.release(id).await,
             Session::Duckdb(session) => session.results.release(id).await,
             Session::Dynamodb(session) => session.results.release(id).await,
+            Session::Elasticsearch(session) => session.results.release(id).await,
             Session::Mongodb(session) => session.results.release(id).await,
             Session::Mssql(session) => {
                 session.results.release(id).await;
@@ -637,6 +658,7 @@ impl Session {
                     Session::D1(session) => session.explain(params).await,
                     Session::Duckdb(session) => session.explain(params).await,
                     Session::Dynamodb(_) => Err("DynamoDB can't explain statements".into()),
+                    Session::Elasticsearch(_) => Err("Elasticsearch can't explain requests".into()),
                     Session::Mongodb(session) => session.explain(params).await,
                     Session::Mssql(session) => session.explain(params).await,
                     Session::Mysql(session) => session.explain(params).await,
@@ -677,6 +699,7 @@ impl Session {
                         Session::D1(session) => session.import(params).await,
                         Session::Duckdb(session) => session.import(params).await,
                         Session::Dynamodb(session) => session.import(params).await,
+                        Session::Elasticsearch(session) => session.import(params).await,
                         Session::Mongodb(session) => {
                             session.import(params).await.map_err(mongodb::clean)
                         }
@@ -712,6 +735,7 @@ impl Session {
                 Ok(())
             }
             Session::Dynamodb(session) => session.cancel(&params.query_id).await,
+            Session::Elasticsearch(session) => session.cancel(&params.query_id).await,
             Session::Mongodb(session) => session.cancel(&params.query_id).await,
             Session::Mssql(session) => session.cancel(&params.query_id).await,
             Session::Mysql(session) => session.cancel(&params.query_id).await,
@@ -747,6 +771,7 @@ impl Session {
             Session::Turso(session) => session.end_session(&params.session).await,
             Session::D1(_)
             | Session::Dynamodb(_)
+            | Session::Elasticsearch(_)
             | Session::Mongodb(_)
             | Session::Redis(_)
             | Session::Sqlite(_) => {}
@@ -758,6 +783,7 @@ impl Session {
             Session::Clickhouse(session) => session.results.release_session(name).await,
             Session::Duckdb(session) => session.results.release_session(name).await,
             Session::Dynamodb(session) => session.results.release_session(name).await,
+            Session::Elasticsearch(session) => session.results.release_session(name).await,
             Session::Mongodb(session) => session.results.release_session(name).await,
             Session::Mssql(session) => {
                 session.results.release_session(name).await;
@@ -776,6 +802,7 @@ impl Session {
             Session::Clickhouse(session) => session.results.holds(id),
             Session::Duckdb(session) => session.results.holds(id),
             Session::Dynamodb(session) => session.results.holds(id),
+            Session::Elasticsearch(session) => session.results.holds(id),
             Session::Mongodb(session) => session.results.holds(id),
             Session::Mssql(session) => session.results.holds(id),
             Session::Mysql(session) => session.results.holds(id),
@@ -798,6 +825,7 @@ impl Session {
             | Session::D1(_)
             | Session::Duckdb(_)
             | Session::Dynamodb(_)
+            | Session::Elasticsearch(_)
             | Session::Mongodb(_)
             | Session::Redis(_)
             | Session::Sqlite(_)
@@ -812,6 +840,7 @@ impl Session {
             Session::Clickhouse(session) => session.results.session(id),
             Session::Duckdb(session) => session.results.session(id),
             Session::Dynamodb(session) => session.results.session(id),
+            Session::Elasticsearch(session) => session.results.session(id),
             Session::Mongodb(session) => session.results.session(id),
             Session::Mssql(session) => session.results.session(id),
             Session::Mysql(session) => session.results.session(id),
@@ -897,6 +926,7 @@ impl Session {
             Session::D1(_)
             | Session::Duckdb(_)
             | Session::Dynamodb(_)
+            | Session::Elasticsearch(_)
             | Session::Mongodb(_)
             | Session::Sqlite(_) => Ok(()),
         }
@@ -904,6 +934,7 @@ impl Session {
 
     async fn reads(&self, statement: &str) -> bool {
         match self {
+            Session::Elasticsearch(_) => elasticsearch::reads(statement),
             Session::Mongodb(_) => mongodb::reads(statement),
             Session::Redis(engine) => engine.reads(statement).await,
             Session::Clickhouse(_)
@@ -930,6 +961,7 @@ impl Session {
             | Session::Turso(_) => session.as_deref(),
             Session::D1(_)
             | Session::Dynamodb(_)
+            | Session::Elasticsearch(_)
             | Session::Mongodb(_)
             | Session::Redis(_)
             | Session::Sqlite(_) => None,
