@@ -151,6 +151,7 @@ struct Grid: NSViewRepresentable {
             let staged = tab?.changes ?? BrowseTab.Changes()
             let added = staged.inserted > changes.inserted
             let restaged = staged != changes
+            let previous = changes
             columns = source.columns
             rows = source.rows
             changes = staged
@@ -166,7 +167,13 @@ struct Grid: NSViewRepresentable {
             guard rowsChanged else {
                 guard restaged else { return }
                 editing = nil
-                table.reloadData()
+                if staged.inserted == previous.inserted {
+                    let edited = Set(staged.edits.keys).union(previous.edits.keys).filter { staged.edits[$0] != previous.edits[$0] }
+                    let touched = IndexSet(edited.union(staged.deleted.symmetricDifference(previous.deleted)))
+                    table.reloadData(forRowIndexes: touched, columnIndexes: IndexSet(integersIn: 0..<table.numberOfColumns))
+                } else {
+                    table.reloadData()
+                }
                 if added {
                     table.selectRowIndexes([table.numberOfRows - 1], byExtendingSelection: false)
                     table.scrollRowToVisible(table.numberOfRows - 1)
@@ -575,7 +582,10 @@ private final class Cell: NSTableCellView {
     }
 
     var link: (() -> Void)? {
-        didSet { update() }
+        didSet {
+            if (oldValue == nil) != (link == nil) { needsLayout = true }
+            update()
+        }
     }
 
     var isRowSelected = false {
@@ -586,8 +596,7 @@ private final class Cell: NSTableCellView {
         didSet { update() }
     }
 
-    private let arrow = NSButton()
-    private var trailing: NSLayoutConstraint?
+    private var arrow: NSButton?
 
     init() {
         super.init(frame: .zero)
@@ -597,30 +606,21 @@ private final class Cell: NSTableCellView {
         let field = NSTextField(labelWithString: "")
         field.lineBreakMode = .byTruncatingTail
         field.maximumNumberOfLines = 1
-        field.translatesAutoresizingMaskIntoConstraints = false
         addSubview(field)
         textField = field
+    }
 
-        arrow.image = NSImage(systemSymbolName: "arrow.right.circle", accessibilityDescription: "Open Referenced Row")
-        arrow.isBordered = false
-        arrow.contentTintColor = .secondaryLabelColor
-        arrow.toolTip = "Open Referenced Row"
-        arrow.target = self
-        arrow.action = #selector(open)
-        arrow.isHidden = true
-        arrow.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(arrow)
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
-
-        let trailing = field.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8)
-        self.trailing = trailing
-        NSLayoutConstraint.activate([
-            field.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            trailing,
-            field.centerYAnchor.constraint(equalTo: centerYAnchor),
-            arrow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
-            arrow.centerYAnchor.constraint(equalTo: centerYAnchor),
-        ])
+    // Frames instead of constraints: a grid builds hundreds of cells at once and the solver dominated that.
+    override func layout() {
+        super.layout()
+        guard let field = textField, let font = field.font else { return }
+        let height = ceil(font.ascender - font.descender + font.leading)
+        let trailing: CGFloat = link == nil ? 8 : 26
+        field.frame = NSRect(x: 8, y: ((bounds.height - height) / 2).rounded(), width: max(0, bounds.width - 8 - trailing), height: height)
+        if let arrow {
+            let size = arrow.intrinsicContentSize
+            arrow.frame = NSRect(x: bounds.width - 6 - size.width, y: ((bounds.height - size.height) / 2).rounded(), width: size.width, height: size.height)
+        }
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -632,8 +632,19 @@ private final class Cell: NSTableCellView {
     }
 
     private func update() {
-        arrow.isHidden = link == nil || !(isHovering || isRowSelected)
-        trailing?.constant = link == nil ? -8 : -26
+        if link != nil, arrow == nil {
+            let arrow = NSButton()
+            arrow.image = NSImage(systemSymbolName: "arrow.right.circle", accessibilityDescription: "Open Referenced Row")
+            arrow.isBordered = false
+            arrow.contentTintColor = .secondaryLabelColor
+            arrow.toolTip = "Open Referenced Row"
+            arrow.target = self
+            arrow.action = #selector(open)
+            addSubview(arrow)
+            addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
+            self.arrow = arrow
+        }
+        arrow?.isHidden = link == nil || !(isHovering || isRowSelected)
     }
 
     @objc private func open() {
