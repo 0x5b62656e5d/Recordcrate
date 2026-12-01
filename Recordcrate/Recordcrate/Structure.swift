@@ -108,6 +108,12 @@ import RecordcrateKit
         if case .newTable = id { true } else { false }
     }
 
+    private func checkName() -> Bool {
+        guard isNew, name.trimmingCharacters(in: .whitespaces).isEmpty else { return true }
+        saveError = "Name the table before saving it."
+        return false
+    }
+
     var title: String {
         isNew && name.isEmpty ? "New Table" : name
     }
@@ -328,7 +334,7 @@ import RecordcrateKit
     }
 
     func save(confirmed: Bool = false) async -> Bool {
-        guard !isSaving else { return false }
+        guard !isSaving, checkName() else { return false }
         isSaving = true
         defer { isSaving = false }
 
@@ -351,6 +357,7 @@ import RecordcrateKit
     }
 
     func showPreview() {
+        guard checkName() else { return }
         let request = request(preview: true)
         Task {
             do {
