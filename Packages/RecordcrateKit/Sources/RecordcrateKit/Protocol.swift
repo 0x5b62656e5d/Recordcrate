@@ -18,6 +18,22 @@ public nonisolated struct Engine: Codable, Hashable, Identifiable, Sendable {
         public let `default`: String?
     }
 
+    public enum Category: String, CaseIterable, Codable, Sendable {
+        case relational, analytical, document
+        case keyValue = "key_value"
+        case other
+
+        public var title: String {
+            switch self {
+            case .relational: "Relational"
+            case .analytical: "Analytical"
+            case .document: "Document"
+            case .keyValue: "Key-Value"
+            case .other: "Other"
+            }
+        }
+    }
+
     public enum Feature: String, Codable, Sendable {
         case browse, sort, execute, cancel, sessions, apply, structure, alter, comments, graph, keys, explain, analyze, `import`, fetch, definition
         case renameTable = "rename_table"
@@ -28,6 +44,7 @@ public nonisolated struct Engine: Codable, Hashable, Identifiable, Sendable {
 
     public let id: String
     public let name: String
+    public let category: Category
     public let connection: Connection
     public let fields: [Field]
     public let defaultPort: Int?
@@ -41,6 +58,7 @@ public nonisolated struct Engine: Codable, Hashable, Identifiable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(String.self, forKey: .id)
         name = try container.decode(String.self, forKey: .name)
+        category = (try container.decodeIfPresent(String.self, forKey: .category)).flatMap(Category.init) ?? .other
         connection = try container.decode(Connection.self, forKey: .connection)
         fields = try container.decodeIfPresent([Field].self, forKey: .fields) ?? []
         defaultPort = try container.decodeIfPresent(Int.self, forKey: .defaultPort)
@@ -57,6 +75,13 @@ public nonisolated struct Engine: Codable, Hashable, Identifiable, Sendable {
 
     public func has(_ feature: Feature) -> Bool {
         features.contains(feature)
+    }
+
+    public static func grouped(_ engines: [Engine]) -> [(category: Category, engines: [Engine])] {
+        Category.allCases.compactMap { category in
+            let members = engines.filter { $0.category == category }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            return members.isEmpty ? nil : (category, members)
+        }
     }
 }
 
