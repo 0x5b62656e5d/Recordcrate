@@ -8,6 +8,7 @@ pub mod import;
 pub mod mongodb;
 pub mod mssql;
 pub mod mysql;
+pub mod oracle;
 pub mod plan;
 pub mod postgres;
 pub mod queries;
@@ -57,6 +58,7 @@ pub enum Session {
     Mongodb(mongodb::Session),
     Mssql(mssql::Session),
     Mysql(mysql::Session),
+    Oracle(oracle::Session),
     Postgres(postgres::Session),
     Redis(redis::Session),
     Sqlite(sqlite::Session),
@@ -211,6 +213,11 @@ impl Session {
 
                 Ok((Session::Mysql(session), connected))
             }
+            "oracle" => {
+                let (session, connected) = oracle::Session::connect(params).await?;
+
+                Ok((Session::Oracle(session), connected))
+            }
             "postgres" | "cockroachdb" => {
                 let (session, connected) = postgres::Session::connect(params).await?;
 
@@ -248,6 +255,7 @@ impl Session {
                     Session::Mongodb(session) => session.databases().await.map_err(mongodb::clean),
                     Session::Mssql(session) => session.databases().await,
                     Session::Mysql(session) => session.databases().await,
+                    Session::Oracle(session) => Ok(session.databases()),
                     Session::Postgres(session) => session.databases().await,
                     Session::Redis(session) => session.databases().await.map_err(redis::clean),
                     Session::Sqlite(session) => Ok(session.databases()),
@@ -272,6 +280,7 @@ impl Session {
                     Session::Mongodb(_) => Err("MongoDB has no schemas".into()),
                     Session::Mssql(session) => session.schemas(&params.database).await,
                     Session::Mysql(_) => Err("MySQL has no schemas".into()),
+                    Session::Oracle(session) => session.schemas().await,
                     Session::Postgres(session) => session.schemas(&params.database).await,
                     Session::Redis(_) => Err("Redis has no schemas".into()),
                     Session::Sqlite(_) => Err("SQLite has no schemas".into()),
@@ -300,6 +309,7 @@ impl Session {
                             .map_err(mongodb::clean),
                         Session::Mssql(session) => session.objects(params).await,
                         Session::Mysql(session) => session.objects(params).await,
+                        Session::Oracle(session) => session.objects(params).await,
                         Session::Postgres(session) => session.objects(params).await,
                         Session::Redis(_) => Ok(Vec::new()),
                         Session::Sqlite(session) => session.objects().await,
@@ -333,6 +343,7 @@ impl Session {
                     }
                     Session::Mssql(session) => session.browse(params).await,
                     Session::Mysql(session) => session.browse(params).await,
+                    Session::Oracle(session) => session.browse(params).await,
                     Session::Postgres(session) => session.browse(params).await,
                     Session::Redis(session) => session.browse(params).await.map_err(redis::clean),
                     Session::Sqlite(session) => session.browse(params).await,
@@ -365,6 +376,7 @@ impl Session {
                     }
                     Session::Mssql(session) => session.apply(params).await,
                     Session::Mysql(session) => session.apply(params).await,
+                    Session::Oracle(session) => session.apply(params).await,
                     Session::Postgres(session) => session.apply(params).await,
                     Session::Redis(_) => Err("Redis key editing isn't supported yet".into()),
                     Session::Sqlite(session) => session.apply(params).await,
@@ -391,6 +403,7 @@ impl Session {
                     }
                     Session::Mssql(session) => session.structure(params).await,
                     Session::Mysql(session) => session.structure(params).await,
+                    Session::Oracle(session) => session.structure(params).await,
                     Session::Postgres(session) => session.structure(params).await,
                     Session::Redis(_) => Err("Redis keys have no table structure".into()),
                     Session::Sqlite(session) => session.structure(params).await,
@@ -423,6 +436,7 @@ impl Session {
                     }
                     Session::Mssql(session) => session.alter(params).await,
                     Session::Mysql(session) => session.alter(params).await,
+                    Session::Oracle(session) => session.alter(params).await,
                     Session::Postgres(session) => session.alter(params).await,
                     Session::Redis(_) => Err("Redis keys have no table structure".into()),
                     Session::Sqlite(session) => session.alter(params).await,
@@ -462,6 +476,7 @@ impl Session {
                         }
                         Session::Mssql(session) => session.definition(params).await,
                         Session::Mysql(session) => session.definition(params).await,
+                        Session::Oracle(session) => session.definition(params).await,
                         Session::Postgres(session) => session.definition(params).await,
                         Session::Redis(_) => Err(unrenderable("Redis", &params.kind)),
                         Session::Sqlite(session) => session.definition(params).await,
@@ -488,6 +503,7 @@ impl Session {
                     Session::Mongodb(_) => Err("MongoDB has no relationship graph".into()),
                     Session::Mssql(session) => session.graph(params).await,
                     Session::Mysql(session) => session.graph(params).await,
+                    Session::Oracle(session) => session.graph(params).await,
                     Session::Postgres(session) => session.graph(params).await,
                     Session::Redis(_) => Err("Redis has no relationship graph".into()),
                     Session::Sqlite(session) => session.graph().await,
@@ -522,6 +538,7 @@ impl Session {
                         Session::Mongodb(session) => session.execute(params).await,
                         Session::Mssql(session) => session.execute(params).await,
                         Session::Mysql(session) => session.execute(params).await,
+                        Session::Oracle(session) => session.execute(params).await,
                         Session::Postgres(session) => session.execute(params).await,
                         Session::Redis(session) => {
                             session.execute(params).await.map_err(redis::clean)
@@ -555,6 +572,7 @@ impl Session {
             Session::Mongodb(session) => session.results.fetch(id, limit).await,
             Session::Mssql(session) => session.results.fetch(id, limit).await,
             Session::Mysql(session) => session.results.fetch(id, limit).await,
+            Session::Oracle(session) => session.results.fetch(id, limit).await,
             Session::Postgres(session) => session.results.fetch(id, limit).await,
             Session::Sqlite(session) => session.results.fetch(id, limit).await,
             Session::D1(_) | Session::Redis(_) | Session::Turso(_) => Err(CLOSED.into()),
@@ -591,6 +609,7 @@ impl Session {
                 session.forget_broken().await;
             }
             Session::Mysql(session) => session.results.release(id).await,
+            Session::Oracle(session) => session.results.release(id).await,
             Session::Postgres(session) => session.results.release(id).await,
             Session::Sqlite(session) => session.results.release(id).await,
             Session::D1(_) | Session::Redis(_) | Session::Turso(_) => {}
@@ -621,6 +640,7 @@ impl Session {
                     Session::Mongodb(session) => session.explain(params).await,
                     Session::Mssql(session) => session.explain(params).await,
                     Session::Mysql(session) => session.explain(params).await,
+                    Session::Oracle(session) => session.explain(params).await,
                     Session::Postgres(session) => session.explain(params).await,
                     Session::Redis(_) => Err("Redis can't explain commands".into()),
                     Session::Sqlite(session) => session.explain(params).await,
@@ -638,6 +658,7 @@ impl Session {
             Session::Duckdb(_)
                 | Session::Mssql(_)
                 | Session::Mysql(_)
+                | Session::Oracle(_)
                 | Session::Postgres(_)
                 | Session::Sqlite(_)
         );
@@ -661,6 +682,7 @@ impl Session {
                         }
                         Session::Mssql(session) => session.import(params).await,
                         Session::Mysql(session) => session.import(params).await,
+                        Session::Oracle(session) => session.import(params).await,
                         Session::Postgres(session) => session.import(params).await,
                         Session::Redis(_) => Err("Redis can't import rows".into()),
                         Session::Sqlite(session) => session.import(params).await,
@@ -693,6 +715,7 @@ impl Session {
             Session::Mongodb(session) => session.cancel(&params.query_id).await,
             Session::Mssql(session) => session.cancel(&params.query_id).await,
             Session::Mysql(session) => session.cancel(&params.query_id).await,
+            Session::Oracle(session) => session.cancel(&params.query_id).await,
             Session::Postgres(session) => session.cancel(&params.query_id).await,
             Session::Redis(_) => Err("Redis can't cancel commands".into()),
             Session::Sqlite(session) => {
@@ -714,6 +737,9 @@ impl Session {
         self.release_session(Some(&params.session)).await;
         match self {
             Session::Mysql(session) => session.end_session(&params.session).await,
+            Session::Oracle(session) => {
+                session.end_session(&params.session).await;
+            }
             Session::Postgres(session) => session.end_session(&params.session).await,
             Session::Clickhouse(session) => session.end_session(&params.session).await,
             Session::Duckdb(session) => session.end_session(&params.session).await,
@@ -738,6 +764,7 @@ impl Session {
                 session.forget_broken().await;
             }
             Session::Mysql(session) => session.results.release_session(name).await,
+            Session::Oracle(session) => session.results.release_session(name).await,
             Session::Postgres(session) => session.results.release_session(name).await,
             Session::Sqlite(session) => session.results.release_session(name).await,
             Session::D1(_) | Session::Redis(_) | Session::Turso(_) => {}
@@ -752,6 +779,7 @@ impl Session {
             Session::Mongodb(session) => session.results.holds(id),
             Session::Mssql(session) => session.results.holds(id),
             Session::Mysql(session) => session.results.holds(id),
+            Session::Oracle(session) => session.results.holds(id),
             Session::Postgres(session) => session.results.holds(id),
             Session::Sqlite(session) => session.results.holds(id),
             Session::D1(_) | Session::Redis(_) | Session::Turso(_) => false,
@@ -762,6 +790,9 @@ impl Session {
         match self {
             Session::Mssql(engine) => engine.end_session(session).await,
             Session::Mysql(engine) => engine.end_session(session).await,
+            Session::Oracle(engine) => {
+                engine.end_session(session).await;
+            }
             Session::Postgres(engine) => engine.end_session(session).await,
             Session::Clickhouse(_)
             | Session::D1(_)
@@ -784,6 +815,7 @@ impl Session {
             Session::Mongodb(session) => session.results.session(id),
             Session::Mssql(session) => session.results.session(id),
             Session::Mysql(session) => session.results.session(id),
+            Session::Oracle(session) => session.results.session(id),
             Session::Postgres(session) => session.results.session(id),
             Session::Sqlite(session) => session.results.session(id),
             Session::D1(_) | Session::Redis(_) | Session::Turso(_) => None,
@@ -850,6 +882,7 @@ impl Session {
             }
             Session::Mssql(engine) => engine.reconnect(database, session).await,
             Session::Mysql(engine) => engine.reconnect(database, session).await,
+            Session::Oracle(engine) => engine.reconnect(session).await,
             Session::Postgres(engine) => engine.reconnect(database, session).await,
             Session::Redis(engine) => {
                 engine.reconnect(database).await;
@@ -879,6 +912,7 @@ impl Session {
             | Session::Dynamodb(_)
             | Session::Mssql(_)
             | Session::Mysql(_)
+            | Session::Oracle(_)
             | Session::Postgres(_)
             | Session::Sqlite(_)
             | Session::Turso(_) => reconnect::reads_only(statement),
@@ -891,6 +925,7 @@ impl Session {
             | Session::Duckdb(_)
             | Session::Mssql(_)
             | Session::Mysql(_)
+            | Session::Oracle(_)
             | Session::Postgres(_)
             | Session::Turso(_) => session.as_deref(),
             Session::D1(_)

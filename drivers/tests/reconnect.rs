@@ -26,6 +26,8 @@ const IN_FLIGHT: Duration = Duration::from_millis(1000);
 const KEPT_SESSION: &str = "reconnect-kept";
 const LOST_CHANGE: &str = "The connection to the server was lost. It has been reopened; the change may or may not have been saved.";
 const LOST_SESSION: &str = "The connection to the server was lost and has been reopened. This tab's transaction, temporary tables and session settings are gone. Run the statement again.";
+const ORACLE_SPIN: &str = "(SELECT 1 FROM dual CONNECT BY LEVEL <= 20000) a, \
+    (SELECT 1 FROM dual CONNECT BY LEVEL <= 20000) b";
 const SESSION: &str = "reconnect-tab";
 const SCENARIO_LIMIT: Duration = Duration::from_secs(300);
 const TUNNEL_PORT: u16 = 443;
@@ -279,6 +281,10 @@ fn sql_script(label: &str, table: &str, schema: Option<&str>) -> Script {
             "SELECT sleep(2)".to_string(),
             format!("INSERT INTO {} SELECT 2 FROM numbers(1) WHERE sleep(2) = 0", qualified),
         ),
+        "oracle" => (
+            format!("SELECT COUNT(*) FROM {}", ORACLE_SPIN),
+            format!("INSERT INTO {} SELECT COUNT(*) FROM {}", qualified, ORACLE_SPIN),
+        ),
         "turso" => (
             "SELECT count(*) FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 80000000) SELECT x FROM c)".to_string(),
             format!("INSERT INTO {} WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 80000000) SELECT count(*) FROM c", qualified),
@@ -288,10 +294,10 @@ fn sql_script(label: &str, table: &str, schema: Option<&str>) -> Script {
             format!("INSERT INTO {} SELECT SLEEP(2)", qualified),
         ),
     };
-    let columns: &str = if label == "clickhouse" {
-        "(id Int64) ENGINE = Memory"
-    } else {
-        "(id bigint)"
+    let columns: &str = match label {
+        "clickhouse" => "(id Int64) ENGINE = Memory",
+        "oracle" => "(id NUMBER(19))",
+        _ => "(id bigint)",
     };
     create.push(format!("CREATE TABLE {} {}", qualified, columns));
     match schema {
@@ -300,6 +306,7 @@ fn sql_script(label: &str, table: &str, schema: Option<&str>) -> Script {
             drop.push(format!("DROP TABLE {}", qualified));
             drop.push(format!("DROP SCHEMA {}", schema));
         }
+        None if label == "oracle" => drop.push(format!("DROP TABLE {} PURGE", qualified)),
         None => drop.push(format!("DROP TABLE {}", qualified)),
     }
 
@@ -416,6 +423,36 @@ async fn targets(tunnelled: bool) -> Vec<Target> {
             proxy,
             schema: Some("dbo".to_string()),
             script: sql_script("mssql", &table, None),
+        });
+    }
+
+    if let Some(url) = variable("ORACLE_URL").and_then(|url| Url::parse(&url).ok()) {
+        let host: String = url.host_str().unwrap_or_default().to_string();
+        assert!(remote(&host), "refusing to test against a local server");
+        let proxy: Proxy = Proxy::start(Upstream::Fixed(format!(
+            "{}:{}",
+            host,
+            url.port().unwrap_or(1521)
+        )))
+        .await;
+        let user: String = decoded(url.username()).to_uppercase();
+        let table: String = format!("RC_RECONNECT_{}", suffix.to_uppercase());
+        targets.push(Target {
+            connect: json!({
+                "engine": "oracle",
+                "host": "127.0.0.1",
+                "port": proxy.port(),
+                "user": decoded(url.username()),
+                "password": decoded(url.password().unwrap_or_default()),
+                "database": url.path().trim_start_matches('/'),
+                "tls": tls("disable", None),
+            }),
+            database: String::new(),
+            hidden: vec![host],
+            label: "oracle",
+            proxy,
+            schema: Some(user),
+            script: sql_script("oracle", &table, None),
         });
     }
 
@@ -783,7 +820,7 @@ impl Target {
     fn idle_checked(&self) -> bool {
         matches!(
             self.label,
-            "postgres" | "cockroachdb" | "mysql" | "mariadb" | "mssql"
+            "postgres" | "cockroachdb" | "mysql" | "mariadb" | "mssql" | "oracle"
         )
     }
 
@@ -799,6 +836,8 @@ impl Target {
     async fn apply(&self, state: &State) -> Result<Value, String> {
         let values: Value = if self.label == "mongodb" {
             json!({ "n": "1" })
+        } else if self.label == "oracle" {
+            json!({ "ID": "9" })
         } else {
             json!({ "id": "9" })
         };
@@ -860,6 +899,10 @@ fn kept_statement(label: &str, rows: u32) -> Option<String> {
         "mssql" => Some(format!(
             "SELECT TOP {} a.object_id, REPLICATE('x', 50) AS pad \
              FROM sys.all_columns a CROSS JOIN sys.all_columns b",
+            rows
+        )),
+        "oracle" => Some(format!(
+            "SELECT LEVEL AS v, RPAD('x', 50, 'x') AS pad FROM dual CONNECT BY LEVEL <= {}",
             rows
         )),
         _ => None,
@@ -1196,9 +1239,16 @@ async fn objects_scenario(mut target: Target) -> Vec<String> {
     let state: State = target.connect().await;
     target.setup(&state).await;
     let table: String = target.script.object.clone();
-    let view: String = format!("{}_view", table);
-    let copy: String = format!("{}_copy", table);
-    let moved: String = format!("{}_moved", table);
+    let named = |suffix: &str| -> String {
+        let name: String = format!("{}_{}", table, suffix);
+        match target.label {
+            "oracle" => name.to_uppercase(),
+            _ => name,
+        }
+    };
+    let view: String = named("view");
+    let copy: String = named("copy");
+    let moved: String = named("moved");
     let create: String = format!(
         "CREATE VIEW {} AS SELECT id FROM {}",
         target.qualified(&view),
@@ -1326,14 +1376,21 @@ async fn objects_scenario(mut target: Target) -> Vec<String> {
         );
     }
 
-    let extras: [String; 2] = [
-        format!("DROP VIEW IF EXISTS {}", target.qualified(&view)),
-        format!(
-            "DROP TABLE IF EXISTS {}, {}",
-            target.qualified(&copy),
-            target.qualified(&moved)
-        ),
-    ];
+    let extras: Vec<String> = match target.label {
+        "oracle" => vec![
+            format!("DROP VIEW IF EXISTS {}", target.qualified(&view)),
+            format!("DROP TABLE IF EXISTS {} PURGE", target.qualified(&copy)),
+            format!("DROP TABLE IF EXISTS {} PURGE", target.qualified(&moved)),
+        ],
+        _ => vec![
+            format!("DROP VIEW IF EXISTS {}", target.qualified(&view)),
+            format!(
+                "DROP TABLE IF EXISTS {}, {}",
+                target.qualified(&copy),
+                target.qualified(&moved)
+            ),
+        ],
+    };
     target.script.drop.splice(0..0, extras);
     target.cleanup(&state).await;
 

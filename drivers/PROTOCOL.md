@@ -39,6 +39,8 @@ Redis replaces a connection that dropped or didn't answer within 30 seconds; a c
 
 MongoDB's client library reconnects by itself and retries a read once; a write that lost its connection fails with the message above. A connection that died silently is noticed by its server monitor, within about 25 seconds.
 
+Oracle Database's client library exposes no socket to configure, so the driver runs each connection through a relay inside the driver process, which owns the real socket, its TCP keepalive and its TLS. The client reaches the relay on `127.0.0.1` and must name a random token in its connect descriptor to be let through. An idle connection is checked with a ping. A kept result lives in an open cursor on its connection.
+
 Amazon DynamoDB's SDK retries reads and transactions, which carry an idempotency token, by itself. Other PartiQL writes are sent once.
 
 SQLite and DuckDB have no connection to lose.
@@ -86,7 +88,7 @@ What the driver can connect to.
 - `tls` says whether the SSL tab applies.
 - `schemas` says whether a database contains schemas. Without them, objects sit directly under the database.
 - `types` lists the engine's common column types, offered when creating a table. `structure` adds the database's own types for existing tables.
-- `dialect` names the language the query editor speaks, which picks its highlighting, statement splitting and quoting: `postgres`, `mysql`, `sqlite`, `tsql`, `clickhouse`, `redis`, `mongo` or `partiql`.
+- `dialect` names the language the query editor speaks, which picks its highlighting, statement splitting and quoting: `postgres`, `mysql`, `sqlite`, `tsql`, `clickhouse`, `redis`, `mongo`, `partiql` or `oracle`.
 - `features` lists what the engine supports, and the app shows only those parts:
 
 | Feature | Meaning |
@@ -146,6 +148,8 @@ Amazon DynamoDB takes `region`, `endpoint`, `profile`, `access_key_id` and `secr
 
 Microsoft SQL Server has no read-only session. There `read_only` refuses `apply`, `import` and `alter`, rejects `COMMIT` and `ROLLBACK`, and runs each `execute` inside a transaction that is always rolled back, failing if a statement ended that transaction early. Dynamic SQL, procedures and non-transactional commands can still write, so on Microsoft SQL Server it is a safeguard, not a guarantee.
 
+Oracle Database takes the service name, such as `FREEPDB1`, as `database`, and reaches only that one database. On Oracle Database 23ai and later `read_only` runs `ALTER SESSION SET READ_ONLY = TRUE` on every connection, which the server enforces for DML, DDL and dynamic SQL alike; the driver also refuses `apply`, `import`, `alter` and any statement that names `READ_ONLY`, and after every `execute` and `explain` rolls back and sets `READ_ONLY` again. A PL/SQL block that builds the statement turning it off can still write within that block, so it is a strong safeguard, not a guarantee. Older servers have no read-only session, so there `execute` runs only statements that are provably read-only.
+
 Cloudflare D1 allows no `PRAGMA query_only`. There `read_only` refuses `apply`, `import` and `alter`, and `execute` runs a statement only when SQLite's own plan for it, from `EXPLAIN`, opens no write transaction. It takes one statement at a time, so `SELECT 1; DELETE …` is refused whole.
 
 Amazon DynamoDB has no read-only session. There `read_only` refuses `apply`, `import` and `alter`, and `execute` runs only `SELECT` statements; a script with anything else is refused whole.
@@ -172,6 +176,8 @@ Microsoft SQL Server can't check a certificate's chain without also checking its
 
 MongoDB's `verify-ca` behaves like `verify-full` for the same reason, so through an SSH tunnel it offers only `require`. Without a `ca_file` it checks against the Mozilla roots rather than the system's, and it needs the client certificate and key in one PEM file, given as both `cert_file` and `key_file`.
 
+Oracle Database has no in-band TLS negotiation: TLS is a TCPS listener on its own port, often 2484. `prefer` tries a TLS handshake and connects without TLS when it fails.
+
 Result:
 
 ```json
@@ -185,6 +191,8 @@ Amazon DynamoDB reports its server as `Amazon DynamoDB` and lands on a database 
 Turso talks to the database over libSQL's HTTP protocol, Hrana 3 (`POST /v3/pipeline`), with the token as a bearer token. Its one database is named after the first label of the URL's host, such as `shop-acme` for `libsql://shop-acme.turso.io`, and its server is `Turso (SQLite 3.45.1)`. Errors are libSQL's own messages, without their `SQLite error:` or `SQL string could not be parsed:` prefix or offset suffix.
 
 DuckDB opens the file at `path`, which must exist; a missing one fails with `"No such file: …"` instead of being created. A file another process has open for writing can't be opened, by DuckDB's own lock. The server is `DuckDB 2.0.1`, and the connection lands on the file's own database, named after the file without its extension, such as `shop` for `shop.duckdb`. Parquet and JSON support is built in; other extensions DuckDB loads by itself, which may download them.
+
+Oracle Database reports its server as `Oracle Database 23.26.4.0.0` and lands on its container, as `SYS_CONTEXT('USERENV', 'CON_NAME')` names it, such as `FREEPDB1`. Errors are the server's own, such as `ORA-00942: table or view "APP"."ITEMS" does not exist`.
 
 Cloudflare D1 talks to the Cloudflare API over HTTPS. Its databases are the account's D1 databases, named as in the dashboard. Without a database in `connect` it lands on the first by name, and it fails when the account has none. Cloudflare's own error messages are passed on, without SQLite's result code suffix. A request that Cloudflare rate limits is retried once, after the wait Cloudflare asks for, up to 10 seconds.
 
@@ -209,6 +217,8 @@ Params `{ "database": "omnivault" }`. Only called when the engine has `"schemas"
 ```
 
 System schemas are left out.
+
+Oracle Database lists the users that own objects, leaving out those Oracle maintains, and always the login user, which comes first so the app opens it.
 
 ### `objects`
 
@@ -242,9 +252,10 @@ What each engine lists besides tables and views:
 | MariaDB | – | as MySQL, e.g. `int(11), OUT int(11)` | yes | – |
 | Microsoft SQL Server | – | scalar, inline and table-valued functions and procedures; `signature` lists each parameter's type, with `OUTPUT` after output parameters, e.g. `int, decimal(10,2) OUTPUT` | yes | alias and table types |
 | DuckDB | – | scalar and table macros, with their parameter names as `signature`, e.g. `w, h`; overloads share a name | yes | types made with `CREATE TYPE` |
+| Oracle Database | yes | standalone functions and procedures; `signature` lists each argument's type, with `OUT` or `IN OUT` before those that aren't `IN`, e.g. `NUMBER, IN OUT VARCHAR2`. A package is listed as a procedure whose `signature` is `package`, since no kind fits it | yes, without those an identity column owns | object and collection types |
 | ClickHouse | yes | SQL user-defined functions, with the lambda's parameters as `signature`, e.g. `a, b`. They belong to the server rather than a database, so every database lists them | – | – |
 
-Dictionaries in ClickHouse stay `table`, since they are read like tables. SQLite, Cloudflare D1, Turso, MongoDB, Redis and Amazon DynamoDB list nothing new.
+Dictionaries in ClickHouse stay `table`, since they are read like tables. Oracle Database leaves out synonyms, since no kind fits them, and lists a materialized view's container table only as the materialized view. SQLite, Cloudflare D1, Turso, MongoDB, Redis and Amazon DynamoDB list nothing new.
 
 ### `browse`
 
@@ -318,6 +329,8 @@ An Amazon DynamoDB page runs `SELECT * FROM "table"`, with `WHERE` and the filte
 
 DuckDB renders a cell the way its own cast to `VARCHAR` does: lists as `[1, 2, NULL]`, structs as `{'a': 1, 'b c': x y}`, maps as `{k=1}`, a union as its member's value, intervals as `1 year 2 months 3 days 04:05:06.789`, `TIMESTAMP WITH TIME ZONE` in UTC with `+00`, and `HUGEINT`, `UHUGEINT`, `DECIMAL` and `BIGNUM` in full. Strings inside a list, struct or map are quoted only when they need it. `TIME WITH TIME ZONE` shows the time without its offset, which DuckDB doesn't hand over. An `ENUM` column's labels are its `values`.
 
+An Oracle Database page runs `SELECT … OFFSET … ROWS FETCH NEXT … ROWS ONLY`. The driver renders cells from the values the client receives: `NUMBER` exactly, `DATE` as `2026-11-10 10:00:12`, `TIMESTAMP` with as many fractional digits as its scale, `INTERVAL DAY TO SECOND` as `+02 03:04:05.500`, `INTERVAL YEAR TO MONTH` as `+02-03`, `BINARY_FLOAT` and `BINARY_DOUBLE` in their shortest exact form (with `Inf`, `-Inf` and `Nan` as Oracle prints them), `VECTOR` as `[1,2,3.5]`, and `CLOB` and `BLOB` whole. Browse asks the server for `TIMESTAMP WITH TIME ZONE` and `WITH LOCAL TIME ZONE` columns as text, such as `2026-11-10 10:00:12.500 EUROPE/PARIS`, and for `JSON` columns as serialized JSON, so the zone and the key order survive. A table without a primary key, other than an index-organized one, gets the pseudocolumns `ROWID` and `ORA_ROWSCN` as its last columns and as its `primary_key`.
+
 A MongoDB page's rows are its documents. The columns are `_id`, then every top-level field in the order it first appears on the page, and a missing field is null. `type` lists the BSON types seen on the page, such as `int | double`, and `kind` follows from them: mixed numbers share a numeric kind, and any object or array makes the column `json`. Scalars are text (an ObjectId as hex, a date as `2026-11-10 10:00:12.500+00:00`); objects and arrays are relaxed Extended JSON. `_id` is the primary key, with the default `ObjectId()`.
 
 ### `apply`
@@ -349,6 +362,8 @@ Cloudflare D1 has no `BEGIN`, so it sends the changes as one batch, which D1 run
 DuckDB runs the changes in one transaction, each value cast to its column's type, as in `CAST($1 AS DECIMAL(10,2))`. A table without a primary key matches on every column, so one of several identical rows can't be changed alone. DuckDB checks foreign keys eagerly, so an update to any column of a row that another table references fails.
 
 Turso sends the changes as one Hrana batch between `BEGIN IMMEDIATE` and `COMMIT`, each step running only if the one before it succeeded and a `ROLLBACK` if any failed, with D1's check after each update and delete. Its step errors say which change failed, e.g. `"Change 2: UNIQUE constraint failed: books.id"`.
+
+Oracle Database binds every value as text, which the server converts with the session's formats (`YYYY-MM-DD HH24:MI:SS` for `DATE`, `YYYY-MM-DD HH24:MI:SS.FF` for `TIMESTAMP`, and `… TZR` with a zone), except `RAW` and `BLOB` values, bound as bytes, and `BOOLEAN` values, bound as booleans. A row matched by `ROWID` is also matched by `ORA_ROWSCN`, the commit number of the row's block, because a `ROWID` can change, or come to name another row, when a table is moved, shrunk or flashed back, a partition key is updated, or a deleted row's slot is reused. An update or delete whose row changed since it was read, or shares a block with one that did, matches nothing and fails with `"Change 2 matched no row: it was changed, moved or deleted since it was read. Refresh and try again."`. `ROWID` and `ORA_ROWSCN` can't be changed and are left out of an insert.
 
 Result: `{ "statements": ["UPDATE …", "INSERT …", "DELETE …"], "affected": 3 }`. With `"preview": true`, nothing runs, `affected` is null, and `statements` shows the SQL with the values written in as literals so the user can read what will happen.
 
@@ -411,6 +426,8 @@ A key-value reply becomes rows: a list is one row per item in a `value` column, 
 
 Amazon DynamoDB runs `statement` as PartiQL with `ExecuteStatement`. It may hold several statements separated by `;`, which run in order; the result is the last one's. A `SELECT` follows `NextToken` until it has `limit` items or none remain, and `truncated` is true when it stopped with more pages left. Items are flattened as in `browse`, without the key columns first. A statement that returns no items and isn't a `SELECT` returns one row with a `result` column, such as `UPDATE succeeded`; `RETURNING` items come back as rows instead. `affected` is null, since DynamoDB doesn't report one.
 
+Oracle Database runs one statement per `execute`. A trailing `;` is dropped, except after the `END;` of a PL/SQL block or of a `CREATE` of a function, procedure, package, trigger, type, library or Java source, and so is a last line holding only `/`. Statements commit as they run, in a session as outside one, unless the session ran `SET TRANSACTION`; then nothing commits until `COMMIT`, `ROLLBACK` or a DDL statement, which Oracle commits itself. Outside such a transaction a `SELECT … FOR UPDATE` commits at once, so it holds no locks. Creating a PL/SQL unit with compilation errors fails with the errors from `ALL_ERRORS`, e.g. `"P was created with compilation errors:\nPROCEDURE line 1, column 22: PLS-00201: …"`, though the unit exists. Cells are rendered as in `browse`, except that the client converts a value with a time zone to UTC and drops the zone, so it reads `2026-11-10 09:00:12.500 +00:00`, and a `JSON` value's keys come in alphabetical order. The client reads `CLOB` and `BLOB` columns as `LONG` and `LONG RAW`, which the driver reports as `CLOB` and `BLOB`, so a real `LONG` column also reads as `CLOB`.
+
 MongoDB's `find`, `aggregate` and `distinct` return documents flattened as in `browse`. A write returns one row summing it up (`insertedId`, `insertedIds`, `matchedCount`, `modifiedCount` and `upsertedId`, or `deletedCount`) and sets `affected`. `runCommand` returns its reply as one row, and `createIndex` the new index's name.
 
 ### `fetch`
@@ -456,6 +473,8 @@ DuckDB keeps the streaming result on the connection that ran it, the session's o
 Microsoft SQL Server keeps the result stream on the session's connection, which can do nothing else until the result is released, so only a statement with a `session` is kept. Releasing it works like a result cut off at `limit`: read to the end inside a transaction, otherwise read for up to a second and then cancelled with an attention, which can close the connection. A read-only connection rolls back its transaction once the result is released.
 
 ClickHouse keeps the HTTP response open, with or without a `session`. A ClickHouse session runs one query at a time, so the session's next statement releases the result first. Releasing it closes the response and stops the query with `KILL QUERY … SYNC`. A server that can't buffer the rest may give up on a response nobody has read for longer than its `http_send_timeout`, 30 seconds by default, and `fetch` then fails as for a released result.
+
+Oracle Database keeps a query's cursor open on its connection, with or without a `session`, since a connection holds many open cursors, and `fetch` continues it. A `SELECT … FOR UPDATE` that commits at once isn't kept. Releasing it closes the cursor.
 
 MongoDB keeps the cursor of `find` and `aggregate`, including `db.aggregate`, and `fetch` continues it with `getMore`. The server closes a cursor that sat idle for 10 minutes on its own, after which `fetch` fails as for a released result. Other statements are never kept. Fetched rows use the first page's columns: a field that first appears later is left out.
 
@@ -529,6 +548,8 @@ ClickHouse uses `EXPLAIN json = 1, indexes = 1`, which explains only `SELECT` an
 
 Microsoft SQL Server uses `SET SHOWPLAN_ALL` and `SET STATISTICS PROFILE`, which need the `SHOWPLAN` permission, and reports no times. The driver turns them off again before the connection is used for anything else, or closes it.
 
+Oracle Database uses `EXPLAIN PLAN` and reads `PLAN_TABLE` under a savepoint it then rolls back to, and `text` is `DBMS_XPLAN.DISPLAY`. Analyzing runs the statement with `STATISTICS_LEVEL = ALL`, fetching every row, then reads `V$SQL_PLAN_STATISTICS_ALL` and `DBMS_XPLAN.DISPLAY_CURSOR(…, 'ALLSTATS LAST')`. That needs `SELECT` on `V$SESSION`, `V$SQL_PLAN` and `V$SQL_PLAN_STATISTICS_ALL`, such as through `SELECT_CATALOG_ROLE`; without it, analyzing fails before anything runs. `time` is the last run's elapsed time.
+
 MongoDB uses the `explain` command with `queryPlanner` or `executionStats` verbosity, for `find`, `findOne`, `aggregate`, `countDocuments`, `distinct`, `updateOne`, `updateMany`, `replaceOne`, `deleteOne`, `deleteMany` and `runCommand`. MongoDB runs an analyzed update or delete without applying it. A read-only connection refuses to analyze one all the same.
 
 ### `import`
@@ -579,6 +600,8 @@ CockroachDB runs import transactions at low priority, so that readers don't wait
 
 MySQL and MariaDB tables whose engine has no transactions, such as MyISAM, keep the rows inserted before an error, which then names a range of rows, and refuse a `transaction`. How many stayed is known only when a single row failed.
 
+Oracle Database inserts the rows as array `INSERT`s of up to 5,000 rows, each behind a savepoint, so a failing one is rolled back to it and halved until the row is found.
+
 ClickHouse sends all rows in one `INSERT`, which is atomic within a partition, so after a failed one nobody can tell what stayed. A null for a column that isn't nullable and an integer out of its type's range are refused, where ClickHouse itself would store something else. Dates are read in any common format. JSON, array, map and tuple columns take JSON.
 
 Cloudflare D1 sends the rows as one batch, as in `apply`, so an error can't name the row.
@@ -600,6 +623,8 @@ MongoDB tags each statement with the comment `recordcrate:<query_id>`. Cancellin
 Microsoft SQL Server cancels with a TDS attention, after which its client library can't reuse the connection, so the driver closes it and the session's next statement reconnects. The session loses its temporary tables, `SET` options and open transaction. A result cut off at `limit` is read to the end inside a transaction, and otherwise for up to a second before it is cancelled the same way.
 
 DuckDB interrupts the connection running the statement.
+
+Oracle Database's client library can't interrupt a call, so the relay sends the server an interrupt marker on the connection, as SQL*Plus does on Ctrl-C, and the statement fails with ORA-01013, leaving the session and its transaction as they were. Oracle checks for it only while it runs SQL or sends rows; a call waiting on a lock, in `DBMS_SESSION.SLEEP` or the like doesn't notice. If the call still runs two seconds after the interrupt, the driver closes its connection, the session's next statement reconnects, and the session loses its transaction, temporary tables and settings; the server rolls the abandoned session back once its wait ends. An interrupt that arrives just after its call finished would stop the next call instead, so the driver takes it first with a ping.
 
 Cloudflare D1 can't cancel: its HTTP requests run to the end on the server, so it leaves out `cancel`. Turso's Hrana protocol has no way to stop a statement either, so it leaves out `cancel` too.
 
@@ -657,6 +682,8 @@ Amazon DynamoDB lists the key attributes, then the other declared attributes (th
 
 DuckDB lists the primary key and each `UNIQUE` constraint as an index, then the indexes made with `CREATE INDEX`, whose expressions stay as written. `size` is null, foreign key actions are always `no action`, the only one DuckDB has, and `ddl` is DuckDB's own `CREATE TABLE`, the table's `CREATE INDEX` statements and its comments. `sections` is `columns`, `primary_key` and `indexes`.
 
+Oracle Database reads the structure from the `ALL_*` views. A column's `type` is as Oracle prints it, with `CHAR` after a length counted in characters, e.g. `VARCHAR2(10 CHAR)`. An identity column's `default` is `GENERATED ALWAYS AS IDENTITY` or `GENERATED BY DEFAULT AS IDENTITY`, and a virtual column's is its expression. Checks leave out the `NOT NULL` constraints Oracle names itself. An index's `method` is `btree` or `bitmap`, and a function-based index lists its expressions. `ddl` is `DBMS_METADATA`'s script for the table, its indexes, comments and triggers, without storage clauses, or, for another schema's table it may not read that way, one the driver builds. `size` comes from `USER_SEGMENTS`, so it is null for another schema's tables.
+
 MongoDB infers `columns` from a sample of about 100 documents: every top-level field, its `type` the BSON types seen, and `nullable` when a sampled document lacks the field or holds null. They are read-only, so `sections` is `["indexes"]`. An index's `columns` are its fields and `method` their key type, one of `ascending`, `descending`, `hashed`, `text`, `2dsphere` and `2d`; when the keys mix types, `method` is null and each column reads `field type`, a form `add_index` also accepts. `condition` holds the index's other options as a mongosh document, such as `{ sparse: true }`, `{ expireAfterSeconds: 3600 }` or `{ partialFilterExpression: { … } }`. `_id_` is the primary index. `ddl` is mongosh: `db.createCollection` with the collection's options, such as its validator, and a `createIndex` call for each index, or `db.createView` for a view.
 
 ### `alter`
@@ -706,6 +733,7 @@ Changes a table's structure in one go, in the order given. With `"preview": true
 - Identifiers are always quoted. Types, defaults, check expressions and index conditions are SQL the user wrote and go in as written. Types are checked against a plain pattern (words, digits, spaces, dots, quotes, brackets, parentheses and commas) so a type can't smuggle in another statement.
 - Postgres runs everything in one transaction. Engines whose `ALTER TABLE` can't make a change directly (SQLite, for most changes) rebuild the table: create a new one, copy the rows, swap it in, and recreate indexes and triggers, all in one transaction with foreign keys checked at the end.
 - MySQL and MariaDB can't roll back DDL, so they put every change except trigger drops into one `ALTER TABLE` statement, which InnoDB applies as a whole. Trigger drops run after it, and if one fails the error also says what already applied, e.g. `"Change 3: … (changes 1, 2 already applied)"`.
+- Oracle Database commits around every DDL statement, so it runs the statements one by one, and an error says what already applied, as for MySQL. A column's type, default and nullability change in one `MODIFY`; a dropped default becomes `DEFAULT NULL`, since Oracle can't remove one. Foreign keys take `no action`, `cascade` or `set null` on delete and no update action. `index_methods` are `btree` and `bitmap`, and there are no partial indexes. A new primary key is named `<table>_PK`. A comment set to `""` is removed. It copies a table with `CREATE TABLE … AS SELECT … WHERE 1 = 0`, which keeps types and `NOT NULL`, then adds the defaults, the primary key, unique constraints and checks, letting the server name the constraints, and the indexes, named as for SQLite, then runs `INSERT … SELECT` over every column that isn't virtual. Identity columns become plain columns in the copy. It renames with `ALTER TABLE … RENAME TO …`.
 - CockroachDB commits schema changes outside the surrounding transaction, so it runs the statements one by one. If one fails, the error says what already applied, as for MySQL. It changes a primary key with `ALTER PRIMARY KEY`, which keeps the old key as a unique index, and can't drop one, since every CockroachDB table has a primary key.
 - ClickHouse can't roll back DDL either. It puts column changes into one `ALTER TABLE`, except renames, which run as statements of their own because ClickHouse won't rename and change a column at once; an error says what already applied, as for MySQL. Nullability is part of a ClickHouse type, so `nullable` wraps or unwraps `Nullable(…)`. An index's single `columns` entry is its expression and `method` its type. ClickHouse has no foreign keys, checks or triggers, can't change a primary key, and `create_table` makes a `MergeTree` ordered by the primary key.
 - Cloudflare D1 shares SQLite's plan but can't run `BEGIN` or turn foreign keys off, so it sends every statement as one batch, which D1 runs as a transaction. A rebuild starts with `PRAGMA defer_foreign_keys = ON` instead of turning foreign keys off, and D1 checks them when the batch ends. Dropping the old table would still fire the foreign keys that reference it, deleting or nulling rows through `ON DELETE` actions, so D1 refuses to rebuild a table any foreign key references, its own included. Errors can't name the change, and a rebuild's error names the table. `structure` reports no `size`.
@@ -747,11 +775,12 @@ Result:
 | MariaDB | as MySQL | – | `SHOW CREATE`, made `CREATE OR REPLACE` | `SHOW CREATE SEQUENCE` | – |
 | Microsoft SQL Server | the module's own text, made `CREATE OR ALTER` | – | the module's own text, made `CREATE OR ALTER` | `CREATE SEQUENCE` with its type, start, increment, bounds, cycle and cache | `CREATE TYPE … FROM` for an alias type, `CREATE TYPE … AS TABLE` with its columns and primary key for a table type |
 | ClickHouse | `SHOW CREATE TABLE`, made `CREATE OR REPLACE` | `SHOW CREATE TABLE` | `CREATE OR REPLACE FUNCTION` | – | – |
+| Oracle Database | `DBMS_METADATA.GET_DDL`, which is `CREATE OR REPLACE` | `DBMS_METADATA.GET_DDL`, plain `CREATE` | `DBMS_METADATA.GET_DDL`, `CREATE OR REPLACE`; a package's specification and body, separated by a line holding only `/` | `CREATE SEQUENCE` from `DBMS_METADATA` | `DBMS_METADATA.GET_DDL`, with a type body after a `/` line |
 | SQLite, Cloudflare D1, Turso | the view's own `CREATE VIEW` | – | – | – | – |
 | DuckDB | the view's own `CREATE VIEW`, made `CREATE OR REPLACE` | – | `CREATE OR REPLACE MACRO` with every overload of the name, since replacing one replaces them all; parameter defaults are lost, as DuckDB doesn't report them | `CREATE SEQUENCE` with its increment and bounds, starting where it would continue | `CREATE TYPE … AS` with the type DuckDB reports, such as `ENUM('happy', 'sad')` |
 | MongoDB | `db.runCommand({ collMod: …, viewOn: …, pipeline: […] })`, which `execute` runs to change the view in place | – | – | – | – |
 
-MySQL, MariaDB and Microsoft SQL Server show a routine's definer and other clauses as the server stores them. A routine the user may not read on MySQL or MariaDB, or an encrypted module on Microsoft SQL Server, is an error. A trailing `;` is left off. Microsoft SQL Server forgets `OR ALTER` once a module is created, so a module made with it reads back the same. CLR types on Microsoft SQL Server can't be shown. Redis and Amazon DynamoDB have no `definition`.
+MySQL, MariaDB and Microsoft SQL Server show a routine's definer and other clauses as the server stores them. A routine the user may not read on MySQL or MariaDB, or an encrypted module on Microsoft SQL Server, is an error. A trailing `;` is left off. Microsoft SQL Server forgets `OR ALTER` once a module is created, so a module made with it reads back the same. CLR types on Microsoft SQL Server can't be shown. Where `DBMS_METADATA` fails, as on images without XML DB such as Oracle Database Free lite, or for another schema's object it may not read, Oracle Database builds the statement from `ALL_VIEWS`, `ALL_MVIEWS`, `ALL_SOURCE` and `ALL_SEQUENCES` instead, and a table's `ddl` from its structure. Redis and Amazon DynamoDB have no `definition`.
 
 ### `graph`
 

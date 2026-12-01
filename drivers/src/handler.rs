@@ -1,7 +1,7 @@
 use crate::Error;
 use crate::engines::{
-    Session, clickhouse, d1, duckdb, dynamodb, mongodb, mssql, mysql, postgres, redis, sqlite,
-    turso,
+    Session, clickhouse, d1, duckdb, dynamodb, mongodb, mssql, mysql, oracle, postgres, redis,
+    sqlite, turso,
 };
 use crate::params::{
     self, Alter, Apply, Browse, Cancel, CloseResult, Connect, EndSession, Execute, Explain, Fetch,
@@ -396,6 +396,36 @@ fn describe() -> Value {
                     "import",
                     "import_transaction",
                     "script_transaction",
+                ],
+            },
+            {
+                "id": "oracle",
+                "name": "Oracle Database",
+                "connection": "network",
+                "default_port": oracle::DEFAULT_PORT,
+                "tls": true,
+                "schemas": true,
+                "types": oracle::TYPES,
+                "dialect": "oracle",
+                "features": [
+                    "browse",
+                    "sort",
+                    "execute",
+                    "fetch",
+                    "cancel",
+                    "sessions",
+                    "apply",
+                    "structure",
+                    "alter",
+                    "rename_table",
+                    "copy_table",
+                    "definition",
+                    "comments",
+                    "graph",
+                    "explain",
+                    "analyze",
+                    "import",
+                    "import_transaction",
                 ],
             },
             {
