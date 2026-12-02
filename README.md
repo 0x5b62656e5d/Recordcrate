@@ -48,7 +48,7 @@ Not every database supports every feature. For example, Redis has no structure e
 
 ## Install
 
-Recordcrate needs **macOS 27.2** or later.
+Recordcrate needs **macOS 27.0** or later.
 
 > [!NOTE]
 > Recordcrate isn't notarized by Apple, so macOS blocks it the first time you open it. Go to **System Settings > Privacy & Security** and click **Open Anyway**. You only need to do this once, since Recordcrate installs its own updates.
