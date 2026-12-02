@@ -44,6 +44,7 @@ struct Grid: NSViewRepresentable {
         table.headerView = GridHeader(frame: table.headerView?.frame ?? .zero)
         table.headerView?.menu = NSMenu()
         table.headerView?.menu?.delegate = context.coordinator
+        context.coordinator.zoom(zoom, in: table)
 
         let scroll = NSScrollView()
         scroll.documentView = table
@@ -56,7 +57,9 @@ struct Grid: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         context.coordinator.follow = follow
         context.coordinator.shortcuts = shortcuts
-        context.coordinator.zoom(zoom, in: scroll)
+        if let table = scroll.documentView as? NSTableView {
+            context.coordinator.zoom(zoom, in: table)
+        }
         context.coordinator.paint(theme, in: scroll)
         context.coordinator.show(source, in: scroll)
     }
@@ -95,8 +98,8 @@ struct Grid: NSViewRepresentable {
             source as? BrowseTab
         }
 
-        func zoom(_ zoom: Int, in scroll: NSScrollView) {
-            guard zoom != self.zoom, let table = scroll.documentView as? NSTableView else { return }
+        func zoom(_ zoom: Int, in table: NSTableView) {
+            guard zoom != self.zoom else { return }
             let isFirst = self.zoom == nil
             self.zoom = zoom
             let size = Self.size + CGFloat(zoom)
