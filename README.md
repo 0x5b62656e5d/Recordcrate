@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/0x5b62656e5d/Recordcrate/releases/latest"><img src="https://img.shields.io/github/v/release/0x5b62656e5d/Recordcrate?style=for-the-badge&labelColor=333&color=FFB627" alt="Latest version"></a>
-  <img src="https://img.shields.io/badge/macOS-27.0%2B-blue?style=for-the-badge&labelColor=333&color=FFB627" alt="Requires macOS 27.0 or later">
+  <img src="https://img.shields.io/badge/macOS-26.0%2B-blue?style=for-the-badge&labelColor=333&color=FFB627" alt="Requires macOS 27.0 or later">
 </p>
 
 <p align="center">
@@ -21,7 +21,7 @@
 
 ## Install
 
-Recordcrate needs **macOS 27.0** or later. Install it with [Homebrew](https://brew.sh):
+Recordcrate needs **macOS 26.0** or later. Install it with [Homebrew](https://brew.sh):
 
 ```sh
 brew install --cask 0x5b62656e5d/benkou/recordcrate
