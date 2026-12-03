@@ -1,0 +1,45 @@
+name: Bump cask
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get version + sha
+        id: info
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          REPO: ${{ github.repository }}
+          ASSET: Recordcrate.zip
+        run: |
+          curl -fsSL -o app.zip \
+            "https://github.com/$REPO/releases/download/$TAG/$ASSET"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "sha=$(sha256sum app.zip | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: 0x5b62656e5d/homebrew-benkou
+          token: ${{ secrets.TAP_TOKEN }}
+
+      - name: Update cask
+        env:
+          VERSION: ${{ steps.info.outputs.version }}
+          SHA: ${{ steps.info.outputs.sha }}
+          CASK: Casks/recordcrate.rb
+        run: |
+          sed -i -E "s/^  version \".*\"/  version \"$VERSION\"/" "$CASK"
+          sed -i -E "s/^  sha256 \".*\"/  sha256 \"$SHA\"/" "$CASK"
+          git diff --stat
+
+      - uses: planetscale/ghcommit-action@v0.2.20
+        with:
+          commit_message: "recordcrate ${{ steps.info.outputs.version }}"
+          repo: 0x5b62656e5d/homebrew-benkou
+          branch: main
+          file_pattern: "Casks/*.rb"
+        env:
+          GITHUB_TOKEN: ${{ secrets.TAP_TOKEN }}
