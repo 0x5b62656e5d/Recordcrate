@@ -15,7 +15,7 @@
       "kind": "remote",
       "repository": "https://github.com/0x5b62656e5d/Truss",
       "version": {
-        "up-to-next-minor-version": "0.1.1",
+        "up-to-next-minor-version": "0.1.2",
       },
     }, {
       "kind": "local",
