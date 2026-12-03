@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/0x5b62656e5d/Recordcrate/releases/latest"><img src="https://img.shields.io/github/v/release/0x5b62656e5d/Recordcrate?style=for-the-badge&labelColor=333&color=FFB627" alt="Latest version"></a>
-  <img src="https://img.shields.io/badge/macOS-27.2%2B-blue?style=for-the-badge&labelColor=333&color=FFB627" alt="Requires macOS 27.2 or later">
+  <img src="https://img.shields.io/badge/macOS-27.0%2B-blue?style=for-the-badge&labelColor=333&color=FFB627" alt="Requires macOS 27.0 or later">
 </p>
 
 <p align="center">
@@ -18,6 +18,23 @@
   ·
   <a href="https://github.com/0x5b62656e5d/Recordcrate/releases">All releases</a>
 </p>
+
+## Install
+
+Recordcrate needs **macOS 27.0** or later. Install it with [Homebrew](https://brew.sh):
+
+```sh
+brew install --cask 0x5b62656e5d/benkou/recordcrate
+```
+
+Or install it yourself:
+
+1. [Download `Recordcrate.zip`](https://github.com/0x5b62656e5d/Recordcrate/releases/latest/download/Recordcrate.zip) and unzip it.
+2. Move `Recordcrate.app` into your **Applications** folder.
+3. Open it.
+
+> [!NOTE]
+> Recordcrate isn't notarized by Apple, so macOS blocks it the first time you open it. Go to **System Settings > Privacy & Security** and click **Open Anyway**. You only need to do this once, since Recordcrate installs its own updates.
 
 ## Features
 
@@ -45,17 +62,6 @@
 |   Key-value    |                                                    Redis, Amazon DynamoDB                                                      |
 
 Not every database supports every feature. For example, Redis has no structure editor, and Elasticsearch queries use the Kibana Dev Tools console syntax instead of SQL. Recordcrate only shows what each database can actually do.
-
-## Install
-
-Recordcrate needs **macOS 27.0** or later.
-
-> [!NOTE]
-> Recordcrate isn't notarized by Apple, so macOS blocks it the first time you open it. Go to **System Settings > Privacy & Security** and click **Open Anyway**. You only need to do this once, since Recordcrate installs its own updates.
-
-1. [Download `Recordcrate.zip`](https://github.com/0x5b62656e5d/Recordcrate/releases/latest/download/Recordcrate.zip) and unzip it.
-2. Move `Recordcrate.app` into your **Applications** folder.
-3. Open it.
 
 ## Usage
 
