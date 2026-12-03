@@ -9,7 +9,7 @@ let settings: [SwiftSetting] = [
 
 let package = Package(
     name: "RecordcrateKit",
-    platforms: [.macOS("27.0")],
+    platforms: [.macOS("15.0")],
     products: [
         .library(name: "RecordcrateKit", targets: ["RecordcrateKit"]),
     ],
