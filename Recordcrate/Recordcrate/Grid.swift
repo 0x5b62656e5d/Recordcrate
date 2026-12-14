@@ -294,10 +294,10 @@ struct Grid: NSViewRepresentable {
             if let tab, !tab.isKeys, let index, row < self.rows.count {
                 let column = columns[index]
                 let value = self.rows[row][index]
-                menu.addItem(Action.item("Filter by This Value") { tab.addCondition(.comparison(.equal(column, value))) })
-                menu.addItem(Action.item("Exclude This Value") { tab.addCondition(.comparison(.notEqual(column, value))) })
+                menu.addItem(MenuAction.item("Filter by This Value") { tab.addCondition(.comparison(.equal(column, value))) })
+                menu.addItem(MenuAction.item("Exclude This Value") { tab.addCondition(.comparison(.notEqual(column, value))) })
                 if let follow, column.references != nil, let value {
-                    menu.addItem(Action.item("Open Referenced Row") { follow(column, value) })
+                    menu.addItem(MenuAction.item("Open Referenced Row") { follow(column, value) })
                 }
                 menu.addItem(.separator())
             }
@@ -305,36 +305,36 @@ struct Grid: NSViewRepresentable {
                 let live = rows.filter { tab.status($0) != .deleted }
                 if let index, !live.isEmpty {
                     if columns[index].nullable == true {
-                        menu.addItem(Action.item("Set NULL") { live.forEach { tab.stage(.value(nil), row: $0, column: index) } })
+                        menu.addItem(MenuAction.item("Set NULL") { live.forEach { tab.stage(.value(nil), row: $0, column: index) } })
                     }
                     if columns[index].default != nil {
-                        menu.addItem(Action.item("Set DEFAULT") { live.forEach { tab.stage(.default, row: $0, column: index) } })
+                        menu.addItem(MenuAction.item("Set DEFAULT") { live.forEach { tab.stage(.default, row: $0, column: index) } })
                     }
                 }
                 if menu.items.last?.isSeparatorItem == false { menu.addItem(.separator()) }
-                menu.addItem(Action.item("Duplicate Row", shortcut: shortcuts?[.duplicateRow]) { tab.duplicate(rows) })
-                menu.addItem(Action.item("Delete Row", shortcut: shortcuts?[.deleteRow]) { tab.delete(rows) })
+                menu.addItem(MenuAction.item("Duplicate Row", shortcut: shortcuts?[.duplicateRow]) { tab.duplicate(rows) })
+                menu.addItem(MenuAction.item("Delete Row", shortcut: shortcuts?[.deleteRow]) { tab.delete(rows) })
                 if rows.contains(where: { tab.status($0) != nil || tab.changes.edits[$0] != nil }) {
-                    menu.addItem(Action.item("Revert Row") { tab.revert(rows) })
+                    menu.addItem(MenuAction.item("Revert Row") { tab.revert(rows) })
                 }
                 menu.addItem(.separator())
             }
-            menu.addItem(Action.item("Copy") { [weak self] in self?.copy(rows) })
+            menu.addItem(MenuAction.item("Copy") { [weak self] in self?.copy(rows) })
 
             let formats = NSMenu()
-            formats.addItem(Action.item("CSV") { [weak self] in self?.copy(rows, as: .csv) })
-            formats.addItem(Action.item("JSON") { [weak self] in self?.copy(rows, as: .json) })
-            formats.addItem(Action.item("Markdown Table") { [weak self] in self?.copy(rows, as: .markdown) })
+            formats.addItem(MenuAction.item("CSV") { [weak self] in self?.copy(rows, as: .csv) })
+            formats.addItem(MenuAction.item("JSON") { [weak self] in self?.copy(rows, as: .json) })
+            formats.addItem(MenuAction.item("Markdown Table") { [weak self] in self?.copy(rows, as: .markdown) })
             if let tab, tab.engine.has(.apply) {
                 formats.addItem(.separator())
-                formats.addItem(Action.item("INSERT Statements") { tab.copyStatements(.insert, rows: rows) })
+                formats.addItem(MenuAction.item("INSERT Statements") { tab.copyStatements(.insert, rows: rows) })
                 if !tab.primaryKey.isEmpty {
-                    formats.addItem(Action.item("UPDATE Statements") { tab.copyStatements(.update, rows: rows) })
+                    formats.addItem(MenuAction.item("UPDATE Statements") { tab.copyStatements(.update, rows: rows) })
                 }
             }
             if let index {
                 formats.addItem(.separator())
-                formats.addItem(Action.item("IN List") { [weak self] in self?.copy(rows, as: .in(index)) })
+                formats.addItem(MenuAction.item("IN List") { [weak self] in self?.copy(rows, as: .in(index)) })
             }
             let copyAs = NSMenuItem(title: "Copy As", action: nil, keyEquivalent: "")
             copyAs.submenu = formats
@@ -348,18 +348,18 @@ struct Grid: NSViewRepresentable {
             let column = columns[index]
 
             if tab.engine.has(.sort) {
-                menu.addItem(Action.item("Sort Ascending") { tab.reload(sorts: [Sort(column: column.name, descending: false)]) })
-                menu.addItem(Action.item("Sort Descending") { tab.reload(sorts: [Sort(column: column.name, descending: true)]) })
+                menu.addItem(MenuAction.item("Sort Ascending") { tab.reload(sorts: [Sort(column: column.name, descending: false)]) })
+                menu.addItem(MenuAction.item("Sort Descending") { tab.reload(sorts: [Sort(column: column.name, descending: true)]) })
                 if tab.sorts.contains(where: { $0.column != column.name }) {
-                    menu.addItem(Action.item("Then Sort Ascending") { tab.sort(column.name, descending: false) })
-                    menu.addItem(Action.item("Then Sort Descending") { tab.sort(column.name, descending: true) })
+                    menu.addItem(MenuAction.item("Then Sort Ascending") { tab.sort(column.name, descending: false) })
+                    menu.addItem(MenuAction.item("Then Sort Descending") { tab.sort(column.name, descending: true) })
                 }
                 if tab.sorts.contains(where: { $0.column == column.name }) {
-                    menu.addItem(Action.item("Remove from Sort") { tab.removeSort(column.name) })
+                    menu.addItem(MenuAction.item("Remove from Sort") { tab.removeSort(column.name) })
                 }
                 menu.addItem(.separator())
             }
-            menu.addItem(Action.item("Filter by This Column…") { tab.newComparison = .new(column, dialect: tab.dialect) })
+            menu.addItem(MenuAction.item("Filter by This Column…") { tab.newComparison = .new(column, dialect: tab.dialect) })
         }
 
         func tableView(_ tableView: NSTableView, didClick tableColumn: NSTableColumn) {
@@ -553,27 +553,6 @@ private final class GridTable: NSTableView {
     override func resignFirstResponder() -> Bool {
         coordinator?.focus(false)
         return super.resignFirstResponder()
-    }
-}
-
-private final class Action: NSObject {
-    private let handler: () -> Void
-
-    private init(_ handler: @escaping () -> Void) {
-        self.handler = handler
-    }
-
-    static func item(_ title: String, shortcut: Shortcut? = nil, handler: @escaping () -> Void) -> NSMenuItem {
-        let action = Action(handler)
-        let item = NSMenuItem(title: title, action: #selector(run), keyEquivalent: shortcut?.key ?? "")
-        item.keyEquivalentModifierMask = shortcut?.modifierFlags ?? []
-        item.target = action
-        item.representedObject = action
-        return item
-    }
-
-    @objc private func run() {
-        handler()
     }
 }
 
