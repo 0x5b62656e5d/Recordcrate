@@ -30,6 +30,7 @@ public nonisolated struct SavedConnection: Codable, Hashable, Identifiable, Send
 
     public var id = UUID()
     public var name = ""
+    public var folder: String?
     public var engine: String
     public var host = ""
     public var port: Int?
