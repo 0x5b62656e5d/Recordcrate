@@ -63,6 +63,7 @@ struct Editing: Equatable {
 
 @Observable final class Workspace {
     static let helper = Bundle.main.bundleURL.appending(path: "Contents/Helpers/recordcrate-drivers")
+    static let collapsedFoldersKey = "collapsedConnectionFolders"
     static let askpass = Bundle.main.url(forResource: "ssh-askpass", withExtension: nil)
 
     var engines: [Engine] = []
@@ -89,6 +90,9 @@ struct Editing: Equatable {
     var dropping: Node?
     var tableAction: TableAction?
     var naming: FolderNaming?
+    var collapsedFolders = Set((UserDefaults.standard.string(forKey: Workspace.collapsedFoldersKey) ?? "").split(separator: "\n").map(String.init)) {
+        didSet { UserDefaults.standard.set(collapsedFolders.sorted().joined(separator: "\n"), forKey: Self.collapsedFoldersKey) }
+    }
     var queries = 0
     var showsInspector = false
     var textZoom = EditorSettings(.standard).zoom
@@ -181,7 +185,7 @@ struct Editing: Equatable {
 
     func start() async {
         do {
-            connections = try store.load()
+            connections = try store.load().groupedByFolder()
         } catch {
             logger.error("Loading connections failed: \(error.localizedDescription, privacy: .public)")
         }
@@ -539,16 +543,27 @@ struct Editing: Equatable {
         Set(connections.compactMap(\.folder)).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 
-    func move(_ id: UUID, to folder: String?) {
-        guard let index = connections.firstIndex(where: { $0.id == id }), connections[index].folder != folder else { return }
-        connections[index].folder = folder
+    func move(_ ids: [UUID], to folder: String?, before anchor: UUID? = nil) {
+        connections.move(ids, to: folder, before: anchor)
         persist()
+    }
+
+    func moveFolder(_ folder: String, before anchor: UUID?) {
+        connections.moveFolder(folder, before: anchor)
+        persist()
+    }
+
+    func removeFromFolder(_ id: UUID) {
+        guard let folder = connection(id)?.folder, let last = connections.lastIndex(where: { $0.folder == folder }) else { return }
+        move([id], to: nil, before: connections[(last + 1)...].first?.id)
     }
 
     func renameFolder(_ folder: String, to name: String?) {
         for index in connections.indices where connections[index].folder == folder {
             connections[index].folder = name
         }
+        connections = connections.groupedByFolder()
+        if collapsedFolders.remove(folder) != nil, let name { collapsedFolders.insert(name) }
         persist()
     }
 
