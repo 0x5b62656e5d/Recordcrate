@@ -88,6 +88,7 @@ struct Editing: Equatable {
     var deleting: SavedConnection?
     var dropping: Node?
     var tableAction: TableAction?
+    var naming: FolderNaming?
     var queries = 0
     var showsInspector = false
     var textZoom = EditorSettings(.standard).zoom
@@ -531,6 +532,23 @@ struct Editing: Equatable {
         if let password = Keychain.password(for: id, ssh: true) { try? Keychain.setPassword(password, for: copy.id, ssh: true) }
         for (field, secret) in secrets(of: connections[index]) { try? Keychain.setPassword(secret, for: copy.id, field: field) }
         connections.insert(copy, at: index + 1)
+        persist()
+    }
+
+    var folders: [String] {
+        Set(connections.compactMap(\.folder)).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    func move(_ id: UUID, to folder: String?) {
+        guard let index = connections.firstIndex(where: { $0.id == id }), connections[index].folder != folder else { return }
+        connections[index].folder = folder
+        persist()
+    }
+
+    func renameFolder(_ folder: String, to name: String?) {
+        for index in connections.indices where connections[index].folder == folder {
+            connections[index].folder = name
+        }
         persist()
     }
 

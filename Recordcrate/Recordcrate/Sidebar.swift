@@ -5,13 +5,18 @@ struct Sidebar: View {
     @Environment(Workspace.self) private var workspace
     @Environment(Shortcuts.self) private var shortcuts
     @State private var openFolders: Set<String> = []
+    @State private var dropFolder: String?
+    @AppStorage("collapsedConnectionFolders") private var collapsedFolders = ""
 
     var body: some View {
         @Bindable var workspace = workspace
 
         List(selection: $workspace.selection) {
             Section {
-                ForEach(workspace.connections.filter { isVisible($0) }) { connection in
+                ForEach(workspace.folders, id: \.self) { folder in
+                    folderNode(folder)
+                }
+                ForEach(workspace.connections.filter { $0.folder == nil && isVisible($0) }) { connection in
                     connectionNode(connection)
                 }
             } header: {
@@ -22,10 +27,70 @@ struct Sidebar: View {
                         .labelStyle(.iconOnly)
                         .buttonStyle(.borderless)
                 }
+                .dropDestination(for: String.self) { ids, _ in move(ids, to: nil) }
             }
         }
         .searchable(text: $workspace.filter, placement: .sidebar, prompt: "Filter")
         .navigationSplitViewColumnWidth(min: 240, ideal: 320)
+    }
+
+    @ViewBuilder private func folderNode(_ folder: String) -> some View {
+        let all = matches(folder)
+        let members = workspace.connections.filter { $0.folder == folder && (all || isVisible($0)) }
+
+        if !members.isEmpty {
+            DisclosureGroup(isExpanded: folderExpansion(folder)) {
+                ForEach(members) { connection in
+                    connectionNode(connection)
+                }
+            } label: {
+                Label {
+                    HStack {
+                        Text(folder)
+                        Spacer()
+                        Text("\(members.count)").foregroundStyle(.secondary)
+                    }
+                } icon: {
+                    Image(systemName: "folder")
+                }
+                .listItemTint(.monochrome)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                // The drop area covers the whole row, so the list's own highlight, which skips the text, never shows.
+                .padding(Self.rowInset)
+                .contentShape(.rect)
+                .dropDestination(for: String.self) { ids, _ in
+                    move(ids, to: folder)
+                    return true
+                } isTargeted: { dropFolder = $0 ? folder : dropFolder == folder ? nil : dropFolder }
+                .background {
+                    if dropFolder == folder {
+                        RoundedRectangle(cornerRadius: 6).fill(Color.accentColor)
+                    }
+                }
+                .padding(-Self.rowInset)
+                .onTapGesture(count: 2) { folderExpansion(folder).wrappedValue.toggle() }
+                .contextMenu {
+                    Button("Rename Folder…") { workspace.naming = FolderNaming(folder: folder) }
+                    Button("Remove Folder") { workspace.renameFolder(folder, to: nil) }
+                }
+            }
+        }
+    }
+
+    private static let rowInset = EdgeInsets(top: 7, leading: 16, bottom: 7, trailing: 7)
+
+    private func folderExpansion(_ folder: String) -> Binding<Bool> {
+        Binding {
+            !workspace.filter.isEmpty || !collapsedFolders.split(separator: "\n").contains(Substring(folder))
+        } set: { isOpen in
+            var collapsed = Set(collapsedFolders.split(separator: "\n").map(String.init))
+            if isOpen { collapsed.remove(folder) } else { collapsed.insert(folder) }
+            collapsedFolders = collapsed.sorted().joined(separator: "\n")
+        }
+    }
+
+    private func move(_ ids: [String], to folder: String?) {
+        for id in ids.compactMap(UUID.init(uuidString:)) { workspace.move(id, to: folder) }
     }
 
     private func connectionNode(_ connection: SavedConnection) -> some View {
@@ -62,6 +127,7 @@ struct Sidebar: View {
                 }
             }
             .modifier(DoubleClickToggle(node: node))
+            .draggable(connection.id.uuidString)
         }
         .tag(node)
     }
@@ -247,6 +313,9 @@ struct Sidebar: View {
         if workspace.engine(of: id)?.connection != .fields {
             Button("Copy Connection URL") { workspace.copyURL(id) }
         }
+        if case .connection = node {
+            moveMenu(id)
+        }
         Divider()
         Button("Refresh") { workspace.refresh(node) }
         Button("Disconnect") { workspace.disconnect(id) }
@@ -256,6 +325,22 @@ struct Sidebar: View {
             workspace.deleting = workspace.connection(id)
         } label: {
             Text("Delete Connection…").foregroundStyle(.red)
+        }
+    }
+
+    private func moveMenu(_ id: UUID) -> some View {
+        let current = workspace.connection(id)?.folder
+
+        return Menu("Move to Folder") {
+            ForEach(workspace.folders, id: \.self) { folder in
+                Button(folder) { workspace.move(id, to: folder) }
+                    .disabled(folder == current)
+            }
+            if !workspace.folders.isEmpty { Divider() }
+            Button("New Folder…") { workspace.naming = FolderNaming(connection: id) }
+            if current != nil {
+                Button("Remove from Folder") { workspace.move(id, to: nil) }
+            }
         }
     }
 
@@ -410,5 +495,51 @@ struct TableActionSheet: View {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
         dismiss()
         if action.isCopy { workspace.copyTable(action.node, as: trimmed, data: includesRows) } else { workspace.renameTable(action.node, to: trimmed) }
+    }
+}
+
+struct FolderNaming: Identifiable {
+    let id = UUID()
+    var connection: UUID?
+    var folder: String?
+}
+
+struct FolderSheet: View {
+    let naming: FolderNaming
+
+    @Environment(Workspace.self) private var workspace
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(naming.folder.map { "Rename \($0)" } ?? "New Folder")
+                .font(.headline)
+            TextField("Name", text: $name, prompt: Text("Folder name"))
+                .textFieldStyle(.roundedBorder)
+                .onSubmit(run)
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button(naming.folder == nil ? "Create" : "Rename", action: run)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(trimmed.isEmpty || trimmed == naming.folder)
+            }
+        }
+        .padding()
+        .frame(width: 380)
+        .onAppear { name = naming.folder ?? "" }
+    }
+
+    private var trimmed: String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func run() {
+        guard !trimmed.isEmpty, trimmed != naming.folder else { return }
+        dismiss()
+        if let folder = naming.folder { workspace.renameFolder(folder, to: trimmed) }
+        if let connection = naming.connection { workspace.move(connection, to: trimmed) }
     }
 }
